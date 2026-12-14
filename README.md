@@ -1,11 +1,11 @@
 # cclojure
 
-A compiler from Clojure to C. It reads a Clojure program, translates it into a
-C file, and builds a native executable with the system C compiler. The
-program is linked against a runtime library: the C runtime (persistent
-collections, lazy sequences, exceptions, a garbage collector) and the
-Clojure-written part of `clojure.core` and friends, precompiled into one C
-module and header per namespace.
+A compiler from Clojure to C. It reads a Clojure program, translates each
+namespace into a C module, and builds a native executable or a C library with
+the system C compiler. Programs link against a runtime library: the C runtime
+(persistent collections, lazy sequences, exceptions, a garbage collector) and
+the Clojure-written part of `clojure.core` and friends, precompiled into one
+C module and header per namespace.
 
 ```clojure
 (ns hello)
@@ -21,6 +21,56 @@ $ bin/cclj build hello.clj && ./hello
 fib 30 = 832040
 (1 9 25 49 81)
 ```
+
+## Why this exists
+
+The usual way to get a native binary from Clojure is GraalVM native-image.
+It compiles real Clojure, plus the parts of the JVM it needs, into an
+executable. That is the right tool for most applications: everything
+Clojure has works, threads and the Java ecosystem included. But the
+binaries are large, builds are slow, and the result is hard to combine with
+C code.
+
+cclojure takes the opposite approach. It implements a subset of Clojure on
+a small C runtime and turns Clojure code into ordinary C. That makes
+possible what native-image is bad at:
+
+- **Tiny binaries.** `(println "hi")` builds to about 70 KB, and a program
+  contains only the library code it can reach.
+- **Fast builds.** A few seconds, most of it the compiler's JVM starting.
+- **Living inside C projects.** `cclj lib` builds a static or shared library
+  with a plain C API and a generated header, so C (or anything with a C FFI)
+  can call Clojure functions.
+- **Calling C directly.** Include headers, declare functions and call them.
+  The C compiler checks every call against the real prototype. C can call
+  Clojure functions back through callbacks.
+- **Readable output.** The generated C can be inspected, debugged with
+  gdb/lldb, or built by hand on any platform with a C11 compiler.
+
+The price is the subset. Some programs and libraries that run on the JVM
+will not compile, and a few behaviours differ.
+
+| | GraalVM native-image | cclojure |
+| --- | --- | --- |
+| Language | All of Clojure: protocols, `deftype`, BigInt, sorted collections | A subset: ~300 core functions, no protocols, `deftype` or BigInt (see [Not supported](#not-supported)) |
+| Libraries | Most of the Clojure and Java ecosystem, with some configuration | Your own Clojure code, plus C libraries |
+| Threads | Real JVM threads: futures, agents, core.async | Single-threaded |
+| Binary size | Tens of MB | 70–100 KB for small programs |
+| Build time | 30 s to minutes, several GB of RAM | Seconds |
+| Startup | Milliseconds | About 1 ms |
+| Throughput | Close to the JVM; generational GC | Fast function calls; collection-heavy code is about 3× slower than the JVM (see [Performance](#performance)) |
+| Calling C | Java annotations or the foreign-function API | `c/include` and `c/defn`, with callbacks |
+| Being called from C | Shared libraries whose functions take an extra isolate-thread argument | Plain C API, static or shared library, generated header |
+| Output | An opaque binary | Readable C |
+| Maturity | Production-grade (babashka, clj-kondo) | A prototype, tested against JVM Clojure output |
+
+The GraalVM figures are typical published ones, not measured here; the
+cclojure figures are measured.
+
+Use native-image for real applications that need libraries, threads, or
+exact JVM behaviour. Use cclojure for small, fast-building tools, for
+Clojure logic embedded in C or C++ code, for code that mostly talks to C
+APIs, and for targets where only a C compiler is available.
 
 ## Requirements
 
