@@ -148,6 +148,12 @@ static void init_classes(void) {
   }
 }
 
+void *rt_gc_set_stack_bottom(void *sb) {
+  void *old = stack_bottom;
+  stack_bottom = (char *)sb;
+  return old;
+}
+
 void rt_gc_init(void *sb) {
   stack_bottom = (char *)sb;
   init_classes();

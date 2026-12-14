@@ -22,6 +22,8 @@
 
 (def ^:dynamic *form* "innermost form being analyzed, for error messages" nil)
 
+(def ^:dynamic *toplevel-line* "line of the top-level form being analyzed" nil)
+
 (defn new-state []
   (atom {:core-globals {} :ns-globals {} :ns-macros {} :user-nss #{} :next-global 0
          :aliases {} :refers {} :refer-all #{} :ns 'user :mode :core :counter 0}))
@@ -29,7 +31,7 @@
 (defn error [msg & [data]]
   (throw (ex-info msg (merge {:cclojure/error true
                               :form *form*
-                              :line (:line (meta *form*))}
+                              :line (or (:line (meta *form*)) *toplevel-line*)}
                              data))))
 
 ;; ----------------------------------------------------------------- names
@@ -322,7 +324,8 @@
 
 (defn- analyze-def [[_ sym & more] env]
   (when-not (symbol? sym) (error "First argument to def must be a Symbol"))
-  (let [private? (:private (meta sym))
+  (let [sym-form sym
+        private? (:private (meta sym))
         sym (if (user-mode?) (symbol (name sym)) sym)
         info (define-global! sym private?)
         init (if (and (string? (first more)) (next more)) (second more) (first more))
@@ -334,6 +337,11 @@
                                     (name sym))
                         (analyze form (non-tail env)))))]
     (when *refs* (swap! *refs* disj (:id info)))
+    (when (and (user-mode?) (:export (meta sym-form)))
+      (swap! *state* update :exports (fnil conj [])
+             (assoc (select-keys (meta sym-form) [:export :arglists :tag :doc :private])
+                    :line (or (:line (meta sym-form)) (:line (meta *form*)) *toplevel-line*)
+                    :ns (cur-ns) :sym sym :cname (:cname info))))
     {:op :def :id (:id info) :cname (:cname info) :lib-ns (:lib-ns info) :user-ns (:user-ns info)
      :sym sym :init init-node}))
 
@@ -577,10 +585,16 @@
         form)
       form)))
 
+(declare analyze-toplevel*)
+
 (defn analyze-toplevel
   "Analyzes one top-level form; returns a seq of
   {:node ast :defines id-or-nil :refs #{ids} :mode kw}."
   [form]
+  (binding [*toplevel-line* (or (:line (meta form)) *toplevel-line*)]
+    (analyze-toplevel* form)))
+
+(defn- analyze-toplevel* [form]
   (let [form (binding [*form* form] (expand-head form))]
     (if (and (seq? form) (= 'do (first form)))
       (doall (mapcat analyze-toplevel (rest form)))

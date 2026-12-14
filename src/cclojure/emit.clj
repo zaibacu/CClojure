@@ -578,3 +578,182 @@
           (line "")
           (line "#endif"))
         {:c (str out) :h (str h)}))))
+
+;; ------------------------------------------------------------ library C API
+
+(def ^:private c-types
+  "Type hint -> {:c C type of a parameter, :ret C type of a result,
+  :in C expr -> V, :out V expr -> C, :fail value returned on failure}."
+  (let [long {:c "int64_t" :in #(str "rt_from_i64(" % ")") :out #(str "rt_to_i64(" % ")") :fail "0"}
+        int {:c "int32_t" :in #(str "rt_from_i64(" % ")") :out #(str "rt_lib_to_i32(" % ")") :fail "0"}
+        dbl {:c "double" :in #(str "rt_from_double(" % ")") :out #(str "rt_to_double(" % ")") :fail "0.0"}
+        bool {:c "bool" :in #(str "BOOL(" % ")") :out #(str "TRUTHY(" % ")") :fail "false"}
+        string {:c "const char *" :ret "char *" :in #(str "(" % " ? rt_str_cstr(" % ") : NIL)")
+                :out #(str "rt_lib_to_cstr(" % ")") :fail "NULL"}]
+    {'long long 'Long long 'java.lang.Long long
+     'int int 'Integer int 'java.lang.Integer int
+     'double dbl 'Double dbl 'java.lang.Double dbl
+     'boolean bool 'Boolean bool 'java.lang.Boolean bool
+     'String string 'java.lang.String string
+     'void {:ret "void" :out #(str "(void)" %)}}))
+
+(def ^:private c-keywords
+  #{"auto" "break" "case" "char" "const" "continue" "default" "do" "double" "else" "enum"
+    "extern" "float" "for" "goto" "if" "inline" "int" "long" "register" "restrict" "return"
+    "short" "signed" "sizeof" "static" "struct" "switch" "typedef" "union" "unsigned" "void"
+    "volatile" "while" "bool" "true" "false" "self" "argc" "argv" "f"})
+
+(defn c-ident
+  "A readable C identifier for a Clojure name: valid-name? -> valid_name_p."
+  [s]
+  (let [m (apply str (map (fn [c]
+                            (cond (and (< (int c) 128) (or (Character/isLetterOrDigit c) (= c \_))) (str c)
+                                  (= c \-) "_" (= c \?) "_p" (= c \!) "_bang" (= c \*) "_star"
+                                  (= c \>) "_gt" (= c \<) "_lt" (= c \=) "_eq" (= c \+) "_plus"
+                                  :else (format "_x%02X" (int c))))
+                          (str s)))]
+    (if (re-matches #"[0-9].*" m) (str "_" m) m)))
+
+(defn- export-error [ex msg]
+  (throw (ex-info (str "Cannot export " (:ns ex) "/" (:sym ex) ": " msg)
+                  {:cclojure/error true :line (:line ex) :file (:file ex)})))
+
+(defn- c-type [ex tag what]
+  (or (get c-types tag)
+      (export-error ex (if tag
+                         (str "unsupported type hint ^" tag " on " what
+                              " (use long, int, double, boolean or String" (when (= what "the result") ", or void") ")")
+                         (str "the type of " what " needs a hint such as ^long, ^double, ^boolean or ^String")))))
+
+(defn export-signature
+  "C signature of an ^:export def: {:name :ret :params [{:name :type}] ...}."
+  [prefix ex]
+  (let [arglists (let [a (:arglists ex)] (if (and (seq? a) (= 'quote (first a))) (second a) a))
+        _ (when-not (= 1 (count arglists))
+            (export-error ex (if (seq arglists)
+                               "only functions with a single arity can be exported"
+                               "only functions (defn) can be exported")))
+        params (first arglists)
+        _ (when (some #{'&} params) (export-error ex "variadic functions cannot be exported"))
+        _ (when-not (every? symbol? params)
+            (export-error ex "parameters of exported functions must be plain symbols (no destructuring)"))
+        ret-tag (or (:tag (meta params)) (:tag ex))
+        ret (c-type ex ret-tag "the result")
+        _ (when-not (:out ret) (export-error ex "void is only valid as a result type"))
+        cname (let [e (:export ex)]
+                (if (string? e) e (str prefix "_" (c-ident (:sym ex)))))
+        _ (when-not (re-matches #"[A-Za-z_][A-Za-z0-9_]*" cname)
+            (export-error ex (str "\"" cname "\" is not a C identifier")))
+        pnames (reduce (fn [acc p]
+                         (let [n (c-ident p)
+                               n (if (or (c-keywords n) (some #{n} acc)) (str n "_" (count acc)) n)]
+                           (conj acc n)))
+                       [] params)]
+    (assoc ex
+           :c-name cname
+           :ret ret
+           :params (mapv (fn [p n]
+                           (let [t (c-type ex (:tag (meta p)) (str "parameter " p))]
+                             (when-not (:in t) (export-error ex "void is only valid as a result type"))
+                             {:name n :type t}))
+                         params pnames))))
+
+(defn- c-decl [ret params-str name]
+  (let [r (or (:ret ret) (:c ret))]
+    (str r (if (str/ends-with? r "*") "" " ") name "(" params-str ")")))
+
+(defn- params-str [params]
+  (if (empty? params)
+    "void"
+    (str/join ", " (for [{:keys [name type]} params]
+                     (let [t (:c type)] (str t (if (str/ends-with? t "*") "" " ") name))))))
+
+(defn emit-lib-api
+  "The C API of a library: {:h public header, :c wrappers}.
+  sigs: export-signature results; init-nss: namespaces to initialize, in order."
+  [{:keys [prefix sigs init-nss header-include]}]
+  (let [guard (str (str/upper-case prefix) "_H")
+        h (StringBuilder.)
+        c (StringBuilder.)]
+    (binding [*sb* h *indent* ""]
+      (line "/* Generated by cclojure: C API of the " prefix " library. */")
+      (line "#ifndef " guard)
+      (line "#define " guard)
+      (line "")
+      (line "#include <stdbool.h>")
+      (line "#include <stdint.h>")
+      (line "")
+      (line "#ifdef __cplusplus")
+      (line "extern \"C\" {")
+      (line "#endif")
+      (line "")
+      (line "/* Every function may be called from any thread; calls are serialized.")
+      (line "   The first call initializes the library (runs its namespaces' top-level")
+      (line "   forms); " prefix "_init does that explicitly.")
+      (line "")
+      (line "   If a call throws, it returns 0, 0.0, false or NULL and")
+      (line "   " prefix "_last_error() describes the exception (\"class: message\");")
+      (line "   after a call that returns normally it is NULL. Strings returned by the")
+      (line "   library are malloc'd and owned by the caller (free with " prefix "_free);")
+      (line "   string arguments are copied, and NULL stands for nil. */")
+      (line "")
+      (line "/* Returns 0 on success, -1 if initialization threw. */")
+      (line "int " prefix "_init(void);")
+      (line "const char *" prefix "_last_error(void);")
+      (line "void " prefix "_free(void *p);")
+      (doseq [s sigs]
+        (line "")
+        (line "/* " (:ns s) "/" (:sym s)
+              (when-let [d (:doc s)] (str "\n   " (str/replace (str/trim d) #"\s*\n\s*" "\n   ")))
+              " */")
+        (line (c-decl (:ret s) (params-str (:params s)) (:c-name s)) ";"))
+      (line "")
+      (line "#ifdef __cplusplus")
+      (line "}")
+      (line "#endif")
+      (line "")
+      (line "#endif"))
+    (binding [*sb* c *indent* ""]
+      (line "/* Generated by cclojure: wrappers of the " prefix " library's C API. */")
+      (line "#include \"cclj.h\"")
+      (doseq [ns (distinct (concat init-nss (map :ns sigs)))]
+        (line "#include \"" (header-name ns) "\""))
+      (line "#include \"" header-include "\"")
+      (line "#include <stdlib.h>")
+      (line "")
+      (line "static void lib_init(void) {")
+      (indented (doseq [ns init-nss] (line (init-name ns) "();")))
+      (line "}")
+      (line "")
+      (line "int " prefix "_init(void) { return rt_lib_call(NULL, NULL, lib_init) ? 0 : -1; }")
+      (line "const char *" prefix "_last_error(void) { return rt_lib_error(); }")
+      (line "void " prefix "_free(void *p) { free(p); }")
+      (doseq [{:keys [c-name ret params cname] :as s} sigs]
+        (let [frame (str c-name "__frame")
+              void? (= "void" (:ret ret))
+              rtype (or (:ret ret) (:c ret))]
+          (line "")
+          ;; arguments and result live in the host's frame as C values; the
+          ;; call itself runs inside rt_lib_call
+          (line "struct " frame " {"
+                (str/join " " (for [{:keys [name type]} params] (str (:c type) " " name ";")))
+                (when-not void? (str " " rtype " ret;"))
+                (when (and void? (empty? params)) " char unused;")
+                " };")
+          (line "static void " c-name "__call(void *p) {")
+          (indented
+           (line "struct " frame " *f = p;")
+           (doseq [[i {:keys [name type]}] (map-indexed vector params)]
+             (line "rt_argbuf[" i "] = " ((:in type) (str "f->" name)) ";"))
+           (let [call (str "rt_call(" cname ", " (count params) ", rt_argbuf)")]
+             (if void?
+               (line ((:out ret) call) ";")
+               (line "f->ret = " ((:out ret) call) ";"))))
+          (line "}")
+          (line (c-decl ret (params-str params) c-name) " {")
+          (indented
+           (line "struct " frame " f = {" (str/join ", " (or (seq (concat (map :name params) (when-not void? [(:fail ret)]))) ["0"])) "};")
+           (line "if (!rt_lib_call(" c-name "__call, &f, lib_init)) return" (if void? "" (str " " (:fail ret))) ";")
+           (when-not void? (line "return f.ret;")))
+          (line "}"))))
+    {:h (str h) :c (str c)}))

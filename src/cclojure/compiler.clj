@@ -101,18 +101,24 @@
         (cerror (str "Reading " path ": " (.getMessage (or (.getCause e) e))) {:file path})))))
 
 (defn load-program
-  "Reads the entry file and, transitively, every program namespace it requires,
-  found on `source-paths` (plus the root implied by the entry file).
-  Returns namespaces in load order (dependencies first):
-  [{:ns str :file path :forms [...] :requires [str]}]; the entry is last."
-  [entry-file source-paths]
-  (let [entry (io/file entry-file)
-        {:keys [forms]} (load-file-forms entry 'user)
-        nsf (ns-form forms)
-        entry-ns (if nsf (second nsf) 'user)
-        roots (distinct (keep identity (concat (when nsf [(source-root entry entry-ns)])
+  "Reads the entry files and, transitively, every program namespace they
+  require, found on `source-paths` (plus the roots implied by the entry
+  files). Returns {:units [{:ns str :file path :forms [...] :requires [str]}]
+  in load order (dependencies first), :entries [ns str per entry file]}."
+  [entry-files source-paths]
+  (let [entries (for [f entry-files]
+                  (let [file (io/file f)
+                        {:keys [forms]} (load-file-forms file 'user)
+                        nsf (ns-form forms)
+                        ns (if nsf (second nsf) 'user)]
+                    {:file f :forms forms :ns (str ns)
+                     :root (when nsf (source-root file ns))
+                     :dir (.getParentFile (.getCanonicalFile file))}))
+        _ (doseq [[ns es] (group-by :ns entries) :when (> (count es) 1)]
+            (cerror (str "Namespace " ns " is in several entry files: " (str/join ", " (map :file es)))))
+        roots (distinct (keep identity (concat (map :root entries)
                                                (map io/file source-paths)
-                                               [(.getParentFile (.getCanonicalFile entry))])))
+                                               (map :dir entries))))
         units (atom {})
         order (atom [])]
     (letfn [(requires-of [forms]
@@ -145,16 +151,48 @@
                       (visit r rfile rforms (conj path ns)))))
                 (swap! units assoc-in [ns :state] :done)
                 (swap! order conj ns)))]
-      (visit (str entry-ns) (str entry-file) forms [])
-      (mapv #(dissoc (get @units %) :state) @order))))
+      (doseq [{:keys [ns file forms]} entries]
+        (when-not (get @units ns)
+          (visit ns (str file) forms [])))
+      {:units (mapv #(dissoc (get @units %) :state) @order)
+       :entries (mapv :ns entries)})))
 
 (defn- check-c-names [nss]
   (doseq [[prefix group] (group-by a/ns-c-prefix nss)]
     (when (> (count group) 1)
       (cerror (str "Namespaces " (str/join " and " group) " map to the same C name " prefix)))
     ;; its header would shadow a runtime or library header
-    (when (or (= prefix "cclj") (str/starts-with? prefix "clojure_"))
+    (when (or (= prefix "cclj") (str/starts-with? prefix "cclj_") (str/starts-with? prefix "clojure_"))
       (cerror (str "Namespace name " (first group) " is reserved by the C runtime")))))
+
+(defn- analyze-units
+  "Analyzes the prelude, then each unit in order, in the current a/*state*.
+  Returns [{:ns :items}]."
+  [units]
+  (analyze-prelude)
+  (doall
+   (for [{:keys [ns file forms]} units]
+     (do (a/enter-ns! ns)
+         (try {:ns ns :items (map :node (analyze-all forms))}
+              (catch clojure.lang.ExceptionInfo e
+                (throw (ex-info (.getMessage e) (assoc (ex-data e) :file file) e))))))))
+
+(defn- emit-units
+  "{file-name text} of the C modules of analyzed units. `entry-ns` (or nil, for
+  a library) gets main() instead of a header."
+  [analyzed units entry-ns]
+  (let [globals (:ns-globals @a/*state*)]
+    (into {}
+          (mapcat (fn [{:keys [ns items]} {:keys [requires]}]
+                    (let [entry? (= ns entry-ns)
+                          {:keys [c h]} (e/emit-ns-unit
+                                         {:ns ns :items items :entry? entry?
+                                          :globals (vals (get globals ns))
+                                          :requires requires
+                                          :main (when entry? (get-in globals [ns '-main :cname]))})]
+                      (cond-> [[(str (a/ns-c-prefix ns) ".c") c]]
+                        h (conj [(str (a/ns-c-prefix ns) ".h") h]))))
+                  analyzed units))))
 
 (defn compile-program
   "Compiles a program: the entry file and the program namespaces it requires.
@@ -162,32 +200,54 @@
   plus a .h for each required (non-entry) namespace. Library functions are not
   included: modules include the library headers and link against libcclj.a."
   [entry-file {:keys [source-paths]}]
-  (let [units (load-program entry-file source-paths)
-        entry (last units)
-        _ (check-c-names (map :ns units))]
+  (let [units (:units (load-program [entry-file] source-paths))
+        entry-ns (:ns (last units))]
+    (check-c-names (map :ns units))
     (binding [a/*state* (a/new-state)]
-      (analyze-prelude)
-      (let [analyzed (doall
-                      (for [{:keys [ns file forms]} units]
-                        (do (a/enter-ns! ns)
-                            (try {:ns ns :items (map :node (analyze-all forms))}
-                                 (catch clojure.lang.ExceptionInfo e
-                                   (throw (ex-info (.getMessage e) (assoc (ex-data e) :file file) e)))))))
-            globals (:ns-globals @a/*state*)
-            entry-ns (:ns entry)
-            entry-c (str (a/ns-c-prefix entry-ns) ".c")]
-        {:entry entry-c
-         :files (into {}
-                      (mapcat (fn [{:keys [ns items]} {:keys [requires]}]
-                                (let [entry? (= ns entry-ns)
-                                      {:keys [c h]} (e/emit-ns-unit
-                                                     {:ns ns :items items :entry? entry?
-                                                      :globals (vals (get globals ns))
-                                                      :requires requires
-                                                      :main (when entry? (get-in globals [ns '-main :cname]))})]
-                                  (cond-> [[(str (a/ns-c-prefix ns) ".c") c]]
-                                    h (conj [(str (a/ns-c-prefix ns) ".h") h]))))
-                              analyzed units))}))))
+      (let [analyzed (analyze-units units)]
+        {:entry (str (a/ns-c-prefix entry-ns) ".c")
+         :files (emit-units analyzed units entry-ns)}))))
+
+(def lib-api-file "cclj_lib_api.c")
+
+(defn compile-lib
+  "Compiles the namespaces of `files` (and those they require) into a library
+  whose C API is their ^:export functions, named <prefix>_<fn>.
+  Returns {:prefix :header text :exports [c names]
+           :files {file-name text}}, :files holding the modules, the wrappers
+  (cclj_lib_api.c) and the header (as include/<prefix>.h)."
+  [files {:keys [source-paths prefix]}]
+  (let [{:keys [units entries]} (load-program files source-paths)
+        file-of (into {} (map (juxt :ns :file) units))]
+    (check-c-names (map :ns units))
+    (when-not (re-matches #"[A-Za-z_][A-Za-z0-9_]*" prefix)
+      (cerror (str "Library prefix \"" prefix "\" is not a C identifier (use --prefix)")))
+    (binding [a/*state* (a/new-state)]
+      (let [analyzed (analyze-units units)
+            exports (:exports @a/*state*)
+            sigs (mapv #(e/export-signature prefix (assoc % :file (file-of (:ns %)))) exports)
+            reserved (set (map #(str prefix %) ["_init" "_last_error" "_free"]))]
+        (doseq [s sigs]
+          (when (:private s)
+            (cerror (str "Cannot export private " (:ns s) "/" (:sym s)) {:file (:file s) :line (:line s)}))
+          (when (reserved (:c-name s))
+            (cerror (str "Exported name " (:c-name s) " is reserved by the library API")
+                    {:file (:file s) :line (:line s)})))
+        (doseq [[n ss] (group-by :c-name sigs) :when (> (count ss) 1)]
+          (cerror (str "Exported functions " (str/join " and " (map #(str (:ns %) "/" (:sym %)) ss))
+                       " share the C name " n " (give one a name with ^{:export \"c_name\"})")))
+        (when (empty? sigs)
+          (binding [*out* *err*]
+            (println "warning: the library exports no functions (mark them with ^:export)")))
+        (let [header-path (str "include/" prefix ".h")
+              {:keys [h c]} (e/emit-lib-api {:prefix prefix :sigs sigs :init-nss entries
+                                             :header-include header-path})]
+          {:prefix prefix
+           :header h
+           :exports (concat (sort reserved) (map :c-name sigs))
+           :files (assoc (emit-units analyzed units nil)
+                         lib-api-file c
+                         header-path h)})))))
 
 (defn compile-string
   "C source of a single-namespace program given as text (requires of
@@ -224,7 +284,7 @@
 (def runtime-files ["cclj.h" "gc.c" "core.c" "coll.c" "str.c"])
 
 (def ^:private compiler-sources
-  ["cclojure/prelude.clj" "cclojure/analyzer.clj" "cclojure/emit.clj"
+  ["cclojure/prelude.clj" "cclojure/analyzer.clj" "cclojure/emit.clj" "cclojure/compiler.clj"
    "cclojure/macros.clj" "cclojure/prims.clj"])
 
 (defn- runtime-sources
@@ -253,8 +313,9 @@
 (def ^:private mac? (str/includes? (str/lower-case (System/getProperty "os.name")) "mac"))
 
 (def section-flags
-  "Each function and global in its own section, so the linker can drop unused ones."
-  ["-ffunction-sections" "-fdata-sections"])
+  "Each function and global in its own section, so the linker can drop unused
+  ones; position independent, so the code can go into shared libraries."
+  ["-ffunction-sections" "-fdata-sections" "-fPIC" "-fno-common"])
 
 (def dead-strip-flags (if mac? ["-Wl,-dead_strip"] ["-Wl,--gc-sections"]))
 
@@ -307,3 +368,80 @@
            :let [f (if (= name entry) (io/file entry-path) (io/file dir name))]
            :when (do (spit f text) (str/ends-with? name ".c"))]
        (str f)))))
+
+;; --------------------------------------------------------------- libraries
+
+(defn lib-kind
+  "Kind of library a file name asks for: :static (.a) or :shared (.so, .dylib)."
+  [path]
+  (cond (str/ends-with? path ".a") :static
+        (or (str/ends-with? path ".so") (str/ends-with? path ".dylib")) :shared
+        :else (cerror (str "Library name must end in .a (static), .so or .dylib (shared): " path))))
+
+(defn default-prefix
+  "C prefix for a library file name: lib/libmath-utils.a -> math_utils."
+  [path]
+  (-> (.getName (io/file path))
+      (str/replace #"\.(a|so|dylib)$" "")
+      (str/replace #"^lib" "")
+      (e/c-ident)))
+
+(defn- delete-tree [f]
+  (doseq [x (reverse (file-seq (io/file f)))] (io/delete-file x true)))
+
+(defn build-lib
+  "Compiles the namespaces of `files` into a static (.a) or shared (.so,
+  .dylib) library at `out`, and writes its header next to it
+  (<prefix>.h). Returns {:lib path :header path :exports [names]}."
+  [files out {:keys [cc cflags source-paths prefix keep-c]
+              :or {cc "cc" cflags default-cflags} :as opts}]
+  (let [kind (lib-kind out)
+        prefix (or prefix (default-prefix out))
+        lib (compile-lib files {:source-paths source-paths :prefix prefix})
+        rt (runtime-lib (assoc opts :cc cc :cflags cflags))
+        out-file (.getAbsoluteFile (io/file out))
+        out-dir (.getParentFile out-file)
+        tmp (.toFile (java.nio.file.Files/createTempDirectory "cclj-lib" (make-array java.nio.file.attribute.FileAttribute 0)))
+        sym (fn [n] (if mac? (str "_" n) n))]
+    (try
+      (.mkdirs out-dir)
+      (doseq [[name text] (:files lib)]
+        (let [f (io/file tmp name)] (.mkdirs (.getParentFile f)) (spit f text)))
+      (let [objs (doall (for [name (sort (keys (:files lib))) :when (str/ends-with? name ".c")]
+                          (let [o (str (subs name 0 (- (count name) 2)) ".o")]
+                            (apply sh! (concat [cc "-c"] cflags section-flags ["-I" rt name "-o" o] [:dir tmp]))
+                            o)))
+            rt-lib (str rt "/libcclj.a")]
+        (spit (io/file tmp "exports.txt") (str (str/join "\n" (map sym (:exports lib))) "\n"))
+        (spit (io/file tmp "exports.map")
+              (str "{ global: " (str/join " " (map #(str % ";") (:exports lib))) " local: *; };\n"))
+        (case kind
+          :static
+          ;; one relocatable object in which only the API is global, so the
+          ;; runtime's names cannot clash with the host's
+          (let [combined "lib.o"]
+            (apply sh! (concat [cc "-r" "-nostdlib" "-o" combined] objs [rt-lib]
+                               (when mac? ["-Wl,-exported_symbols_list,exports.txt"])
+                               [:dir tmp]))
+            (when-not mac?
+              (sh! "objcopy" "--keep-global-symbols=exports.txt" combined :dir tmp))
+            (io/delete-file out-file true)
+            (sh! "ar" "rcs" (str out-file) combined :dir tmp))
+          :shared
+          (apply sh! (concat [cc] (if mac?
+                                    ["-dynamiclib" "-install_name" (str "@rpath/" (.getName out-file))]
+                                    ["-shared"])
+                             ["-o" (str out-file)] objs [rt-lib "-lm" "-lpthread"]
+                             (if mac?
+                               ["-Wl,-exported_symbols_list,exports.txt" "-Wl,-dead_strip"]
+                               ["-Wl,--version-script=exports.map" "-Wl,--gc-sections"])
+                             [:dir tmp])))
+        (let [header (io/file out-dir (str prefix ".h"))]
+          (spit header (:header lib))
+          (when keep-c
+            (let [src-dir (io/file out-dir (str prefix "_c"))]
+              (delete-tree src-dir)
+              (doseq [[name text] (:files lib)]
+                (let [f (io/file src-dir name)] (.mkdirs (.getParentFile f)) (spit f text)))))
+          {:lib (str out-file) :header (str header) :exports (:exports lib)}))
+      (finally (delete-tree tmp)))))

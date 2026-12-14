@@ -34,6 +34,7 @@ fib 30 = 832040
 bin/cclj build   prog.clj [-o prog] [--src DIR] [--cc clang] [--keep-c]   # native executable
 bin/cclj compile prog.clj [-o prog.c] [--src DIR]                        # C source only
 bin/cclj run     prog.clj [--src DIR] [args...]                          # build in a temp dir and run
+bin/cclj lib     a.clj... [-o libx.a|libx.so|libx.dylib] [--prefix x] [--src DIR]   # C library + x.h
 bin/cclj runtime DIR                                                     # copy the runtime sources
 ```
 
@@ -95,6 +96,77 @@ uses `map`, links 14 of the library's 229 functions.
 
 A program runs its top-level forms in order. If it defines `-main`, `-main` is
 then called with the command line arguments.
+
+### C libraries
+
+`cclj lib` builds a static (`.a`) or shared (`.so`, `.dylib`) library that C
+(or anything with a C FFI) can call, plus its header. The files given are the
+library's namespaces; the namespaces they require are compiled in too. The C
+API is the functions marked `^:export`, with type hints for the C types:
+
+```clojure
+(ns mathlib.core)
+
+(defn ^:export ^long add "Adds two numbers." [^long a ^long b] (+ a b))
+(defn ^:export greet ^String [^String who] (str "Hello, " who "!"))
+(defn ^{:export "mathlib_version"} ^String version [] "1.0")
+```
+
+```
+$ bin/cclj lib src/mathlib/core.clj -o out/libmathlib.a      # or .so / .dylib
+wrote out/libmathlib.a and out/mathlib.h
+$ cc -I out host.c out/libmathlib.a -lm -lpthread -o host
+```
+
+```c
+/* out/mathlib.h (excerpt) */
+int mathlib_init(void);
+const char *mathlib_last_error(void);
+void mathlib_free(void *p);
+
+/* mathlib.core/add
+   Adds two numbers. */
+int64_t mathlib_add(int64_t a, int64_t b);
+char *mathlib_greet(const char *who);
+char *mathlib_version(void);
+```
+
+- **Names**: `<prefix>_<fn>`, with `-` as `_`, `?` as `_p` and `!` as
+  `_bang`. The prefix comes from the library file name (`libmathlib.a` gives
+  `mathlib`), or from `--prefix`. `^{:export "c_name"}` sets the C name
+  directly.
+- **Types**: `long` (`int64_t`), `int` (`int32_t`, range checked), `double`,
+  `boolean` (`bool`) and `String`. A `String` argument is a `const char *`
+  that is copied, with `NULL` meaning nil. A `String` result is a malloc'd
+  `char *` (any other value is converted with `str`) that the caller frees
+  with `<prefix>_free`. `void` is allowed as a result. Exported functions
+  must have one arity, no `&` rest arguments and no destructuring, and every
+  parameter and the result need a hint. Anything else is a compile error.
+- **Initialization**: the first call runs the top-level forms of the
+  library's namespaces, dependencies first. `<prefix>_init()` does it
+  explicitly and returns -1 if they throw.
+- **Errors**: if a call throws, it returns 0, 0.0, false or NULL, and
+  `<prefix>_last_error()` describes the exception, e.g.
+  `clojure.lang.ExceptionInfo: negative {:x -1}`. After a call that returns
+  normally, `<prefix>_last_error()` returns NULL. The error is kept per
+  thread.
+- **Threads**: any thread may call the library, but calls are serialized,
+  because the runtime is single-threaded. Clojure values never leave the
+  library, so the host holds no references the garbage collector would need
+  to know about.
+- **Stack**: calls run on the calling thread's stack. A program gets a 512 MB
+  stack, but a library call does not, so deep recursion needs a thread with a
+  large stack.
+- **Symbols**: only the API is exported. A static library is a single object
+  in which every runtime and library symbol is local, so none can clash with
+  the host's. A shared library is linked with an export list. Both contain
+  only the code the API can reach. Hosts linking the static library need
+  `-lm -lpthread`.
+- `--keep-c` also writes the generated C next to the library (`<prefix>_c/`).
+
+On Linux, static libraries are made with `ld -r` and `objcopy`, and shared
+ones with a version script. These paths are untested; the macOS ones are
+tested.
 
 Runtime environment variables:
 
@@ -239,6 +311,12 @@ multi-namespace program whose entry namespace is in `main.clj`
 (`tests/programs/16_namespaces`). Its expected output in `tests/expected` is
 what the same program prints on the JVM (`tests/jvm-run.clj`), so the suite
 checks the compiled program against real Clojure.
+
+Each directory in `tests/libs` is a C library and a C host program
+(`host.c`) that uses it. Each library is built both static and shared, and
+the host's output must match `expected.out`. `tests/libs/counter` covers
+every C type, errors, state across calls, and 4 host threads allocating
+heavily through the library.
 
 ## Performance
 

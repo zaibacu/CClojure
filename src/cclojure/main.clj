@@ -5,6 +5,8 @@
                                        go next to out.c, one .c/.h each)
     cclj build   in.clj [-o program]   translate and compile to an executable
     cclj run     in.clj [args...]      build into a temp dir and run
+    cclj lib     in.clj... -o libx.a   build a static (.a) or shared (.so,
+                                       .dylib) C library and its header x.h
     cclj runtime DIR                   copy the C runtime sources into DIR
 
   Required namespaces are looked up like Clojure does (app.my-util in
@@ -19,6 +21,7 @@
   (println "usage: cclj compile <file.clj> [-o out.c] [--src DIR]...")
   (println "       cclj build   <file.clj> [-o program] [--src DIR]... [--cc CC] [--keep-c]")
   (println "       cclj run     <file.clj> [--src DIR]... [args...]")
+  (println "       cclj lib     <file.clj>... [-o libname.a|.so|.dylib] [--prefix name] [--src DIR]... [--cc CC] [--keep-c]")
   (println "       cclj runtime <dir>"))
 
 (defn- parse-opts [args]
@@ -28,6 +31,7 @@
         "-o" (recur (rest more) (assoc opts :out (first more)))
         "--cc" (recur (rest more) (assoc opts :cc (first more)))
         "--keep-c" (recur more (assoc opts :keep-c true))
+        "--prefix" (recur (rest more) (assoc opts :prefix (first more)))
         ("--src" "-I") (recur (rest more) (update opts :source-paths (fnil conj []) (first more)))
         (recur more (update opts :positional conj a)))
       opts)))
@@ -56,7 +60,7 @@
 
 (defn -main [& argv]
   (let [[cmd & args] argv
-        {:keys [positional out cc keep-c source-paths]} (parse-opts args)
+        {:keys [positional out cc keep-c source-paths prefix]} (parse-opts args)
         file (first positional)
         copts {:source-paths source-paths}
         status
@@ -85,6 +89,14 @@
               (let [pb (doto (ProcessBuilder. ^java.util.List (into [exe] (rest positional)))
                          (.inheritIO))]
                 (.waitFor (.start pb))))
+            "lib"
+            (let [out (or out (str "lib" (c/default-prefix (base-name file)) ".a"))
+                  {:keys [lib header]} (c/build-lib positional out
+                                                    (cond-> {:source-paths source-paths :keep-c keep-c}
+                                                      cc (assoc :cc cc)
+                                                      prefix (assoc :prefix prefix)))]
+              (println "wrote" lib "and" header)
+              0)
             "runtime"
             (do (c/write-runtime file) 0)
             (do (usage) 2))

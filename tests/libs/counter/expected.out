@@ -1,0 +1,25 @@
+init counter.impl
+init counter.api
+init counter.extra
+init: 0
+version 1.0
+incr: 1 2 1
+summary a=2,b=1
+keys 2
+keys after reset 0
+twice 42 scale 4.5
+ratio 0.25
+ratio 1/0 -> java.lang.ArithmeticException: Divide by zero
+to-int 5e9 -> java.lang.IllegalArgumentException: Value out of range for int: 5000000000
+to-int 7 = 7
+to-int 7 -> (no error)
+fail -> clojure.lang.ExceptionInfo: boom {:code 7}
+shout [HI THERE ]
+shout nil returns NULL
+shout nil error reported: yes
+all-positive 1 0
+worker w checksum 266269708400 ok
+worker x checksum 266269708400 ok
+worker y checksum 266269708400 ok
+worker z checksum 266269708400 ok
+summary w=200,x=200,y=200,z=200

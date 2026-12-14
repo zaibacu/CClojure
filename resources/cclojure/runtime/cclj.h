@@ -91,6 +91,7 @@ void *rt_alloc(size_t nbytes);          /* zeroed, garbage collected */
 void *rt_alloc_perm(size_t nbytes);     /* zeroed, never collected, never scanned */
 void  rt_gc_add_root(void *start, size_t nbytes);
 void  rt_gc_init(void *stack_bottom);
+void *rt_gc_set_stack_bottom(void *stack_bottom);   /* returns the previous one */
 void  rt_gc_collect(void);
 size_t rt_gc_heap_bytes(void);
 #define NEW(T, tagv) ({ T *_o = (T *)rt_alloc(sizeof(T)); _o->h.tag = (tagv); _o; })
@@ -99,6 +100,12 @@ size_t rt_gc_heap_bytes(void);
 /* Startup / exceptions                                                */
 /* ------------------------------------------------------------------ */
 void rt_init(int argc, char **argv, void *stack_bottom);
+
+/* Embedding: entry points of a Clojure library called from C (see core.c). */
+bool rt_lib_call(void (*fn)(void *), void *arg, void (*init)(void));
+const char *rt_lib_error(void);
+int32_t rt_lib_to_i32(V v);
+char *rt_lib_to_cstr(V v);
 /* Runs `program` on a thread with a large stack; returns the exit status. */
 int rt_main(int argc, char **argv, void (*program)(void));
 void rt_exit(int code) __attribute__((noreturn));

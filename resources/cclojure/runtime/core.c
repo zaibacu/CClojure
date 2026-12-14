@@ -147,21 +147,131 @@ bool rt_exc_matches(V e, const char *cls) {
   return false;
 }
 
+/* "class: message data" of a thrown value, as the JVM prints it. */
+static void describe_exception(Buf *b, V e) {
+  if (rt_type(e) == T_EXC) {
+    Exc *x = (Exc *)e;
+    buf_puts(b, x->cls);
+    if (x->msg) { buf_puts(b, ": "); rt_print_to(b, x->msg, false); }
+    if (x->data && !strcmp(x->cls, "clojure.lang.ExceptionInfo")) { buf_puts(b, " "); rt_print_to(b, x->data, true); }
+  } else {
+    buf_puts(b, "(thrown value) ");
+    rt_print_to(b, e, true);
+  }
+}
+
 static void print_uncaught(V e) {
   rt_flush_all();
   Buf b = {0};
-  if (rt_type(e) == T_EXC) {
-    Exc *x = (Exc *)e;
-    buf_puts(&b, "Exception in thread \"main\" ");
-    buf_puts(&b, x->cls);
-    if (x->msg) { buf_puts(&b, ": "); rt_print_to(&b, x->msg, false); }
-    if (x->data && !strcmp(x->cls, "clojure.lang.ExceptionInfo")) { buf_puts(&b, " "); rt_print_to(&b, x->data, true); }
-  } else {
-    buf_puts(&b, "Exception in thread \"main\" (thrown value) ");
-    rt_print_to(&b, e, true);
-  }
+  buf_puts(&b, "Exception in thread \"main\" ");
+  describe_exception(&b, e);
   buf_putc(&b, '\n');
   fwrite(b.data, 1, b.len, stderr);
+  free(b.data);
+}
+
+/* ------------------------------------------------------------- embedding
+
+   A library built from Clojure code is called from a C host that owns main(),
+   the threads and the stacks. Every exported function goes through
+   rt_lib_call, which
+   - serializes callers: the runtime is single-threaded, so one call runs at a
+     time (a recursive lock, so a callback from Clojure into C may call back
+     into the library);
+   - initializes the runtime and the library's namespaces on first use;
+   - makes the collector scan the stack from here down: values held by the
+     host between calls are C values (numbers, copied strings), never V;
+   - catches whatever the call throws and keeps its description for
+     rt_lib_error. */
+
+static pthread_mutex_t lib_lock;
+static pthread_once_t lib_once = PTHREAD_ONCE_INIT;
+static int lib_depth;
+static enum { LIB_NEW, LIB_READY, LIB_FAILED } lib_state;
+static char *lib_init_error;
+static __thread char *lib_error;
+
+static void lib_lock_init(void) {
+  pthread_mutexattr_t a;
+  pthread_mutexattr_init(&a);
+  pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+  pthread_mutex_init(&lib_lock, &a);
+}
+
+static char *copy_buf(Buf *b) {
+  char *s = malloc(b->len + 1);
+  if (!s) abort();
+  memcpy(s, b->data ? b->data : "", b->len);
+  s[b->len] = 0;
+  free(b->data);
+  return s;
+}
+
+bool __attribute__((noinline)) rt_lib_call(void (*fn)(void *), void *arg, void (*init)(void)) {
+  pthread_once(&lib_once, lib_lock_init);
+  pthread_mutex_lock(&lib_lock);
+  volatile char marker = 0;
+  void *saved_bottom = NULL;
+  bool outer = lib_depth++ == 0;
+  if (outer) {
+    static bool runtime_ready;
+    if (!runtime_ready) { rt_init(0, NULL, (void *)&marker); runtime_ready = true; }
+    saved_bottom = rt_gc_set_stack_bottom((void *)&marker);
+  }
+  free(lib_error);
+  lib_error = NULL;
+  volatile bool ok = true;
+  rt_handler h;
+  rt_push_handler(&h);
+  if (_setjmp(h.jb) == 0) {
+    if (lib_state == LIB_NEW) {
+      lib_state = LIB_FAILED;           /* until init returns */
+      init();
+      lib_state = LIB_READY;
+    } else if (lib_state == LIB_FAILED) {
+      rt_error("java.lang.IllegalStateException", "library initialization failed: %s",
+               lib_init_error ? lib_init_error : "(in progress)");
+    }
+    if (fn) fn(arg);
+    rt_pop_handler(&h);
+  } else {
+    ok = false;
+    Buf b = {0};
+    describe_exception(&b, rt_exc);
+    lib_error = copy_buf(&b);
+    if (lib_state == LIB_FAILED && !lib_init_error) lib_init_error = strdup(lib_error);
+    rt_exc = NIL;
+  }
+  rt_flush_all();
+  if (outer) rt_gc_set_stack_bottom(saved_bottom);
+  lib_depth--;
+  pthread_mutex_unlock(&lib_lock);
+  return ok;
+}
+
+/* Description of the exception thrown by this thread's last call into the
+   library, or NULL if it returned normally. */
+const char *rt_lib_error(void) { return lib_error; }
+
+int32_t rt_lib_to_i32(V v) {
+  int64_t n = rt_to_i64(v);
+  if (n < INT32_MIN || n > INT32_MAX) {
+    Buf b = {0};
+    rt_print_to(&b, v, false);
+    char *s = copy_buf(&b);
+    char msg[128];
+    snprintf(msg, sizeof msg, "Value out of range for int: %s", s);
+    free(s);
+    rt_error("java.lang.IllegalArgumentException", "%s", msg);
+  }
+  return (int32_t)n;
+}
+
+/* malloc'd copy of (str v); NULL for nil. */
+char *rt_lib_to_cstr(V v) {
+  if (v == NIL) return NULL;
+  if (rt_type(v) != T_STRING) v = rt_str_n(1, &v);
+  return strdup(rt_cstr(v));
 }
 
 void rt_throw(V e) {

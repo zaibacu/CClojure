@@ -5,6 +5,10 @@
   .clj file, or a directory holding a multi-namespace program: a source
   root whose entry namespace is in a file named main.clj.
 
+  Each directory in tests/libs is a C library: its src/<name>/*.clj files are
+  compiled with `cclj lib` into lib<name>.a and a shared library, host.c is
+  linked against each, and its output must equal expected.out.
+
     clojure -M:test            run all tests
     clojure -M:test 03 seqs    run tests whose name contains any argument
     clojure -M:test --regen    regenerate expected output with JVM Clojure"
@@ -64,14 +68,55 @@
       (spit (io/file "tests/expected" (str (base f) ".out")) out)
       (println "regenerated" (base f)))))
 
+(def ^:private mac? (str/includes? (str/lower-case (System/getProperty "os.name")) "mac"))
+
+(defn- libs [filters]
+  (->> (.listFiles (io/file "tests/libs"))
+       (filter #(.isDirectory %))
+       (filter (fn [f] (or (empty? filters) (some #(str/includes? (.getName f) %) filters))))
+       (sort-by #(.getName %))))
+
+(defn- run-lib-test
+  "Builds library dir `d` as `kind` (:static or :shared), links host.c, runs it."
+  [d kind tmp]
+  (let [name (.getName d)
+        label (str "lib/" name " (" (clojure.core/name kind) ")")
+        out-dir (io/file tmp (str "lib-" name "-" (clojure.core/name kind)))
+        lib-file (io/file out-dir (str "lib" name (if (= kind :static) ".a" (if mac? ".dylib" ".so"))))
+        host (str out-dir "/host")
+        sources (->> (file-seq (io/file d "src")) (filter #(re-find #"\.cljc?$" (.getName %)))
+                     (map str) sort)
+        t0 (System/nanoTime)]
+    (try
+      (c/build-lib sources (str lib-file) {})
+      (let [{:keys [exit err]} (apply sh/sh (concat ["cc" "-I" (str out-dir) (str d "/host.c")]
+                                                    (if (= kind :static)
+                                                      [(str lib-file) "-lm" "-lpthread"]
+                                                      ["-L" (str out-dir) (str "-l" name) "-lpthread"
+                                                       (str "-Wl,-rpath," out-dir)])
+                                                    ["-o" host]))]
+        (when-not (zero? exit) (throw (ex-info (str "host build failed\n" err) {}))))
+      (let [{:keys [exit out err]} (sh/sh host)
+            expected (slurp (io/file d "expected.out"))
+            ms (quot (- (System/nanoTime) t0) 1000000)]
+        (cond
+          (not (zero? exit)) {:name label :ok false :msg (str "  exit " exit "\n" err)}
+          (not= out expected) {:name label :ok false :msg (first-diff expected out)}
+          :else {:name label :ok true :ms ms}))
+      (catch Exception e
+        {:name label :ok false :msg (str "  " (.getMessage e))}))))
+
 (defn -main [& args]
   (let [regen? (some #{"--regen"} args)
         files (programs (remove #{"--regen"} args))]
     (if regen?
       (regen files)
       (let [tmp (str (java.nio.file.Files/createTempDirectory "cclj-test" (make-array java.nio.file.attribute.FileAttribute 0)))
-            results (doall (for [f files]
-                             (let [r (run-test f tmp)]
+            filters (remove #{"--regen"} args)
+            jobs (concat (for [f files] #(run-test f tmp))
+                         (for [d (libs filters) kind [:static :shared]] #(run-lib-test d kind tmp)))
+            results (doall (for [job jobs]
+                             (let [r (job)]
                                (println (if (:ok r) "PASS" "FAIL") (:name r) (if (:ok r) (str "(" (:ms r) " ms)") ""))
                                (when-not (:ok r) (println (:msg r)))
                                (flush)
