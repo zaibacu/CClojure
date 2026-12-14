@@ -5,3 +5,4 @@
 # build outputs of example programs
 examples/*
 !examples/*.clj
+*.c
