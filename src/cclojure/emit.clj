@@ -109,6 +109,9 @@
     (if (< (int v) 128)
       (str "rt_char(" (int v) ")")
       (add-const! [:char v] (str "rt_char(" (int v) ")")))
+    (instance? java.util.UUID v)
+    (add-const! [:uuid v] (str "rt_uuid_new(" (c-int64 (.getMostSignificantBits ^java.util.UUID v)) ", "
+                               (c-int64 (.getLeastSignificantBits ^java.util.UUID v)) ")"))
     (instance? java.util.regex.Pattern v)
     (add-const! [:regex (str v)] (str "rt_re_pattern(" (const-expr (str v)) ")"))
     (and (seq? v) (empty? v)) "EMPTY_V"

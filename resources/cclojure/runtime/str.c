@@ -270,7 +270,24 @@ static void to_string(Buf *b, V v) {
   switch (rt_type(v)) {
   case T_DOUBLE: print_double_x(b, ((Double *)v)->d, false); return;
   case T_SBUF: buf_put(b, ((SBuf *)v)->data, (size_t)((SBuf *)v)->len); return;
+  case T_FILE: { Str *p = (Str *)((File *)v)->path; buf_put(b, p->data, (size_t)p->len); return; }
+  case T_HOBJ: {
+    V f = rt_hobj_opt(((HObj *)v)->cls, rt_keyword(NULL, "str"));
+    if (f) { V r = rt_call(f, 1, &v); rt_print_to(b, r, false); return; }
+    char q[200]; snprintf(q, sizeof q, "%s@%x", rt_cstr(((HObj *)v)->cls), (unsigned)rt_hash32(v)); buf_puts(b, q);
+    return;
+  }
+  case T_STREAM:
+    if (((Stream *)v)->kind == 3 /* SK_SINK */) {
+      Str *t = (Str *)rt_io_sink_string((Stream *)v);
+      buf_put(b, t->data, (size_t)t->len);
+      return;
+    }
+    { char q[160]; snprintf(q, sizeof q, "%s@%x", ((Stream *)v)->cls, (unsigned)rt_hash32(v)); buf_puts(b, q); }
+    return;
   case T_REGEX: { Str *src = (Str *)((Regex *)v)->src; buf_put(b, src->data, (size_t)src->len); return; }
+  case T_FUTURE: if (rt_thread_text(b, v)) return; rt_print_to(b, v, true); return;
+  case T_UUID: { char t[37]; rt_uuid_text(v, t); buf_puts(b, t); return; }
   case T_STRING: case T_CHAR: case T_EXC: case T_NIL: case T_TRUE: case T_FALSE: case T_LONG:
   case T_RATIO: case T_KEYWORD: case T_SYMBOL:
     rt_print_to(b, v, false); return;
@@ -348,7 +365,52 @@ void rt_print_to(Buf *b, V v, bool r) {
   case T_KEYWORD: case T_SYMBOL: print_named(b, v); return;
   case T_EMPTY: case T_CONS: case T_LAZY: case T_VSEQ: case T_RSEQ: print_seq(b, v, r, "(", ")"); return;
   case T_VECTOR: print_seq(b, v, r, "[", "]"); return;
-  case T_ARRAY: buf_puts(b, "#object[\"[Ljava.lang.Object;\"]"); return;
+  case T_UUID: { char t[37]; rt_uuid_text(v, t); buf_puts(b, "#uuid \""); buf_puts(b, t); buf_puts(b, "\""); return; }
+  case T_HOBJ: {
+    V f = rt_hobj_opt(((HObj *)v)->cls, rt_keyword(NULL, "print"));
+    if (f) { V r = rt_call(f, 1, &v); rt_print_to(b, r, false); return; }
+    char q[60];
+    buf_puts(b, "#object[");
+    buf_puts(b, rt_cstr(((HObj *)v)->cls));
+    snprintf(q, sizeof q, " %p ", (void *)v); buf_puts(b, q);
+    rt_print_to(b, rt_str_n(1, &v), true);
+    buf_puts(b, "]");
+    return;
+  }
+  case T_FILE: {
+    buf_puts(b, "#object[java.io.File ");
+    char q[40]; snprintf(q, sizeof q, "%p ", (void *)v); buf_puts(b, q);
+    rt_print_to(b, ((File *)v)->path, true);
+    buf_puts(b, "]");
+    return;
+  }
+  case T_MATCHER: {
+    Matcher *m = (Matcher *)v;
+    char q[80];
+    snprintf(q, sizeof q, "#object[java.util.regex.Matcher %p \"java.util.regex.Matcher[pattern=", (void *)v);
+    buf_puts(b, q);
+    Str *p = (Str *)((Regex *)m->re)->src;
+    buf_put(b, p->data, (size_t)p->len);
+    snprintf(q, sizeof q, " region=%lld,%lld lastmatch=", (long long)rt_to_i64(rt_matcher_region_start(v)), (long long)rt_to_i64(rt_matcher_region_end(v)));
+    buf_puts(b, q);
+    if (m->first >= 0) buf_put(b, ((Str *)m->str)->data + m->first, (size_t)(m->last - m->first));
+    buf_puts(b, "]\"]");
+    return;
+  }
+  case T_STREAM: {
+    char q[200];
+    const char *c = ((Stream *)v)->cls;
+    snprintf(q, sizeof q, "#object[%s %p \"%s@%x\"]", c, (void *)v, c, (unsigned)rt_hash32(v));
+    buf_puts(b, q);
+    return;
+  }
+  case T_ARRAY: case T_PARR: {
+    char q[128];
+    const char *sig = rt_type(v) == T_ARRAY ? "[Ljava.lang.Object;" : rt_parr_sig(v);
+    snprintf(q, sizeof q, "#object[\"%s\" %p \"%s@%x\"]", sig, (void *)v, sig, (unsigned)rt_hash32(v));
+    buf_puts(b, q);
+    return;
+  }
   case T_SBUF: {
     SBuf *sb = (SBuf *)v;
     if (!r) { buf_put(b, sb->data, (size_t)sb->len); return; }
@@ -366,6 +428,15 @@ void rt_print_to(Buf *b, V v, bool r) {
     return;
   }
   case T_SET: print_seq(b, v, r, "#{", "}"); return;
+  case T_QUEUE:
+    /* Clojure has no print method for queues: the JVM's object form */
+  {
+    char q[128];
+    snprintf(q, sizeof q, "#object[clojure.lang.PersistentQueue %p \"clojure.lang.PersistentQueue@%x\"]",
+             (void *)v, (unsigned)rt_hash32(v));
+    buf_puts(b, q);
+    return;
+  }
   case T_AMAP: case T_HMAP: {
     buf_putc(b, '{');
     bool first = true;
@@ -436,6 +507,8 @@ void rt_print_to(Buf *b, V v, bool r) {
 /* with-out-str captures output in a per-thread stack of buffers */
 static void out_write(const char *s, size_t n) {
   if (rt_out_depth > 0) { buf_put(&rt_self->out_stack[rt_out_depth - 1], s, n); return; }
+  V o = rt_cur_out();
+  if (o != rt_out_root) { rt_io_write_utf8(o, s, n); return; }
   rt_blocking_enter();                 /* a full pipe blocks */
   fwrite(s, 1, n, stdout);
   rt_blocking_leave();
@@ -481,13 +554,19 @@ V rt_print_n(int n, V *a) { return emit_args(n, a, false, false); }
 V rt_prn_n(int n, V *a) { return emit_args(n, a, true, true); }
 V rt_pr_n(int n, V *a) { return emit_args(n, a, true, false); }
 V rt_newline(void) { out_write("\n", 1); return NIL; }
-V rt_flush(void) { if (!rt_out_depth) rt_flush_all(); return NIL; }
+V rt_flush(void) {
+  if (rt_out_depth) return NIL;
+  V o = rt_cur_out();
+  if (o == rt_out_root) rt_flush_all(); else rt_io_flush(o);
+  return NIL;
+}
 V rt_print_err_n(int n, V *a) {
   fflush(stdout);
   Buf b = {0};
   print_args(&b, n, a, false);
   buf_putc(&b, '\n');
-  fwrite(b.data, 1, b.len, stderr);
+  V e = rt_cur_err();
+  if (e == rt_err_root) fwrite(b.data, 1, b.len, stderr); else rt_io_write_utf8(e, b.data, b.len);
   free(b.data);
   return NIL;
 }
@@ -512,19 +591,11 @@ V rt_str_n(int n, V *a) {
 
 V rt_read_line(void) {
   fflush(stdout);
-  char *line = NULL;
-  size_t cap = 0;
-  rt_blocking_enter();
-  ssize_t n = getline(&line, &cap, stdin);
-  rt_blocking_leave();
-  if (n < 0) { free(line); return NIL; }
-  if (n && line[n - 1] == '\n') n--;
-  if (n && line[n - 1] == '\r') n--;
-  V s = rt_str_from(line, n);
-  free(line);
-  return s;
+  return rt_io_read_line(rt_cur_in());
 }
 V rt_slurp(V path) {
+  if (rt_type(path) == T_STREAM) return rt_io_slurp(path);
+  if (rt_type(path) == T_FILE) path = ((File *)path)->path;
   FILE *f = fopen(rt_cstr(path), "rb");
   if (!f) rt_error("java.io.FileNotFoundException", "%s (No such file or directory)", rt_cstr(path));
   Buf b = {0};
@@ -537,12 +608,16 @@ V rt_slurp(V path) {
   return buf_to_str(&b);
 }
 static V spit_mode(V path, V content, const char *mode) {
+  if (rt_type(path) == T_STREAM) {
+    rt_io_write_str(path, rt_str_n(1, &content));
+    rt_io_close(path);
+    return NIL;
+  }
+  if (rt_type(path) == T_FILE) path = ((File *)path)->path;
   FILE *f = fopen(rt_cstr(path), mode);
   if (!f) rt_error("java.io.FileNotFoundException", "%s (cannot open)", rt_cstr(path));
-  Buf b = {0};
-  rt_print_to(&b, content, false);
-  fwrite(b.data, 1, b.len, f);
-  free(b.data);
+  Str *t = (Str *)rt_str_n(1, &content);
+  fwrite(t->data, 1, (size_t)t->len, f);
   fclose(f);
   return NIL;
 }
@@ -827,10 +902,10 @@ V rt_str_join2(V sep, V coll) {
   Buf b = {0};
   bool first = true;
   for (V s = rt_seq(coll); s; s = rt_next(s)) {
-    if (!first && sep) rt_print_to(&b, sep, false);
+    if (!first && sep) to_string(&b, sep);
     first = false;
     V x = rt_first(s);
-    if (x) rt_print_to(&b, x, false);
+    if (x) to_string(&b, x);   /* (str x), as clojure.string/join has it */
   }
   return buf_to_str(&b);
 }
@@ -855,195 +930,316 @@ V rt_str_escape(V sv, V cmap) {
     V c = rt_first(s);
     V args[1] = {c};
     V r = rt_call(cmap, 1, args);
-    rt_print_to(&b, r ? r : c, false);
+    to_string(&b, r ? r : c);
   }
   return buf_to_str(&b);
 }
 
 /* --------------------------------------------------------------- regex */
 
-/* Translate the common subset of java.util.regex syntax to POSIX ERE. */
-static void translate_class_escape(Buf *o, char c, bool in_bracket) {
-  const char *body = NULL;
-  bool neg = false;
-  switch (c) {
-  case 'd': body = "0-9"; break;
-  case 'D': body = "0-9"; neg = true; break;
-  case 's': body = "[:space:]"; break;
-  case 'S': body = "[:space:]"; neg = true; break;
-  case 'w': body = "[:alnum:]_"; break;
-  case 'W': body = "[:alnum:]_"; neg = true; break;
-  }
-  if (in_bracket) { buf_puts(o, body); return; }
-  buf_puts(o, neg ? "[^" : "[");
-  buf_puts(o, body);
-  buf_putc(o, ']');
-}
-static int translate_regex(const char *src, Buf *o, bool *cap_map, int max_groups) {
-  int ere_groups = 0;
-  for (const char *p = src; *p; p++) {
-    char c = *p;
-    if (c == '\\' && p[1]) {
-      char e = *++p;
-      if (strchr("dDsSwW", e)) translate_class_escape(o, e, false);
-      else if (e == 'n') buf_putc(o, '\n');
-      else if (e == 't') buf_putc(o, '\t');
-      else if (e == 'r') buf_putc(o, '\r');
-      else if (isalnum((unsigned char)e)) buf_putc(o, e);
-      else { buf_putc(o, '\\'); buf_putc(o, e); }
-      continue;
-    }
-    if (c == '[') {
-      buf_putc(o, '[');
-      p++;
-      if (*p == '^') { buf_putc(o, '^'); p++; }
-      Buf inner = {0};
-      bool has_bracket = false, has_dash_end = false;
-      for (; *p && *p != ']'; p++) {
-        if (*p == '\\' && p[1]) {
-          char e = *++p;
-          if (strchr("dsw", e)) translate_class_escape(&inner, e, true);
-          else if (e == ']') has_bracket = true;
-          else if (e == '-') has_dash_end = true;
-          else if (e == 'n') buf_putc(&inner, '\n');
-          else if (e == 't') buf_putc(&inner, '\t');
-          else buf_putc(&inner, e);
-        } else if (*p == '[' && p[1] == ':') {
-          const char *q = strstr(p, ":]");
-          if (q) { buf_put(&inner, p, (size_t)(q + 2 - p)); p = q + 1; }
-        } else buf_putc(&inner, *p);
-      }
-      if (has_bracket) buf_putc(o, ']');
-      if (inner.data) buf_puts(o, inner.data);
-      if (has_dash_end) buf_putc(o, '-');
-      buf_putc(o, ']');
-      free(inner.data);
-      if (!*p) break;
-      continue;
-    }
-    if (c == '(') {
-      bool capturing = true;
-      if (p[1] == '?' && p[2] == ':') { p += 2; capturing = false; }
-      if (ere_groups < max_groups) cap_map[ere_groups] = capturing;
-      ere_groups++;
-      buf_putc(o, '(');
-      continue;
-    }
-    if ((c == '?' || c == '+') && p > src && (p[-1] == '*' || p[-1] == '+' || p[-1] == '?' || p[-1] == '}') && !(p - 1 > src && p[-2] == '\\'))
-      continue; /* lazy / possessive quantifier: drop (POSIX has none) */
-    buf_putc(o, c);
-  }
-  return ere_groups;
-}
+/* java.util.regex: Pattern (T_REGEX), Matcher (T_MATCHER), and what
+ * clojure.core and clojure.string build on them. The engine is regex.c;
+ * offsets are bytes of the UTF-8 text inside, code points outside. */
 
-#define MAX_GROUPS 32
-typedef struct { Regex r; bool cap[MAX_GROUPS]; int ere_groups; } RegexX;
-
-static V compile_regex(V src, bool anchored) {
-  RegexX *x = rt_alloc_perm(sizeof(RegexX));
-  x->r.h.tag = T_REGEX;
-  x->r.src = rt_str_perm(rt_cstr(src), ((Str *)src)->len);
-  Buf o = {0};
-  if (anchored) buf_puts(&o, "^(");
-  int g = translate_regex(rt_cstr(src), &o, anchored ? x->cap + 1 : x->cap, MAX_GROUPS - 1);
-  if (anchored) { buf_puts(&o, ")$"); x->cap[0] = false; g++; }
-  x->ere_groups = g;
-  int ng = 0;
-  for (int i = 0; i < g && i < MAX_GROUPS; i++) ng += x->cap[i];
-  x->r.ngroups = ng;
-  int rc = regcomp(&x->r.re, o.data ? o.data : "", REG_EXTENDED);
-  if (rc) {
-    char err[256];
-    regerror(rc, &x->r.re, err, sizeof err);
-    rt_error("java.util.regex.PatternSyntaxException", "%s near index 0 in %s", err, rt_cstr(src));
-  }
-  free(o.data);
+static V compile_regex(V src, int flags) {
+  Str *s = as_str(src, "re-pattern");
+  char err[1024];
+  ReProg *g = rt_re_compile(s->data, s->len, flags, err, sizeof err);
+  if (!g) rt_error("java.util.regex.PatternSyntaxException", "%s", err);
+  Regex *x = rt_alloc_perm(sizeof(Regex));
+  x->h.tag = T_REGEX;
+  x->src = rt_str_perm(s->data, s->len);
+  x->prog = g;
+  x->ngroups = rt_re_ngroups(g);
+  x->flags = flags;
   return (V)x;
 }
-V rt_re_pattern(V s) { return rt_type(s) == T_REGEX ? s : compile_regex(s, false); }
+V rt_re_pattern(V s) { return rt_type(s) == T_REGEX ? s : compile_regex(s, 0); }
+V rt_re_pattern2(V s, V flags) { return compile_regex(s, (int)rt_to_i64(flags)); }
+V rt_pattern_p(V x) { return BOOL(rt_type(x) == T_REGEX); }
+V rt_matcher_p(V x) { return BOOL(rt_type(x) == T_MATCHER); }
 
-static RegexX *as_regex(V re) {
-  if (rt_type(re) != T_REGEX) rt_error("java.lang.ClassCastException", "expected a regex pattern");
-  return (RegexX *)re;
+static Regex *as_regex(V re) {
+  if (rt_type(re) != T_REGEX)
+    rt_error("java.lang.ClassCastException", "class %s cannot be cast to class java.util.regex.Pattern", rt_type_name(re));
+  return (Regex *)re;
 }
+V rt_re_flags(V re) { return FIX(as_regex(re)->flags); }
 
-/* run one match at byte offset `from`; fills m (ERE groups) */
-static bool re_exec(RegexX *x, Str *s, int64_t from, regmatch_t *m) {
-  int flags = from > 0 ? REG_NOTBOL : 0;
-  if (regexec(&x->r.re, s->data + from, MAX_GROUPS + 1, m, flags)) return false;
-  for (int i = 0; i <= MAX_GROUPS; i++)
-    if (m[i].rm_so >= 0) { m[i].rm_so += from; m[i].rm_eo += from; }
-  return true;
-}
-static V match_result(RegexX *x, Str *s, regmatch_t *m) {
-  V whole = rt_str_from(s->data + m[0].rm_so, m[0].rm_eo - m[0].rm_so);
-  if (x->r.ngroups == 0) return whole;
-  V items[MAX_GROUPS + 1];
-  int n = 0;
-  items[n++] = whole;
-  for (int g = 0; g < x->ere_groups && g < MAX_GROUPS; g++) {
-    if (!x->cap[g]) continue;
-    regmatch_t *mm = &m[g + 1];
-    items[n++] = mm->rm_so < 0 ? NIL : rt_str_from(s->data + mm->rm_so, mm->rm_eo - mm->rm_so);
+/* Pattern.quote: \Q…\E, with each \E inside broken up */
+V rt_re_quote(V sv) {
+  Str *s = as_str(sv, "quote");
+  Buf b = {0};
+  buf_puts(&b, "\\Q");
+  for (int64_t i = 0; i < s->len; i++) {
+    if (s->data[i] == '\\' && i + 1 < s->len && s->data[i + 1] == 'E') { buf_puts(&b, "\\E\\\\E\\Q"); i++; continue; }
+    buf_putc(&b, s->data[i]);
   }
-  return rt_vec_from_array(n, items);
+  buf_puts(&b, "\\E");
+  return buf_to_str(&b);
 }
+V rt_re_quote_replacement(V sv) {
+  Str *s = as_str(sv, "quoteReplacement");
+  Buf b = {0};
+  for (int64_t i = 0; i < s->len; i++) {
+    if (s->data[i] == '\\' || s->data[i] == '$') buf_putc(&b, '\\');
+    buf_putc(&b, s->data[i]);
+  }
+  return b.data ? buf_to_str(&b) : sv;
+}
+
+/* --- matchers */
+
+static Matcher *as_matcher(V m) {
+  if (rt_type(m) != T_MATCHER)
+    rt_error("java.lang.ClassCastException", "class %s cannot be cast to class java.util.regex.Matcher", rt_type_name(m));
+  return (Matcher *)m;
+}
+static int nslots(Matcher *m) { return 2 * (((Regex *)m->re)->ngroups + 1); }
+static void m_reset(Matcher *m) {
+  Str *s = (Str *)m->str;
+  m->from = 0; m->to = s->len;
+  m->first = -1; m->last = 0; m->oldlast = -1; m->append = 0;
+  for (int i = 0; i < nslots(m); i++) m->caps[i] = -1;
+}
+V rt_re_matcher(V re, V sv) {
+  Regex *x = as_regex(re);
+  as_str(sv, "re-matcher");
+  Matcher *m = rt_alloc(sizeof(Matcher) + sizeof(int64_t) * (size_t)(2 * (x->ngroups + 1)));
+  m->h.tag = T_MATCHER;
+  m->re = re; m->str = sv;
+  m_reset(m);
+  return (V)m;
+}
+V rt_matcher_reset1(V mv) { m_reset(as_matcher(mv)); return mv; }
+V rt_matcher_reset2(V mv, V sv) {
+  Matcher *m = as_matcher(mv);
+  as_str(sv, "reset");
+  m->str = sv;
+  m_reset(m);
+  return mv;
+}
+V rt_matcher_pattern(V mv) { return as_matcher(mv)->re; }
+
+/* runs the pattern over the region; true and the groups set on a match */
+static bool m_run(Matcher *m, int64_t from, int mode) {
+  Str *s = (Str *)m->str;
+  Regex *x = (Regex *)m->re;
+  int64_t prev = m->oldlast < 0 ? from : m->oldlast;
+  bool ok = rt_re_exec(x->prog, s->data + m->from, m->to - m->from, from - m->from, mode, prev - m->from, m->caps);
+  if (ok) {
+    for (int i = 0; i < nslots(m); i++) if (m->caps[i] >= 0) m->caps[i] += m->from;
+    m->first = m->caps[0]; m->last = m->caps[1];
+    m->oldlast = m->last;
+  } else {
+    m->first = -1;
+    for (int i = 0; i < nslots(m); i++) m->caps[i] = -1;
+  }
+  return ok;
+}
+static bool m_find(Matcher *m) {
+  Str *s = (Str *)m->str;
+  int64_t next = m->last;
+  if (next == m->first) {   /* after an empty match: one character on */
+    if (next < s->len) { next++; while (next < s->len && (s->data[next] & 0xC0) == 0x80) next++; }
+    else next++;
+  }
+  if (next < m->from) next = m->from;
+  if (next > m->to) { m->first = -1; for (int i = 0; i < nslots(m); i++) m->caps[i] = -1; return false; }
+  return m_run(m, next, RE_FIND);
+}
+V rt_matcher_find1(V mv) { return BOOL(m_find(as_matcher(mv))); }
+V rt_matcher_find2(V mv, V fromv) {
+  Matcher *m = as_matcher(mv);
+  Str *s = (Str *)m->str;
+  int64_t from = rt_to_i64(fromv);
+  if (from < 0 || from > rt_count_c(m->str)) rt_error("java.lang.IndexOutOfBoundsException", "Illegal start index");
+  m_reset(m);
+  return BOOL(m_run(m, byte_offset(s, from), RE_FIND));
+}
+V rt_matcher_matches(V mv) { Matcher *m = as_matcher(mv); return BOOL(m_run(m, m->from, RE_MATCHES)); }
+V rt_matcher_looking_at(V mv) { Matcher *m = as_matcher(mv); return BOOL(m_run(m, m->from, RE_LOOKING_AT)); }
+
+V rt_matcher_region(V mv, V fromv, V tov) {
+  Matcher *m = as_matcher(mv);
+  Str *s = (Str *)m->str;
+  int64_t n = rt_count_c(m->str), a = rt_to_i64(fromv), e = rt_to_i64(tov);
+  if (a < 0 || a > n) rt_error("java.lang.IndexOutOfBoundsException", "start");
+  if (e < 0 || e > n) rt_error("java.lang.IndexOutOfBoundsException", "end");
+  if (a > e) rt_error("java.lang.IndexOutOfBoundsException", "start > end");
+  m_reset(m);
+  m->from = byte_offset(s, a); m->to = byte_offset(s, e);
+  return mv;
+}
+V rt_matcher_region_start(V mv) { Matcher *m = as_matcher(mv); return FIX(cp_index_of((Str *)m->str, m->from)); }
+V rt_matcher_region_end(V mv) { Matcher *m = as_matcher(mv); return FIX(cp_index_of((Str *)m->str, m->to)); }
+V rt_matcher_group_count(V mv) { return FIX(((Regex *)as_matcher(mv)->re)->ngroups); }
+
+/* a group's number from a number or a name */
+static int group_of(Matcher *m, V g) {
+  Regex *x = (Regex *)m->re;
+  if (rt_type(g) == T_STRING) {
+    int k = rt_re_group_index(x->prog, rt_cstr(g));
+    if (k < 0) rt_error("java.lang.IllegalArgumentException", "No group with name <%s>", rt_cstr(g));
+    return k;
+  }
+  int64_t k = rt_to_i64(g);
+  if (k < 0 || k > x->ngroups) rt_error("java.lang.IndexOutOfBoundsException", "No group %lld", (long long)k);
+  return (int)k;
+}
+V rt_matcher_group2(V mv, V g) {
+  Matcher *m = as_matcher(mv);
+  if (m->first < 0) rt_error("java.lang.IllegalStateException", "No match found");
+  int k = group_of(m, g);
+  int64_t a = m->caps[2 * k], b = m->caps[2 * k + 1];
+  if (a < 0 || b < 0) return NIL;
+  return rt_str_from(((Str *)m->str)->data + a, b - a);
+}
+V rt_matcher_group1(V mv) { return rt_matcher_group2(mv, FIX(0)); }
+static V m_bound(V mv, V g, int which) {
+  Matcher *m = as_matcher(mv);
+  if (m->first < 0) rt_error("java.lang.IllegalStateException", "No match found");
+  int k = group_of(m, g);
+  int64_t o = m->caps[2 * k + which];
+  return FIX(o < 0 ? -1 : cp_index_of((Str *)m->str, o));
+}
+V rt_matcher_start2(V m, V g) { return m_bound(m, g, 0); }
+V rt_matcher_start1(V m) { return m_bound(m, FIX(0), 0); }
+V rt_matcher_end2(V m, V g) { return m_bound(m, g, 1); }
+V rt_matcher_end1(V m) { return m_bound(m, FIX(0), 1); }
+
+/* clojure.core/re-groups */
+V rt_re_groups(V mv) {
+  Matcher *m = as_matcher(mv);
+  int n = ((Regex *)m->re)->ngroups;
+  if (n == 0) return rt_matcher_group1(mv);
+  if (m->first < 0) rt_error("java.lang.IllegalStateException", "No match found");
+  V items[n + 1];
+  for (int i = 0; i <= n; i++) items[i] = rt_matcher_group2(mv, FIX(i));
+  return rt_vec_from_array(n + 1, items);
+}
+V rt_re_find_m(V mv) { return m_find(as_matcher(mv)) ? rt_re_groups(mv) : NIL; }
+
 V rt_re_find(V re, V sv) {
-  RegexX *x = as_regex(re);
-  Str *s = as_str(sv, "re-find");
-  regmatch_t m[MAX_GROUPS + 1];
-  if (!re_exec(x, s, 0, m)) return NIL;
-  return match_result(x, s, m);
+  if (rt_type(re) == T_MATCHER && sv == NIL) return rt_re_find_m(re);
+  return rt_re_find_m(rt_re_matcher(re, sv));
 }
 V rt_re_matches(V re, V sv) {
-  RegexX *x = as_regex(re);
-  Str *s = as_str(sv, "re-matches");
-  V anchored = compile_regex(x->r.src, true);
-  RegexX *ax = (RegexX *)anchored;
-  regmatch_t m[MAX_GROUPS + 1];
-  if (!re_exec(ax, s, 0, m) || m[0].rm_so != 0 || m[0].rm_eo != s->len) { regfree(&ax->r.re); return NIL; }
-  V r = match_result(ax, s, m);
-  regfree(&ax->r.re);
-  return r;
+  V m = rt_re_matcher(re, sv);
+  return m_run((Matcher *)m, 0, RE_MATCHES) ? rt_re_groups(m) : NIL;
 }
 V rt_re_seq(V re, V sv) {
-  RegexX *x = as_regex(re);
-  Str *s = as_str(sv, "re-seq");
+  V m = rt_re_matcher(re, sv);
   V out = rt_vec_from_array(0, NULL);
-  int64_t from = 0;
-  regmatch_t m[MAX_GROUPS + 1];
-  while (from <= s->len && re_exec(x, s, from, m)) {
-    out = rt_conj(out, match_result(x, s, m));
-    from = m[0].rm_eo > m[0].rm_so ? m[0].rm_eo : m[0].rm_eo + 1;
-  }
+  while (m_find((Matcher *)m)) out = rt_conj(out, rt_re_groups(m));
   return rt_seq(out);
 }
 
+/* Pattern.split */
+V rt_re_split(V re, V sv, V limitv) {
+  Str *s = as_str(sv, "split");
+  int64_t limit = limitv ? rt_to_i64(limitv) : 0;
+  V mv = rt_re_matcher(re, sv);
+  Matcher *m = (Matcher *)mv;
+  V out = rt_vec_from_array(0, NULL);
+  int64_t index = 0, n = 0;
+  while (m_find(m)) {
+    if (limit <= 0 || n < limit - 1) {
+      if (index == 0 && m->first == 0 && m->first == m->last) continue;   /* no leading empty string */
+      out = rt_conj(out, rt_str_from(s->data + index, m->first - index)); n++;
+      index = m->last;
+    } else break;
+  }
+  if (index == 0) return rt_vec_from_array(1, (V[]){sv});
+  out = rt_conj(out, rt_str_from(s->data + index, s->len - index)); n++;
+  if (limit == 0)
+    while (n > 0 && ((Str *)rt_nth2(out, FIX(n - 1)))->len == 0) { out = rt_pop(out); n--; }
+  return out;
+}
+
+/* Matcher.appendReplacement's reading of a replacement string */
+static void append_replacement(Buf *b, Str *r, Matcher *m) {
+  Str *s = (Str *)m->str;
+  Regex *x = (Regex *)m->re;
+  for (int64_t i = 0; i < r->len; i++) {
+    char c = r->data[i];
+    if (c == '\\') {
+      if (++i >= r->len) rt_error("java.lang.IllegalArgumentException", "character to be escaped is missing");
+      buf_putc(b, r->data[i]);
+      continue;
+    }
+    if (c != '$') { buf_putc(b, c); continue; }
+    if (++i >= r->len) rt_error("java.lang.IllegalArgumentException", "Illegal group reference: group index is missing");
+    int g;
+    if (r->data[i] == '{') {
+      int64_t j = ++i;
+      while (i < r->len && r->data[i] != '}') {
+        char d = r->data[i];
+        if (!((d >= 'a' && d <= 'z') || (d >= 'A' && d <= 'Z') || (d >= '0' && d <= '9'))) break;
+        i++;
+      }
+      if (i == j) rt_error("java.lang.IllegalArgumentException", "named capturing group has 0 length name");
+      if (i >= r->len || r->data[i] != '}') rt_error("java.lang.IllegalArgumentException", "named capturing group is missing trailing '}'");
+      char name[128];
+      int64_t k = i - j < 127 ? i - j : 127;
+      memcpy(name, r->data + j, (size_t)k); name[k] = 0;
+      if (name[0] >= '0' && name[0] <= '9') rt_error("java.lang.IllegalArgumentException", "capturing group name {%s} starts with digit character", name);
+      g = rt_re_group_index(x->prog, name);
+      if (g < 0) rt_error("java.lang.IllegalArgumentException", "No group with name {%s}", name);
+    } else {
+      if (r->data[i] < '0' || r->data[i] > '9') rt_error("java.lang.IllegalArgumentException", "Illegal group reference");
+      g = r->data[i] - '0';
+      if (g > x->ngroups) rt_error("java.lang.IndexOutOfBoundsException", "No group %d", g);
+      while (i + 1 < r->len && r->data[i + 1] >= '0' && r->data[i + 1] <= '9') {
+        int ng = g * 10 + (r->data[i + 1] - '0');
+        if (ng > x->ngroups) break;
+        g = ng; i++;
+      }
+    }
+    int64_t a = m->caps[2 * g], e = m->caps[2 * g + 1];
+    if (a >= 0 && e >= 0) buf_put(b, s->data + a, (size_t)(e - a));
+  }
+}
+
+/* replaceAll / replaceFirst; repl is a replacement string, or a function
+ * of the match (re-groups) whose result is taken literally */
+static V re_replace(V re, V sv, V repl, bool all) {
+  Str *s = as_str(sv, "replace");
+  V mv = rt_re_matcher(re, sv);
+  Matcher *m = (Matcher *)mv;
+  Buf b = {0};
+  int64_t copied = 0;
+  bool any = false;
+  while (m_find(m)) {
+    any = true;
+    buf_put(&b, s->data + copied, (size_t)(m->first - copied));
+    if (rt_type(repl) == T_STRING) append_replacement(&b, (Str *)repl, m);
+    else {
+      V g = rt_re_groups(mv);
+      V r = rt_call(repl, 1, &g);
+      to_string(&b, r);
+    }
+    copied = m->last;
+    if (!all) break;
+  }
+  if (!any) return sv;
+  buf_put(&b, s->data + copied, (size_t)(s->len - copied));
+  return buf_to_str(&b);
+}
+V rt_re_replace_all(V re, V s, V repl) { return re_replace(re, s, repl, true); }
+V rt_re_replace_first(V re, V s, V repl) { return re_replace(re, s, repl, false); }
+
 V rt_str_split3(V sv, V sep, V limitv) {
+  if (rt_type(sep) == T_REGEX) return rt_re_split(sep, sv, limitv);
   Str *s = as_str(sv, "split");
   int64_t limit = limitv ? rt_to_i64(limitv) : 0;
   V out = rt_vec_from_array(0, NULL);
   int64_t start = 0, pos = 0;
-  if (rt_type(sep) == T_REGEX) {
-    RegexX *x = as_regex(sep);
-    regmatch_t m[MAX_GROUPS + 1];
-    while (pos <= s->len && (limit <= 0 || rt_count_c(out) < limit - 1) && re_exec(x, s, pos, m)) {
-      if (m[0].rm_eo == m[0].rm_so) {
-        /* zero-width match: split between characters, never at 0 */
-        if (m[0].rm_so == 0 || m[0].rm_so >= s->len) { pos = m[0].rm_so + 1; if (pos > s->len) break; continue; }
-      }
-      if (!(m[0].rm_so == 0 && m[0].rm_eo == 0))
-        out = rt_conj(out, rt_str_from(s->data + start, m[0].rm_so - start));
-      start = m[0].rm_eo;
-      pos = m[0].rm_eo > m[0].rm_so ? m[0].rm_eo : m[0].rm_eo + 1;
-    }
-  } else {
-    Str *p = as_str(sep, "split");
-    int64_t i;
-    while ((limit <= 0 || rt_count_c(out) < limit - 1) && p->len && (i = find_bytes(s, p, pos)) >= 0) {
-      out = rt_conj(out, rt_str_from(s->data + start, i - start));
-      start = pos = i + p->len;
-    }
+  Str *p = as_str(sep, "split");
+  int64_t i;
+  while ((limit <= 0 || rt_count_c(out) < limit - 1) && p->len && (i = find_bytes(s, p, pos)) >= 0) {
+    out = rt_conj(out, rt_str_from(s->data + start, i - start));
+    start = pos = i + p->len;
   }
   out = rt_conj(out, rt_str_from(s->data + start, s->len - start));
   if (limit == 0) {
@@ -1066,53 +1262,10 @@ V rt_str_split_lines(V sv) {
   return out;
 }
 
-static void append_replacement(Buf *b, V repl, Str *s, regmatch_t *m, RegexX *x) {
-  if (rt_type(repl) == T_STRING) {
-    Str *r = (Str *)repl;
-    for (int64_t i = 0; i < r->len; i++) {
-      if (r->data[i] == '\\' && i + 1 < r->len) { buf_putc(b, r->data[++i]); continue; }
-      if (r->data[i] == '$' && i + 1 < r->len && isdigit((unsigned char)r->data[i + 1])) {
-        int g = r->data[++i] - '0';
-        int ere = 0;
-        if (g > 0) {
-          int seen = 0;
-          for (ere = 0; ere < x->ere_groups; ere++) if (x->cap[ere] && ++seen == g) break;
-          ere++;
-        }
-        regmatch_t *mm = &m[ere];
-        if (mm->rm_so >= 0) buf_put(b, s->data + mm->rm_so, (size_t)(mm->rm_eo - mm->rm_so));
-        continue;
-      }
-      buf_putc(b, r->data[i]);
-    }
-  } else {
-    V mr = match_result(x, s, m);
-    V r = rt_call(repl, 1, &mr);
-    rt_print_to(b, r, false);
-  }
-}
-
 static V replace_impl(V sv, V match, V repl, bool all) {
   Str *s = as_str(sv, "replace");
+  if (rt_type(match) == T_REGEX) return re_replace(match, sv, repl, all);
   Buf b = {0};
-  if (rt_type(match) == T_REGEX) {
-    RegexX *x = as_regex(match);
-    regmatch_t m[MAX_GROUPS + 1];
-    int64_t pos = 0, copied = 0;
-    while (pos <= s->len && re_exec(x, s, pos, m)) {
-      buf_put(&b, s->data + copied, (size_t)(m[0].rm_so - copied));
-      append_replacement(&b, repl, s, m, x);
-      copied = m[0].rm_eo;
-      if (m[0].rm_eo == m[0].rm_so) {
-        if (m[0].rm_eo < s->len) buf_putc(&b, s->data[m[0].rm_eo]);
-        copied = m[0].rm_eo + 1;
-        pos = m[0].rm_eo + 1;
-      } else pos = m[0].rm_eo;
-      if (!all) break;
-    }
-    if (copied < s->len) buf_put(&b, s->data + copied, (size_t)(s->len - copied));
-    return buf_to_str(&b);
-  }
   V ms = rt_type(match) == T_CHAR ? rt_str_n(1, &match) : match;
   V rs = rt_type(repl) == T_CHAR ? rt_str_n(1, &repl) : repl;
   Str *p = as_str(ms, "replace"), *r = as_str(rs, "replace");

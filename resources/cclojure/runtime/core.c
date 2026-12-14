@@ -23,6 +23,9 @@ static V core_roots[4];
 void rt_flush_all(void);
 void rt_init_chars(void);
 
+static V shutdown_hooks;          /* vector of hooks (atoms holding the fn) */
+static int64_t start_ms;          /* when the runtime started, ms since the epoch */
+
 /* Once per process, on an attached thread. */
 static bool runtime_ready;
 void rt_init(int argc, char **argv, void *stack_bottom) {
@@ -30,6 +33,9 @@ void rt_init(int argc, char **argv, void *stack_bottom) {
   runtime_ready = true;
   rt_gc_init(stack_bottom);
   rt_init_chars();
+  rt_io_init();
+  { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); start_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000; }
+  rt_gc_add_root(&shutdown_hooks, sizeof(V));
   rt_gc_add_root(&rt_command_line_args, sizeof(V));
   rt_gc_add_root(core_roots, sizeof(core_roots));
   V args = NIL;
@@ -134,10 +140,57 @@ int rt_main(int argc, char **argv, void (*program)(void)) {
   return 0;
 }
 
+/* Shutdown hooks (Runtime.addShutdownHook): run when the process exits,
+ * concurrently, each on a thread of its own; exit waits for them. */
+static bool shutting_down;
+static pthread_mutex_t hooks_lock = PTHREAD_MUTEX_INITIALIZER;
+
+V rt_add_shutdown_hook(V f) {
+  pthread_mutex_lock(&hooks_lock);
+  if (shutting_down) { pthread_mutex_unlock(&hooks_lock); rt_error("java.lang.IllegalStateException", "Shutdown in progress"); }
+  V h = rt_atom(f);
+  shutdown_hooks = rt_conj(shutdown_hooks ? shutdown_hooks : rt_vec_from_array(0, NULL), h);
+  pthread_mutex_unlock(&hooks_lock);
+  return h;
+}
+
+V rt_remove_shutdown_hook(V h) {
+  pthread_mutex_lock(&hooks_lock);
+  if (shutting_down) { pthread_mutex_unlock(&hooks_lock); rt_error("java.lang.IllegalStateException", "Shutdown in progress"); }
+  V kept = rt_vec_from_array(0, NULL);
+  bool found = false;
+  for (V s = rt_seq(shutdown_hooks); s; s = rt_next(s))
+    if (rt_first(s) == h) found = true; else kept = rt_conj(kept, rt_first(s));
+  shutdown_hooks = kept;
+  pthread_mutex_unlock(&hooks_lock);
+  return BOOL(found);
+}
+
+static void run_shutdown_hooks(void) {
+  pthread_mutex_lock(&hooks_lock);
+  bool again = shutting_down;
+  shutting_down = true;
+  V hooks = shutdown_hooks;
+  shutdown_hooks = NIL;
+  pthread_mutex_unlock(&hooks_lock);
+  if (again || hooks == NIL || !rt_self) return;
+  V threads = NIL;
+  for (V s = rt_seq(hooks); s; s = rt_next(s)) {
+    V t = rt_thread_new(rt_deref(rt_first(s)));
+    rt_thread_set_daemon(t, TRUE_V);
+    rt_thread_start(t);
+    threads = rt_cons(t, threads);
+  }
+  for (V s = threads; s; s = rt_next(s)) rt_thread_join1(rt_first(s));
+}
+
 void rt_exit(int code) {
+  run_shutdown_hooks();
   rt_flush_all();
   exit(code);
 }
+
+V rt_start_time_ms(void) { return rt_from_i64(start_ms); }
 
 /* ------------------------------------------------------------ exceptions */
 
@@ -186,6 +239,7 @@ static const struct { const char *cls, *parent; } exc_classes[] = {
   {"java.lang.ReflectiveOperationException", "Exception"},
   {"java.lang.ClassNotFoundException", "ReflectiveOperationException"},
   {"java.lang.InterruptedException", "Exception"},
+  {"java.lang.IllegalThreadStateException", "IllegalArgumentException"},
   {"java.lang.VirtualMachineError", "Error"},
   {"java.lang.StackOverflowError", "VirtualMachineError"},
   {"java.lang.OutOfMemoryError", "VirtualMachineError"},
@@ -198,6 +252,12 @@ static const struct { const char *cls, *parent; } exc_classes[] = {
   {"java.io.FileNotFoundException", "IOException"},
   {"java.io.InterruptedIOException", "IOException"},
   {"java.io.UncheckedIOException", "RuntimeException"},
+  {"java.util.zip.ZipException", "IOException"},
+  {"java.io.SyncFailedException", "IOException"},
+  {"java.util.zip.DataFormatException", "Exception"},
+  {"java.nio.BufferUnderflowException", "RuntimeException"},
+  {"java.nio.BufferOverflowException", "RuntimeException"},
+  {"java.nio.ReadOnlyBufferException", "UnsupportedOperationException"},
   {"java.nio.file.FileSystemException", "IOException"},
   {"java.nio.file.FileAlreadyExistsException", "FileSystemException"},
   {"java.nio.file.NoSuchFileException", "FileSystemException"},
@@ -210,6 +270,8 @@ static const struct { const char *cls, *parent; } exc_classes[] = {
   {"java.util.zip.DataFormatException", "Exception"},
   {"java.nio.channels.ClosedChannelException", "IOException"},
   {"java.nio.channels.OverlappingFileLockException", "IllegalStateException"},
+  {"java.nio.channels.NonWritableChannelException", "IllegalStateException"},
+  {"java.nio.channels.NonReadableChannelException", "IllegalStateException"},
   {"java.nio.channels.UnresolvedAddressException", "IllegalArgumentException"},
   {"java.nio.charset.CharacterCodingException", "IOException"},
   {"java.nio.charset.MalformedInputException", "CharacterCodingException"},
@@ -234,8 +296,15 @@ static const struct { const char *cls, *parent; } exc_classes[] = {
   {"java.util.concurrent.RejectedExecutionException", "RuntimeException"},
   {"java.time.DateTimeException", "RuntimeException"},
   {"java.time.format.DateTimeParseException", "DateTimeException"},
+  {"java.time.temporal.UnsupportedTemporalTypeException", "DateTimeException"},
+  {"java.time.zone.ZoneRulesException", "DateTimeException"},
   {"java.security.GeneralSecurityException", "Exception"},
   {"javax.crypto.BadPaddingException", "GeneralSecurityException"},
+  {"java.security.NoSuchAlgorithmException", "GeneralSecurityException"},
+  {"java.security.KeyException", "GeneralSecurityException"},
+  {"java.security.InvalidKeyException", "KeyException"},
+  {"java.security.InvalidAlgorithmParameterException", "GeneralSecurityException"},
+  {"java.security.InvalidParameterException", "IllegalArgumentException"},
   {"javax.crypto.AEADBadTagException", "BadPaddingException"},
   {"java.sql.SQLException", "Exception"},
   {"java.sql.SQLNonTransientException", "SQLException"},
@@ -485,7 +554,7 @@ V rt_make_fn(FnCode code, const char *name, int nfree) {
   return (V)f;
 }
 
-static const char *type_name(V v) {
+const char *rt_type_name(V v) {
   static const char *names[T_NTYPES] = {
     "nil", "java.lang.Boolean", "java.lang.Boolean", "java.lang.Long", "java.lang.Double",
     "clojure.lang.Ratio", "java.lang.Character", "java.lang.String", "clojure.lang.Keyword",
@@ -497,16 +566,19 @@ static const char *type_name(V v) {
     "clojure.lang.Volatile", "clojure.lang.ExceptionInfo", "java.util.regex.Pattern",
     "clojure.lang.Reduced", "[Ljava.lang.Object;", "cclojure.c.Pointer",
     "clojure.core$future_call$reify", "clojure.lang.Agent", "clojure.lang.Ref",
-    "java.lang.StringBuilder"};
+    "java.lang.StringBuilder", "clojure.lang.PersistentQueue", "[?", "java.io.Stream", "java.io.File", "java.util.regex.Matcher", "?", "java.util.UUID"};
   int t = rt_type(v);
   if (t == T_CONS && ((Cons *)v)->count < 0) return "clojure.lang.Cons";
   if (t == T_EXC) return ((Exc *)v)->cls;
+  if (t == T_PARR) return rt_parr_sig(v);
+  if (t == T_STREAM) return ((Stream *)v)->cls;
+  if (t == T_HOBJ) return rt_cstr(((HObj *)v)->cls);
   return names[t];
 }
 
 V rt_type_of(V v) {
   if (v == NIL) return NIL;
-  return rt_symbol(NULL, type_name(v));
+  return rt_symbol(NULL, rt_type_name(v));
 }
 
 void rt_arity_error(V f, int argc) {
@@ -535,10 +607,10 @@ V rt_call_other(V f, int argc, V *argv) {
     Buf b = {0};
     rt_print_to(&b, f, true);
     buf_putc(&b, 0);
-    rt_error("java.lang.ClassCastException", "%s cannot be cast to clojure.lang.IFn: %s", type_name(f), b.data);
+    rt_error("java.lang.ClassCastException", "%s cannot be cast to clojure.lang.IFn: %s", rt_type_name(f), b.data);
   }
   }
-  rt_error("clojure.lang.ArityException", "Wrong number of args (%d) passed to: %s", argc, type_name(f));
+  rt_error("clojure.lang.ArityException", "Wrong number of args (%d) passed to: %s", argc, rt_type_name(f));
 }
 
 V rt_list_from_array(int n, V *items) {
@@ -601,7 +673,7 @@ static void not_number(V v) {
   Buf b = {0};
   rt_print_to(&b, v, true);
   buf_putc(&b, 0);
-  rt_error("java.lang.ClassCastException", "%s cannot be cast to java.lang.Number: %s", type_name(v), b.data);
+  rt_error("java.lang.ClassCastException", "%s cannot be cast to java.lang.Number: %s", rt_type_name(v), b.data);
 }
 
 /* numeric category: 0 long, 1 ratio, 2 double */
@@ -838,7 +910,7 @@ V rt_numerator(V a) { int64_t n, d; ratio_parts(a, &n, &d); return rt_from_i64(n
 V rt_denominator(V a) { int64_t n, d; ratio_parts(a, &n, &d); return rt_from_i64(d); }
 
 static int64_t bits(V a) {
-  if (ncat(a) != 0) rt_error("java.lang.IllegalArgumentException", "bit operation not supported for: %s", type_name(a));
+  if (ncat(a) != 0) rt_error("java.lang.IllegalArgumentException", "bit operation not supported for: %s", rt_type_name(a));
   return rt_to_i64(a);
 }
 V rt_bit_and(V a, V b) { return rt_from_i64(bits(a) & bits(b)); }
@@ -908,12 +980,12 @@ static bool parse_dbl(const char *s, double *out) {
   return true;
 }
 V rt_parse_long(V s) {
-  if (rt_type(s) != T_STRING) rt_error("java.lang.IllegalArgumentException", "Expected string, got %s", type_name(s));
+  if (rt_type(s) != T_STRING) rt_error("java.lang.IllegalArgumentException", "Expected string, got %s", rt_type_name(s));
   int64_t v;
   return parse_i64(rt_cstr(s), &v) ? rt_from_i64(v) : NIL;
 }
 V rt_parse_double(V s) {
-  if (rt_type(s) != T_STRING) rt_error("java.lang.IllegalArgumentException", "Expected string, got %s", type_name(s));
+  if (rt_type(s) != T_STRING) rt_error("java.lang.IllegalArgumentException", "Expected string, got %s", rt_type_name(s));
   double d;
   return parse_dbl(rt_cstr(s), &d) ? rt_from_double(d) : NIL;
 }
@@ -936,7 +1008,7 @@ V rt_parse_double_strict(V s) {
 
 static bool is_sequential(V v) {
   switch (rt_type(v)) {
-  case T_EMPTY: case T_CONS: case T_LAZY: case T_VECTOR: case T_VSEQ: case T_RSEQ: return true;
+  case T_EMPTY: case T_CONS: case T_LAZY: case T_VECTOR: case T_VSEQ: case T_RSEQ: case T_QUEUE: return true;
   }
   return false;
 }
@@ -955,6 +1027,12 @@ bool rt_equiv(V a, V b) {
     return tb == T_RATIO && ((Ratio *)a)->num == ((Ratio *)b)->num && ((Ratio *)a)->den == ((Ratio *)b)->den;
   case T_CHAR:
     return tb == T_CHAR && ((Char *)a)->cp == ((Char *)b)->cp;
+  case T_FILE:
+    return tb == T_FILE && rt_equiv(((File *)a)->path, ((File *)b)->path);
+  case T_UUID:
+    return tb == T_UUID && ((Uuid *)a)->msb == ((Uuid *)b)->msb && ((Uuid *)a)->lsb == ((Uuid *)b)->lsb;
+  case T_HOBJ:
+    return tb == T_HOBJ && rt_equiv(((HObj *)a)->cls, ((HObj *)b)->cls) && rt_equiv(((HObj *)a)->payload, ((HObj *)b)->payload);
   case T_STRING:
     return tb == T_STRING && ((Str *)a)->len == ((Str *)b)->len &&
            !memcmp(((Str *)a)->data, ((Str *)b)->data, (size_t)((Str *)a)->len);
@@ -978,7 +1056,7 @@ bool rt_equiv(V a, V b) {
   }
   case T_POINTER:
     return tb == T_POINTER && ((Pointer *)a)->p == ((Pointer *)b)->p;
-  case T_EXC: case T_FN: case T_ATOM: case T_VOLATILE: case T_REGEX: case T_DELAY:
+  case T_EXC: case T_FN: case T_ATOM: case T_VOLATILE: case T_REGEX: case T_MATCHER: case T_DELAY:
     return false;
   }
   if (is_sequential(a)) {
@@ -1032,6 +1110,12 @@ uint32_t rt_hash32(V v) {
   case T_RATIO: return mix64((uint64_t)((Ratio *)v)->num * 31 + (uint64_t)((Ratio *)v)->den);
   case T_CHAR: return mix64(((Char *)v)->cp + 0x10000u);
   case T_POINTER: return mix64((uint64_t)(uintptr_t)((Pointer *)v)->p ^ 0x9e3779b9u);
+  case T_FILE: return rt_hash32(((File *)v)->path) ^ 1234321u;
+  case T_HOBJ: return rt_hash32(((HObj *)v)->payload) * 31u + rt_hash32(((HObj *)v)->cls);
+  case T_UUID: {  /* UUID.hashCode */
+    uint64_t x = (uint64_t)(((Uuid *)v)->msb ^ ((Uuid *)v)->lsb);
+    return (uint32_t)(x >> 32) ^ (uint32_t)x;
+  }
   case T_STRING: {
     if (v->aux) return v->aux;
     uint32_t h = hash_bytes(((Str *)v)->data, ((Str *)v)->len);
@@ -1112,7 +1196,161 @@ int rt_compare_c(V a, V b) {
     }
     return 0;
   }
-  rt_error("java.lang.ClassCastException", "%s cannot be cast to java.lang.Comparable", type_name(ta == tb ? a : b));
+  if (ta == T_UUID && tb == T_UUID) {
+    Uuid *x = (Uuid *)a, *y = (Uuid *)b;
+    if (x->msb != y->msb) return x->msb < y->msb ? -1 : 1;
+    return (x->lsb > y->lsb) - (x->lsb < y->lsb);
+  }
+  if (ta == T_HOBJ && tb == T_HOBJ && rt_equiv(((HObj *)a)->cls, ((HObj *)b)->cls)) {
+    V cmp = rt_hobj_opt(((HObj *)a)->cls, rt_keyword(NULL, "compare"));
+    if (cmp) { V args[2] = {a, b}; return (int)rt_to_i64(rt_call(cmp, 2, args)); }
+    return rt_compare_c(((HObj *)a)->payload, ((HObj *)b)->payload);
+  }
+  if (ta == T_HOBJ && tb == T_HOBJ)
+    rt_error("java.lang.ClassCastException", "class %s cannot be cast to class %s", rt_type_name(b), rt_type_name(a));
+  rt_error("java.lang.ClassCastException", "%s cannot be cast to java.lang.Comparable", rt_type_name(ta == tb ? a : b));
+}
+
+/* --- java.util.UUID */
+#if defined(__APPLE__)
+#include <sys/random.h>
+#endif
+void rt_secure_random(void *buf, size_t n) {
+  unsigned char *p = buf;
+  while (n) {
+    size_t k = n < 256 ? n : 256;
+    if (getentropy(p, k) != 0) rt_error("java.lang.RuntimeException", "no secure random source: %s", strerror(errno));
+    p += k; n -= k;
+  }
+}
+V rt_uuid_new(int64_t msb, int64_t lsb) {
+  Uuid *u = NEW(Uuid, T_UUID);
+  u->msb = msb; u->lsb = lsb;
+  return (V)u;
+}
+V rt_uuid(V msb, V lsb) { return rt_uuid_new(rt_to_i64(msb), rt_to_i64(lsb)); }
+static Uuid *as_uuid(V u) {
+  if (rt_type(u) != T_UUID)
+    rt_error("java.lang.ClassCastException", "class %s cannot be cast to class java.util.UUID", rt_type_name(u));
+  return (Uuid *)u;
+}
+V rt_uuid_msb(V u) { return rt_from_i64(as_uuid(u)->msb); }
+V rt_uuid_lsb(V u) { return rt_from_i64(as_uuid(u)->lsb); }
+V rt_uuid_p(V x) { return BOOL(rt_type(x) == T_UUID); }
+static V uuid_from_bytes(unsigned char b[16], int version) {
+  b[6] = (unsigned char)((b[6] & 0x0f) | (version << 4));
+  b[8] = (unsigned char)((b[8] & 0x3f) | 0x80);
+  uint64_t m = 0, l = 0;
+  for (int i = 0; i < 8; i++) m = (m << 8) | b[i];
+  for (int i = 8; i < 16; i++) l = (l << 8) | b[i];
+  return rt_uuid_new((int64_t)m, (int64_t)l);
+}
+V rt_random_uuid(void) {
+  unsigned char b[16];
+  rt_secure_random(b, 16);
+  return uuid_from_bytes(b, 4);
+}
+void rt_uuid_md5(const unsigned char *data, size_t n, unsigned char out[16]);
+V rt_name_uuid(V bytes) {
+  unsigned char d[16];
+  if (rt_type(bytes) != T_PARR || bytes->aux != PA_BYTE)
+    rt_error("java.lang.ClassCastException", "class %s cannot be cast to class [B", rt_type_name(bytes));
+  rt_uuid_md5(((PArr *)bytes)->data, (size_t)((PArr *)bytes)->n, d);
+  return uuid_from_bytes(d, 3);
+}
+void rt_uuid_text(V u, char out[37]) {
+  Uuid *x = as_uuid(u);
+  uint64_t m = (uint64_t)x->msb, l = (uint64_t)x->lsb;
+  snprintf(out, 37, "%08llx-%04llx-%04llx-%04llx-%012llx",
+           (unsigned long long)(m >> 32), (unsigned long long)((m >> 16) & 0xffff),
+           (unsigned long long)(m & 0xffff), (unsigned long long)(l >> 48),
+           (unsigned long long)(l & 0xffffffffffffULL));
+}
+/* Long.parseLong(s, begin, end, 16): ok is false where it throws */
+static int64_t uuid_part(const char *s, int64_t b, int64_t e, bool *ok) {
+  if (b >= e) { *ok = false; return 0; }
+  bool neg = false;
+  if (s[b] == '-' || s[b] == '+') { neg = s[b] == '-'; b++; if (b >= e) { *ok = false; return 0; } }
+  uint64_t v = 0, lim = neg ? (uint64_t)1 << 63 : ((uint64_t)1 << 63) - 1;
+  for (int64_t i = b; i < e; i++) {
+    int c = (unsigned char)s[i], d;
+    if (c >= '0' && c <= '9') d = c - '0';
+    else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+    else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+    else { *ok = false; return 0; }
+    if (v > (lim - (uint64_t)d) / 16) { *ok = false; return 0; }
+    v = v * 16 + (uint64_t)d;
+  }
+  return neg ? (int64_t)(0 - v) : (int64_t)v;
+}
+/* UUID.fromString; NULL where it throws, with the message in *why */
+static V uuid_parse(V sv, const char **why) {
+  if (rt_type(sv) != T_STRING) { *why = NULL; return NULL; }
+  Str *s = (Str *)sv;
+  const char *p = s->data;
+  int64_t n = s->len;
+  if (n > 36) { *why = "UUID string too large"; return NULL; }
+  int64_t d[5]; int nd = 0;
+  for (int64_t i = 0; i < n; i++) if (p[i] == '-') { if (nd == 5) break; d[nd++] = i; }
+  *why = "Invalid UUID string: ";
+  if (nd != 4) return NULL;
+  bool ok = true;
+  uint64_t m = (uint64_t)uuid_part(p, 0, d[0], &ok) & 0xffffffffULL;
+  m = (m << 16) | ((uint64_t)uuid_part(p, d[0] + 1, d[1], &ok) & 0xffff);
+  m = (m << 16) | ((uint64_t)uuid_part(p, d[1] + 1, d[2], &ok) & 0xffff);
+  uint64_t l = ((uint64_t)uuid_part(p, d[2] + 1, d[3], &ok) & 0xffff) << 48;
+  l |= (uint64_t)uuid_part(p, d[3] + 1, n, &ok) & 0xffffffffffffULL;
+  if (!ok) { *why = "Error at index"; return NULL; }
+  return rt_uuid_new((int64_t)m, (int64_t)l);
+}
+V rt_parse_uuid(V s) {
+  const char *why;
+  V u = uuid_parse(s, &why);
+  if (!u && s == NIL) rt_error("java.lang.NullPointerException", "Cannot invoke \"String.length()\" because \"name\" is null");
+  if (!u && rt_type(s) != T_STRING)
+    rt_error("java.lang.ClassCastException", "class %s cannot be cast to class java.lang.String", rt_type_name(s));
+  return u ? u : NIL;
+}
+V rt_uuid_from_string(V s) {
+  const char *why;
+  V u = uuid_parse(s, &why);
+  if (u) return u;
+  if (rt_type(s) != T_STRING) rt_error("java.lang.NullPointerException", "Cannot invoke \"String.length()\" because \"name\" is null");
+  if (why[0] == 'I') rt_error("java.lang.IllegalArgumentException", "Invalid UUID string: %s", rt_cstr(s));
+  if (why[0] == 'E') rt_error("java.lang.NumberFormatException", "Error parsing UUID string: %s", rt_cstr(s));
+  rt_error("java.lang.IllegalArgumentException", "%s", why);
+  return NIL;
+}
+
+/* --- host objects */
+V rt_hobj_new(V cls, V payload) {
+  HObj *o = NEW(HObj, T_HOBJ);
+  o->cls = cls; o->payload = payload;
+  return (V)o;
+}
+V rt_hobj_class(V x) { return rt_type(x) == T_HOBJ ? ((HObj *)x)->cls : NIL; }
+V rt_hobj_payload(V x) {
+  if (rt_type(x) != T_HOBJ) rt_error("java.lang.ClassCastException", "%s is not a host object", rt_type_name(x));
+  return ((HObj *)x)->payload;
+}
+#define HOBJ_MAX 128
+static V hobj_classes[HOBJ_MAX], hobj_opts[HOBJ_MAX];
+static int hobj_n;
+static pthread_mutex_t hobj_lock = PTHREAD_MUTEX_INITIALIZER;
+V rt_hobj_register(V cls, V opts) {
+  pthread_mutex_lock(&hobj_lock);
+  if (!hobj_n) { rt_gc_add_root(hobj_classes, sizeof hobj_classes); rt_gc_add_root(hobj_opts, sizeof hobj_opts); }
+  int i;
+  for (i = 0; i < hobj_n; i++) if (rt_equiv(hobj_classes[i], cls)) break;
+  if (i == HOBJ_MAX) { pthread_mutex_unlock(&hobj_lock); rt_error("java.lang.IllegalStateException", "too many host classes"); }
+  hobj_classes[i] = cls; hobj_opts[i] = opts;
+  if (i == hobj_n) hobj_n++;
+  pthread_mutex_unlock(&hobj_lock);
+  return cls;
+}
+V rt_hobj_opt(V cls, V key) {
+  for (int i = 0; i < hobj_n; i++) if (rt_equiv(hobj_classes[i], cls)) return rt_get2(hobj_opts[i], key);
+  return NIL;
 }
 V rt_compare(V a, V b) { return FIX(rt_compare_c(a, b)); }
 
@@ -1156,11 +1394,12 @@ V rt_sequential_p(V v) { return BOOL(is_sequential(v)); }
 V rt_associative_p(V v) { return BOOL(is_map(v) || rt_type(v) == T_VECTOR); }
 V rt_counted_p(V v) {
   int t = rt_type(v);
-  return BOOL(t == T_VECTOR || is_map(v) || t == T_SET || t == T_EMPTY || (t == T_CONS && ((Cons *)v)->count > 0));
+  return BOOL(t == T_VECTOR || is_map(v) || t == T_SET || t == T_EMPTY || t == T_QUEUE ||
+              (t == T_CONS && ((Cons *)v)->count > 0));
 }
 V rt_seqable_p(V v) {
   int t = rt_type(v);
-  return BOOL(t == T_NIL || t == T_STRING || t == T_ARRAY || TRUTHY(rt_coll_p(v)));
+  return BOOL(t == T_NIL || t == T_STRING || t == T_ARRAY || t == T_PARR || TRUTHY(rt_coll_p(v)));
 }
 V rt_atom_p(V v) { return BOOL(rt_type(v) == T_ATOM); }
 
@@ -1179,16 +1418,7 @@ V rt_getenv(V name) {
   const char *v = getenv(rt_cstr(name));
   return v ? rt_str_cstr(v) : NIL;
 }
-V rt_sleep(V ms) {
-  struct timespec ts;
-  int64_t m = rt_to_i64(ms);
-  if (m < 0) rt_error("java.lang.IllegalArgumentException", "timeout value is negative");
-  ts.tv_sec = m / 1000; ts.tv_nsec = (m % 1000) * 1000000;
-  rt_blocking_enter();
-  while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
-  rt_blocking_leave();
-  return NIL;
-}
+V rt_sleep(V ms) { return rt_thread_sleep(ms); }
 V rt_command_line(void) { return rt_command_line_args; }
 
 V rt_floor_div(V a, V b) {

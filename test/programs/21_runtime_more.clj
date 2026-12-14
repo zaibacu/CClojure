@@ -62,4 +62,12 @@
          (str \c "s" 1.5 nil :k) (str #"a+b"))
 (println (vec (object-array [1 2 3])) (alength (object-array (range 4))) (alength (object-array 2)))
 (println 4.9E-324 Double/MIN_VALUE 1.0E-323 0.1 1.0E22 1.0E23 123456.789)
+
+(def q (into clojure.lang.PersistentQueue/EMPTY [1 2 3]))
+(println (peek q) (seq (pop q)) (count q) (= q [1 2 3]) (seq (pop (pop (pop q))))
+         (peek (pop (conj (pop q) 9))) (vec (conj (pop (pop (pop (pop q)))) :a)) (empty? (empty q))
+         (counted? q) (sequential? q) (reduce + q) (map inc q) (= (hash q) (hash [1 2 3])))
+(println (loop [q (conj clojure.lang.PersistentQueue/EMPTY 0) out []]
+           (if (empty? q) out
+               (let [x (peek q)] (recur (cond-> (pop q) (< x 20) (conj (+ x 3) (+ x 7))) (conj out x))))))
 (shutdown-agents)

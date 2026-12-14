@@ -1,0 +1,33 @@
+(ns threads-test)
+(defn show [f] (try (pr-str (f)) (catch Exception e (str (.getName (class e)) ": " (pr-str (ex-message e))))))
+(defn wait-for [pred] (loop [n 0] (cond (pred) true (> n 2500) false :else (do (Thread/sleep 2) (recur (inc n))))))
+(def m (Object.))
+(println (identical? (Thread/currentThread) (Thread/currentThread)) (.getName (Thread/currentThread)) (.isDaemon (Thread/currentThread)))
+(let [p (promise)
+      t (Thread. (fn [] (deliver p (try (Thread/sleep 60000) :slept (catch InterruptedException e [:interrupted (ex-message e) (Thread/interrupted)])))) "sleeper")]
+  (.start t)
+  (println (.getName t) (wait-for #(not (realized? p))) (.isAlive t))
+  (Thread/sleep 50)
+  (.interrupt t)
+  (println (deref p 5000 :timeout))
+  (.join t)
+  (println (.isAlive t)))
+(let [p (promise) t (Thread. (fn [] (deliver p (try (locking m (.wait m)) :woke (catch InterruptedException e [:i (ex-message e)])))))]
+  (.start t) (Thread/sleep 50) (.interrupt t) (println (deref p 5000 :timeout)))
+(let [state (atom :waiting) t (Thread. (fn [] (locking m (while (= :waiting @state) (.wait m 5000))) (reset! state :woken)))]
+  (.start t) (Thread/sleep 50) (locking m (reset! state :go) (.notifyAll m)) (.join t 5000) (println @state))
+(.interrupt (Thread/currentThread))
+(println (show #(Thread/sleep 10)) (Thread/interrupted))
+(.interrupt (Thread/currentThread))
+(println (show #(deref (promise) 1000 :t)) (show #(locking m (.wait m 10))) (show #(.wait m 1)))
+(let [p (promise) t (Thread. (fn [] (deliver p (try (.join (Thread/currentThread) 30) :joined (catch InterruptedException _ :i)))))]
+  (.start t) (println (deref p 5000 :timeout)))
+(println (show #(let [t (Thread. (fn []))] (.start t) (.start t))) (show #(Thread/sleep -1)))
+(let [f (future (try (Thread/sleep 60000) :slept (catch InterruptedException _ (reset! (atom 0) 1))))] (Thread/sleep 30) (println (future-cancel f) (future-cancelled? f)))
+(println @(future [(identical? (Thread/currentThread) (Thread/currentThread)) (.isDaemon (Thread/currentThread))]))
+(defn exc-kind [e] [(instance? clojure.lang.ExceptionInfo e) (instance? IllegalStateException e) (instance? RuntimeException e)])
+(println (exc-kind (ex-info "x" {})) (exc-kind (IllegalStateException. "y")) (exc-kind (java.util.concurrent.CancellationException.)))
+(let [t (Thread. (fn []) "named")]
+  (println (clojure.string/replace (str t) #"#\d+" "#N") (.getName t) (.isDaemon t)
+           (do (.start t) (.join t) (.setDaemon t true) (.isDaemon t)) (clojure.string/replace (str t) #"#\d+" "#N")))
+(shutdown-agents)

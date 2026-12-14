@@ -1,0 +1,147 @@
+#"a+" "baaac" | "aaa" | ("aaa") | nil
+#"a*?" "aaa" | "" | ("" "" "" "") | "aaa"
+#"(a|ab)(c|bcd)(d*)" "abcd" | ["abcd" "a" "bcd" ""] | (["abcd" "a" "bcd" ""]) | ["abcd" "a" "bcd" ""]
+#"^(\w+)@(\w+)\.com$" "joe@example.com" | ["joe@example.com" "joe" "example"] | (["joe@example.com" "joe" "example"]) | ["joe@example.com" "joe" "example"]
+#"(?i)hello" "HeLLo world" | "HeLLo" | ("HeLLo") | nil
+#"(?m)^b" "a\nb\nc" | "b" | ("b") | nil
+#"(?s)a.c" "a\nc" | "a\nc" | ("a\nc") | "a\nc"
+#"a.c" "a\nc" | nil | nil | nil
+#"\bcat\b" "concat cat category" | "cat" | ("cat") | nil
+#"\Bcat" "concat cat" | "cat" | ("cat") | nil
+#"foo(?=bar)" "foobaz foobar" | "foo" | ("foo") | nil
+#"foo(?!bar)" "foobar foobaz" | "foo" | ("foo") | nil
+#"(?<=\$)\d+" "cost $42 now" | "42" | ("42") | nil
+#"(?<!\$)\b\d+" "$42 17" | "17" | ("17") | nil
+#"(\d+)-\1" "12-12 3-4" | ["12-12" "12"] | (["12-12" "12"]) | nil
+#"(?<year>\d{4})-(?<mon>\d{2})" "on 2026-12-14" | ["2026-12" "2026" "12"] | (["2026-12" "2026" "12"]) | nil
+#"\d{2,3}" "1 12 123 1234" | "12" | ("12" "123" "123") | nil
+#"a{2,}" "a aa aaaa" | "aa" | ("aa" "aaaa") | nil
+#"x{0}y" "xy" | "y" | ("y") | nil
+#"[a-c&&[^b]]+" "abcabc" | "a" | ("a" "ca" "c") | nil
+#"[\w&&[^\d]]+" "ab12cd" | "ab" | ("ab" "cd") | nil
+#"\p{Lu}+" "abcDEFghi" | "DEF" | ("DEF") | nil
+#"\p{L}+" "žalgiris 123" | "žalgiris" | ("žalgiris") | nil
+#"\p{IsAlphabetic}+" "ąčę!" | "ąčę" | ("ąčę") | nil
+#"\p{Punct}+" "a!?b" | "!?" | ("!?") | nil
+#"\P{Alpha}+" "ab12cd" | "12" | ("12") | nil
+#"\p{javaUpperCase}" "aBc" | "B" | ("B") | nil
+#"[^\s,]+" "a, b,c" | "a" | ("a" "b" "c") | nil
+#"\s+" "a \t\n b" | " \t\n " | (" \t\n ") | nil
+#"(?x) a \s* b  # comment" "a   b" | "a   b" | ("a   b") | "a   b"
+#"\Qa.b\E+" "a.bbb a.b" | "a.bbb" | ("a.bbb" "a.b") | nil
+#"(?>a+)b" "aaab" | "aaab" | ("aaab") | "aaab"
+#"(?>a+)ab" "aaab" | nil | nil | nil
+#"a++b" "aaab" | "aaab" | ("aaab") | "aaab"
+#"a++ab" "aaab" | nil | nil | nil
+#"(a)|(b)" "b" | ["b" nil "b"] | (["b" nil "b"]) | ["b" nil "b"]
+#"(a)?b" "b" | ["b" nil] | (["b" nil]) | ["b" nil]
+#"(?:ab)+" "ababab" | "ababab" | ("ababab") | "ababab"
+#"" "abc" | "" | ("" "" "" "") | nil
+#"$" "abc\n" | "" | ("" "") | nil
+#"a$" "a\n" | "a" | ("a") | nil
+#"a\z" "a\n" | nil | nil | nil
+#"a\Z" "a\n" | "a" | ("a") | nil
+#"\Aab" "abab" | "ab" | ("ab") | nil
+#"(?m)$" "a\nb" | "" | ("" "") | nil
+#"[A-C]+" "xABCDx" | "ABC" | ("ABC") | nil
+#"\x41\x{1F600}" "A😀" | "A😀" | ("A😀") | "A😀"
+#"." "😀x" | "😀" | ("😀" "x") | nil
+#"[😀-😂]+" "a😁😂b" | "😁😂" | ("😁😂") | nil
+#"(?iu)ŽAL" "žal" | "žal" | ("žal") | "žal"
+#"(?i)ŽAL" "žal" | nil | nil | nil
+#"(?U)\w+" "žalgiris" | "žalgiris" | ("žalgiris") | "žalgiris"
+#"\w+" "žalgiris" | "algiris" | ("algiris") | nil
+#"\t\n" "\t\n" | "\t\n" | ("\t\n") | "\t\n"
+#"\R" "a\r\nb" | "\r\n" | ("\r\n") | nil
+#"\h+" "a  b" | "  " | ("  ") | nil
+#"(a*)*b" "aaab" | ["aaab" ""] | (["aaab" ""]) | ["aaab" ""]
+#"(a*)+$" "aaa" | ["aaa" ""] | (["aaa" ""] ["" ""]) | ["aaa" ""]
+#"(|a)+b" "aab" | ["aab" ""] | (["aab" ""]) | ["aab" ""]
+#"(?<=ab|abc)d" "abcd" | "d" | ("d") | nil
+#"(?<=a{1,3})b" "aaab" | "b" | ("b") | nil
+#"((a)|b)+" "ab" | ["ab" "b" "a"] | (["ab" "b" "a"]) | ["ab" "b" "a"]
+#"(a)|b" "b" | ["b" nil] | (["b" nil]) | ["b" nil]
+#"[-a]+" "-a-" | "-a-" | ("-a-") | "-a-"
+#"[a-]+" "-a-" | "-a-" | ("-a-") | "-a-"
+#"[]a]+" "]a]" | "]a]" | ("]a]") | "]a]"
+#"[\]]" "]" | "]" | ("]") | "]"
+#"[\\]" "\\" | "\\" | ("\\") | "\\"
+#"\." "a.b" | "." | (".") | nil
+#"\$\d" "$5" | "$5" | ("$5") | "$5"
+#"(?i)[a-z]+" "ABC" | "ABC" | ("ABC") | "ABC"
+#"(?i)[^a-z]+" "ABC123" | "123" | ("123") | nil
+#"\\d" "\\d" | "\\d" | ("\\d") | "\\d"
+#"\0101" "A" | "A" | ("A") | "A"
+#"\cA" "" | "" | ("") | ""
+#"(?-i:a)b" "ab" | "ab" | ("ab") | "ab"
+#"(?i:a)b" "Ab" | "Ab" | ("Ab") | "Ab"
+#"(?i:a)b" "AB" | nil | nil | nil
+#"a|b|c" "xcx" | "c" | ("c") | nil
+#"(ab|a)(bc|c)?" "abc" | ["abc" "ab" "c"] | (["abc" "ab" "c"]) | ["abc" "ab" "c"]
+#"\G\d" "12a3" | "1" | ("1" "2") | nil
+#"x*" "axxb" | "" | ("" "xx" "" "") | nil
+#"(?d)a$" "a\r\n" | nil | nil | nil
+#"a$" "a\r\n" | "a" | ("a") | nil
+#"a.$" "a\r\n" | nil | nil | nil
+#"(?m)^" "\n\n" | "" | ("" "") | nil
+--- split
+"a,b,,c,," #"," nil ["a" "b" "" "c"]
+"a,b,,c,," #"," -1 ["a" "b" "" "c" "" ""]
+"a,b,c" #"," 2 ["a" "b,c"]
+"" #"," nil [""]
+"abc" #"" nil ["a" "b" "c"]
+",a" #"," nil ["" "a"]
+"aXbXc" #"x" nil ["aXbXc"]
+"a1b22c" #"\d" nil ["a" "b" "" "c"]
+"a  b c" #"\s+" nil ["a" "b" "c"]
+"boo:and:foo" #"o" 0 ["b" "" ":and:f"]
+"boo:and:foo" #"o" -2 ["b" "" ":and:f" "" ""]
+"abc" #"(?=b)" nil ["a" "bc"]
+",,," #"," nil []
+--- replace
+"hello world" #"o" "0" | "hell0 w0rld" | "hell0 world"
+"John Smith" #"(\w+) (\w+)" "$2, $1" | "Smith, John" | "Smith, John"
+"a.b" #"\." "\\$" | "a$b" | "a$b"
+"2026-12-14" #"(?<y>\d+)-(?<m>\d+)-(?<d>\d+)" "${d}/${m}/${y}" | "14/12/2026" | "14/12/2026"
+"aaa" #"a*" "X" | "XX" | "X"
+"abc" #"" "-" | "-a-b-c-" | "-abc"
+"abc" #"b" "$" | IllegalArgumentException: Illegal group reference: group index is missing | IllegalArgumentException: Illegal group reference: group index is missing
+"abc" #"b" "$9" | IndexOutOfBoundsException: No group 9 | IndexOutOfBoundsException: No group 9
+"abc" #"(b)" "$12" | "ab2c" | "ab2c"
+"abc" #"b" "x\\" | IllegalArgumentException: character to be escaped is missing | IllegalArgumentException: character to be escaped is missing
+"abc" #"b" "${nope}" | IllegalArgumentException: No group with name {nope} | IllegalArgumentException: No group with name {nope}
+"žalia" #"[aą]" "_" | "ž_li_" | "ž_lia"
+a<1>b<22> vk,yx $1aa a$b
+--- matcher
+[[12 12 nil 1 3 -1 3 [12 12 nil]] [345x 345 x 4 8 7 7 [345x 345 x]] [6 6 nil 10 11 -1 11 [6 6 nil]]]
+IllegalStateException: No match found IllegalStateException: No match found IllegalStateException: No match found
+true 12 true 45x IndexOutOfBoundsException: Illegal start index
+[12 12 nil] [345x 345 x] 2
+true 12 1 3
+true 12 false IndexOutOfBoundsException: start > end
+true ą IllegalArgumentException: No group with name <nope> true 7
+true c
+true
+false
+--- pattern
+ABC a.c B \Qa.b\E\\E\Qc\E a.b\Ec \$1\\x 10 a+b true false [a b] [a b c] a<1>b<2> a#b2 [a b,c]
+--- errors
+"(" PatternSyntaxException: Unclosed group near index 1
+"a)" PatternSyntaxException: Unmatched closing ')' near index 0
+"[a" PatternSyntaxException: Unclosed character class near index 1
+"a{2,1}" PatternSyntaxException: Illegal repetition range near index 5
+"*a" PatternSyntaxException: Dangling meta character '*' near index 0
+"a**" PatternSyntaxException: Dangling meta character '*' near index 2
+"\\" PatternSyntaxException: Unescaped trailing backslash near index 1
+"(?<n>a)(?<n>b)" PatternSyntaxException: Named capturing group <n> is already defined near index 11
+"\\k<x>" PatternSyntaxException: named capturing group <x> does not exist near index 4
+"\\p{Foo}" PatternSyntaxException: Unknown character property name {Foo} near index 6
+"[z-a]" PatternSyntaxException: Illegal character range near index 3
+"\\xZZ" PatternSyntaxException: Illegal hexadecimal escape sequence near index 2
+"(?<=a+)b" #"(?<=a+)b"
+"a{" PatternSyntaxException: Illegal repetition near index 2
+"{1}" #"{1}"
+"(?z)" PatternSyntaxException: Unknown inline modifier near index 2
+"\\uZZ" PatternSyntaxException: Illegal Unicode escape sequence near index 2
+"[\\b]" PatternSyntaxException: Illegal/unsupported escape sequence near index 2
+"\\y" PatternSyntaxException: Illegal/unsupported escape sequence near index 1

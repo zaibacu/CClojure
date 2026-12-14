@@ -144,6 +144,9 @@
         s (str s)]
     (cond (str/starts-with? s "java.lang.") (subs s 10)
           (= s "clojure.lang.Numbers") "Math"
+          (= s "Arrays") "java.util.Arrays"
+          (#{"java.util.regex.Pattern" "java.util.regex.Matcher"} s) (subs s 16)
+          (= s "java.util.UUID") "UUID"
           :else s)))
 
 (defn- c-fn-node
@@ -760,7 +763,7 @@
 (def special-forms
   '#{def if do let* loop* recur fn* letfn* quote throw try var new set! ns in-ns
      require use import refer-clojure defmacro exception-instance? monitor-enter monitor-exit
-     clojure.core/set-root!* clojure.core/var-key* clojure.core/var-root*})
+     clojure.core/set-root!* clojure.core/var-key* clojure.core/var-root* clojure.core/exception-instance?})
 
 (defn- analyze-interop [[op & args :as form] env]
   (let [nm (name op)]
@@ -776,7 +779,37 @@
       (and (str/ends-with? nm ".") (> (count nm) 1))
       (analyze (with-meta (list* 'new (symbol (subs nm 0 (dec (count nm)))) args) (meta form)) env))))
 
-(defn- analyze-new [[_ cls & args] env]
+(declare analyze-new*)
+
+(def ^:private io-constructors
+  "java.io (and String) constructors, by simple class name: the form each becomes."
+  (let [cc #(symbol "clojure.core" (name %))]
+    {"StringWriter" (fn [] (list (cc 'string-writer*)))
+     "StringReader" (fn [s] (list (cc 'string-reader*) s))
+     "ByteArrayInputStream" (fn ([b] (let [g (gensym "b")] (list (cc 'let) [g b] (list (cc 'bytes-input-stream*) g 0 (list (cc 'alength) g)))))
+                              ([b off len] (list (cc 'bytes-input-stream*) b off len)))
+     "ByteArrayOutputStream" (fn ([] (list (cc 'sink*) 32 false)) ([n] (list (cc 'sink*) n false)))
+     "BufferedReader" (fn ([r] r) ([r _] r))
+     "BufferedWriter" (fn ([w] w) ([w _] w))
+     "InputStreamReader" (fn ([in] (list (cc 'reader*) in nil)) ([in cs] (list (cc 'reader*) in cs)))
+     "OutputStreamWriter" (fn ([out] (list (cc 'writer*) out nil)) ([out cs] (list (cc 'writer*) out cs)))
+     "FileReader" (fn [f] (list 'clojure.java.io/reader f))
+     "FileWriter" (fn ([f] (list 'clojure.java.io/writer f)) ([f append] (list 'clojure.java.io/writer f :append append)))
+     "FileInputStream" (fn [f] (list (cc 'open-file*) f 0))
+     "FileOutputStream" (fn ([f] (list (cc 'open-file*) f 1)) ([f append] (list (cc 'open-file*) f (list 'if append 2 1))))
+     "BufferedInputStream" (fn ([in] (list (cc 'buffered-stream*) in)) ([in _] (list (cc 'buffered-stream*) in)))
+     "BufferedOutputStream" (fn ([out] (list (cc 'buffered-stream*) out)) ([out _] (list (cc 'buffered-stream*) out)))
+     "PushbackReader" (fn ([r] (list (cc 'pushback-reader*) r)) ([r _] (list (cc 'pushback-reader*) r)))
+     "File" (fn ([p] (list 'clojure.java.io/file p)) ([parent child] (list (cc 'file-of*) parent child)))
+     "String" (fn ([b] (list (cc 'bytes->string*) b)) ([b cs] (list (cc 'bytes->string*) b cs)))}))
+
+(defn- analyze-new [[_ cls & raw-args :as form] env]
+  (if-let [ctor (and (contains? #{"java.io" "java.lang" nil} (some->> (str cls) (re-find #"^(.*)\.[^.]+$") second))
+                     (io-constructors (last (str/split (str cls) #"\."))))]
+    (analyze (with-meta (apply ctor raw-args) (meta form)) env)
+    (analyze-new* form env)))
+
+(defn- analyze-new* [[_ cls & args] env]
   (let [full (class-name cls)
         args (mapv #(analyze % (non-tail env)) args)]
     (cond
@@ -788,12 +821,12 @@
       (#{"StringBuilder" "java.lang.StringBuilder"} (str cls))
       (do (when (> (count args) 1) (error "StringBuilder takes at most one argument"))
           (prim-call 'string-builder* (get p/prims 'string-builder*) args))
+      (#{"UUID" "java.util.UUID"} (str cls))
+      (do (when-not (= 2 (count args)) (error "UUID takes two arguments: the most and least significant bits"))
+          (prim-call 'uuid* (get p/prims 'uuid*) args))
       (#{"Thread" "java.lang.Thread"} (str cls))
-      (do (when-not (= 1 (count args)) (error "Thread takes one argument: the function to run"))
+      (do (when-not (#{1 2} (count args)) (error "Thread takes the function to run and, optionally, a name"))
           (prim-call 'thread-new* (get p/prims 'thread-new*) args))
-      (#{"BufferedReader" "java.io.BufferedReader" "InputStreamReader" "java.io.InputStreamReader"
-         "StringReader" "java.io.StringReader" "java.io.FileReader" "FileReader"} (str cls))
-      (or (first args) (const nil))
       (or (some #{full} (vals p/exception-classes)) (re-find #"(Exception|Error)$" full))
       (case (count args)
         (0 1) {:op :prim-call :c (str "rt_make_exception(\"" full "\", %1)")
@@ -818,9 +851,10 @@
 (defn- analyze-var-key
   "(clojure.core/var-key* x): the binding key of dynamic var x, for binding."
   [[_ target]]
-  (let [node (when (symbol? target)
+  (let [node (when (and (symbol? target) (not (#{"*in*" "*out*" "*err*"} (name target))))
                (try (resolve-symbol target {}) (catch clojure.lang.ExceptionInfo _ nil)))]
     (cond
+      (#{"*in*" "*out*" "*err*"} (name target)) (const (symbol "clojure.core" (name target)))
       (not= :global (:op node)) (error (str "Unable to resolve var: " target " in this context"))
       (not (:dynamic node)) (error (str "Can't dynamically bind non-dynamic var: " (:name node)))
       :else (const (var-key node)))))
@@ -873,7 +907,7 @@
         clojure.core/var-root* (let [node (resolve-symbol (second form) env)]
                                  (if (= :global (:op node)) (assoc node :dynamic false) node))
         defmacro (define-macro! form)
-        exception-instance?
+        (exception-instance? clojure.core/exception-instance?)
         {:op :prim-call :c (str "BOOL(rt_exc_matches(%1, \"" (nth form 2) "\"))")
          :args [(analyze (second form) (non-tail env))]})
 
@@ -907,10 +941,16 @@
 (defn analyze [form env]
   (binding [*form* (if (and (seq? form) (meta form)) form *form*)]
     (cond
+      (and (symbol? form) (#{"clojure.lang.PersistentQueue" "PersistentQueue"} (namespace form))
+           (= "EMPTY" (name form)))
+      {:op :prim-call :c "rt_queue_empty()" :args []}
+
       (symbol? form)
       (case (symbol (name form))
         *command-line-args* {:op :prim-call :c "rt_command_line()" :args []}
-        *in* (const :cclojure/stdin)
+        *in* {:op :prim-call :c "rt_cur_in()" :args []}
+        *out* {:op :prim-call :c "rt_cur_out()" :args []}
+        *err* {:op :prim-call :c "rt_cur_err()" :args []}
         (resolve-symbol form env))
 
       (seq? form)
@@ -935,7 +975,7 @@
           {:op :prim-call :varargs "rt_hash_set_n" :args items}))
 
       (or (nil? form) (boolean? form) (number? form) (string? form) (keyword? form)
-          (char? form) (instance? java.util.regex.Pattern form))
+          (char? form) (instance? java.util.regex.Pattern form) (uuid? form))
       (const form)
 
       :else (error (str "Unsupported literal: " (pr-str form) " (" (type form) ")")))))

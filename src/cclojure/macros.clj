@@ -224,7 +224,7 @@
    "ISeq" 'seq? "IPersistentList" 'list? "Sequential" 'sequential?
    "IFn" 'ifn? "Fn" 'fn? "Atom" 'atom? "Ratio" 'ratio?
    "Collection" 'coll? "IPersistentCollection" 'coll?
-   "StringBuilder" 'string-builder?*})
+   "StringBuilder" 'string-builder?* "UUID" 'uuid?})
 
 (defn expand-instance? [[_ cls x]]
   (let [simple (last (clojure.string/split (name cls) #"\."))]
@@ -293,7 +293,11 @@
    'lazy-seq (fn [[_ & body]] (list (cc 'lazy-seq*) (list* 'fn* [] body)))
    'delay (fn [[_ & body]] (list (cc 'delay*) (list* 'fn* [] body)))
    'lazy-cat (fn [[_ & colls]] (list* (cc 'concat) (map (fn [c] (list (cc 'lazy-seq) c)) colls)))
-   'with-out-str (fn [[_ & body]] (list 'do (list (cc 'push-out!)) (list* 'do body) (list (cc 'pop-out!))))
+   'with-out-str (fn [[_ & body]]
+                   (let [w (gensym "w__")]
+                     (list (cc 'let) [w (list (cc 'string-writer*))]
+                           (list* (cc 'binding) ['*out* w] body)
+                           (list (cc 'str) w))))
    'time (fn [[_ expr]]
            (let [s (gensym "start__") r (gensym "ret__")]
              (list (cc 'let) [s (list (cc 'nano-time*)) r expr]
@@ -324,7 +328,13 @@
    'defprotocol (fn [form] (throw (ex-info "defprotocol is not supported" {})))
    'deftype (fn [form] (throw (ex-info "deftype is not supported" {})))
    'reify (fn [form] (throw (ex-info "reify is not supported" {})))
-   'with-open (fn [[_ bindings & body]] (list* (cc 'let) bindings body))
+   'with-open (fn with-open [[_ bindings & body]]
+                (if (empty? bindings)
+                  (list* 'do body)
+                  (let [[n init & more] bindings]
+                    (list (cc 'let) [n init]
+                          (list 'try (with-open (list* 'with-open (vec more) body))
+                                (list 'finally (list (cc 'close*) n)))))))
    'eprintln (fn [[_ & args]] (list* (cc 'eprintln*) args))
    '*command-line-args* nil})
 
@@ -332,7 +342,7 @@
   "clojure.core macros whose expansions only use supported forms."
   '#{when when-not if-not cond -> ->> and or as-> some-> some->> cond-> cond->>
      comment doto when-let if-let when-some if-some when-first condp while
-     declare defn defn- letfn .. memfn})
+     declare defn defn- letfn .. memfn areduce amap})
 
 (defn own-macro [sym]
   (when (or (nil? (namespace sym)) (= "clojure.core" (namespace sym)))

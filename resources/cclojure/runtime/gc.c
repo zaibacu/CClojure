@@ -263,6 +263,17 @@ void rt_thread_idle(void) {
   __atomic_store_n(&rt_self->state, RT_IDLE, __ATOMIC_SEQ_CST);
 }
 
+int rt_thread_objects(V *out, int max) {
+  int n = 0;
+  rt_blocking_enter();                  /* a collection may hold the lock */
+  pthread_mutex_lock(&world);
+  for (rt_thread *t = threads; t && n < max; t = t->next)
+    if (t->jthread) out[n++] = t->jthread;
+  pthread_mutex_unlock(&world);
+  rt_blocking_leave();
+  return n;
+}
+
 void rt_thread_detach(void) {
   rt_thread *t = rt_self;
   if (!t) return;
@@ -342,6 +353,20 @@ static Page *claim_page(int cls) {
   bytes_since_gc += (p->nobjs - used) * p->objsize;
   pthread_mutex_unlock(&heap_lock);
   return p;
+}
+
+/* (heap-stats* k): 0 live bytes after the last collection, 1 the heap's
+ * size, 2 the number of threads attached to the runtime */
+V rt_heap_stats(V k) {
+  pthread_mutex_lock(&heap_lock);
+  int64_t r = 0;
+  switch (FIXVAL(k)) {
+  case 0: r = (int64_t)(heap_live + bytes_since_gc); break;
+  case 1: r = (int64_t)total_heap; break;
+  default: for (rt_thread *t = threads; t; t = t->next) r++; break;
+  }
+  pthread_mutex_unlock(&heap_lock);
+  return FIX(r);
 }
 
 void *rt_alloc_perm(size_t n) {
@@ -427,6 +452,7 @@ static void scan_range(void *lo, void *hi) {
 static void drain(void) {
   while (msp) {
     char *o = mstack[--msp];
+    if (((Obj *)o)->tag == T_PARR) continue;   /* holds no pointers */
     Page *p = pt_lookup(PKEY(o));
     scan_range(o, o + p->objsize);
   }

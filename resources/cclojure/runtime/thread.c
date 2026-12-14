@@ -41,7 +41,9 @@ static bool sync_wait_until(const struct timespec *deadline) {
 }
 static void sync_signal(void) { pthread_cond_broadcast(&sync_cv); }
 
-static struct timespec deadline_after(int64_t ms) {
+static struct timespec now_plus_ms(int64_t ms);
+static struct timespec deadline_after(int64_t ms) { return now_plus_ms(ms); }
+static struct timespec now_plus_ms(int64_t ms) {
   struct timespec ts;
   clock_gettime(CLOCK_REALTIME, &ts);
   if (ms < 0) ms = 0;
@@ -91,21 +93,75 @@ static V thread_begin(rt_thread *t, void *stack_bottom) {
 enum { F_FUTURE, F_PROMISE, F_THREAD };
 enum { F_PENDING, F_DONE, F_FAILED, F_CANCELLED };
 
+/* A Thread also has a name, an id, an interrupt flag, what it is blocked
+   in (for getState) and the mutex and condition it waits on, so that an
+   interrupt can wake it; a sleep waits on the Thread's own pair. */
+enum { W_NONE, W_BLOCKED, W_WAITING, W_TIMED };
 typedef struct {
   Obj h;
   int kind, state;
   V fn, val, bindings;
   int started, alive, daemon, id;
+  V name, locals, runner;            /* runner: the Thread running a future */
+  int64_t tid;
+  int interrupted, wstate;
+  pthread_mutex_t *wmu;
+  pthread_cond_t *wcv;
+  pthread_mutex_t smu;
+  pthread_cond_t scv;
 } Future;
 
 static int live_threads;          /* started non-daemon Threads */
 static int next_thread_name;
+static int next_pool_thread;
+static int64_t next_tid = 1;
+static Future *self_thread(void);
 
 static Future *new_future(int kind, V fn) {
   Future *f = NEW(Future, T_FUTURE);
   f->kind = kind;
   f->fn = fn;
+  if (kind == F_THREAD) {
+    static const pthread_mutex_t mu0 = PTHREAD_MUTEX_INITIALIZER;
+    static const pthread_cond_t cv0 = PTHREAD_COND_INITIALIZER;
+    f->smu = mu0;
+    f->scv = cv0;
+    f->tid = __atomic_fetch_add(&next_tid, 1, __ATOMIC_SEQ_CST);
+  }
   return f;
+}
+
+/* One wait on cv (mu held) by Thread me: until woken, the deadline (if
+   any), an interrupt, or 50 ms - a caller loops on its condition. An
+   interrupt that came before or meanwhile is taken (the flag cleared) and
+   reported: true. The 50 ms bound covers a wake-up an interrupt can miss
+   while the waiter is between its check and the wait. */
+static bool iwait(Future *me, pthread_mutex_t *mu, pthread_cond_t *cv, const struct timespec *deadline, int ws) {
+  me->wcv = cv;
+  __atomic_store_n(&me->wmu, mu, __ATOMIC_SEQ_CST);
+  me->wstate = ws;
+  if (!__atomic_load_n(&me->interrupted, __ATOMIC_SEQ_CST)) {
+    struct timespec slice = now_plus_ms(50);
+    if (deadline && (deadline->tv_sec < slice.tv_sec ||
+                     (deadline->tv_sec == slice.tv_sec && deadline->tv_nsec < slice.tv_nsec)))
+      slice = *deadline;
+    rt_blocking_enter();
+    pthread_cond_timedwait(cv, mu, &slice);
+    rt_blocking_leave();
+  }
+  __atomic_store_n(&me->wmu, NULL, __ATOMIC_SEQ_CST);
+  me->wstate = W_NONE;
+  return __atomic_exchange_n(&me->interrupted, 0, __ATOMIC_SEQ_CST) != 0;
+}
+
+static bool passed(const struct timespec *d) {
+  struct timespec n;
+  clock_gettime(CLOCK_REALTIME, &n);
+  return n.tv_sec > d->tv_sec || (n.tv_sec == d->tv_sec && n.tv_nsec >= d->tv_nsec);
+}
+
+static _Noreturn void throw_interrupted(const char *msg) {
+  rt_throw(rt_make_exception("java.lang.InterruptedException", msg ? rt_str_cstr(msg) : NIL));
 }
 
 static Future *as_future(V v, const char *op) {
@@ -127,6 +183,8 @@ static void *future_main(void *arg) {
   Future *f = (Future *)thread_begin(t, __builtin_frame_address(0));
   t->current = (V)f;
   t->bindings = f->bindings;
+  if (f->kind == F_THREAD) t->jthread = (V)f;
+  else f->runner = (V)self_thread();
   V val = NIL;
   volatile int state = F_DONE;
   rt_handler h;
@@ -143,6 +201,7 @@ static void *future_main(void *arg) {
   sync_lock();
   if (f->state == F_PENDING) { f->val = val; f->state = state; }
   f->alive = 0;
+  if (f->kind != F_THREAD && f->runner) ((Future *)f->runner)->alive = 0;
   if (f->kind == F_THREAD && !f->daemon) live_threads--;
   sync_signal();
   sync_unlock();
@@ -194,8 +253,10 @@ V rt_deref_future(V v) {
   Future *f = (Future *)v;
   if (f->kind == F_THREAD) rt_error("java.lang.ClassCastException", "class java.lang.Thread cannot be cast to class clojure.lang.IDeref");
   if (!rt_future_realized(v)) {
+    Future *me = self_thread();
     sync_lock();
-    while (f->state == F_PENDING) sync_wait();
+    while (f->state == F_PENDING)
+      if (iwait(me, &sync_mu, &sync_cv, NULL, W_WAITING)) { sync_unlock(); throw_interrupted(NULL); }
     sync_unlock();
   }
   return future_result(f);
@@ -207,9 +268,10 @@ V rt_deref_timeout(V r, V ms, V timeout_val) {
   Future *f = (Future *)r;
   if (!rt_future_realized(r)) {
     struct timespec deadline = deadline_after(rt_to_i64(ms));
+    Future *me = self_thread();
     sync_lock();
-    while (f->state == F_PENDING)
-      if (!sync_wait_until(&deadline)) break;
+    while (f->state == F_PENDING && !passed(&deadline))
+      if (iwait(me, &sync_mu, &sync_cv, &deadline, W_TIMED)) { sync_unlock(); throw_interrupted(NULL); }
     bool pending = f->state == F_PENDING;
     sync_unlock();
     if (pending) return timeout_val;
@@ -221,25 +283,31 @@ V rt_future_p(V v) { return BOOL(rt_type(v) == T_FUTURE && ((Future *)v)->kind =
 V rt_future_done_p(V v) { return BOOL(rt_future_realized((V)as_future(v, "future-done?"))); }
 V rt_future_cancelled_p(V v) { return BOOL(as_future(v, "future-cancelled?")->state == F_CANCELLED); }
 
-/* The thread keeps running (threads cannot be interrupted here); its result
-   is dropped. */
+/* The future's thread is interrupted; its result is dropped. */
 V rt_future_cancel(V v) {
   Future *f = as_future(v, "future-cancel");
   sync_lock();
   bool ok = f->kind == F_FUTURE && f->state == F_PENDING;
   if (ok) { f->state = F_CANCELLED; sync_signal(); }
+  V runner = f->runner;
   sync_unlock();
+  if (ok && runner) rt_thread_interrupt(runner);
   return BOOL(ok);
 }
 
 /* java.lang.Thread */
-V rt_thread_new(V fn) {
+V rt_thread_new2(V fn, V name) {
+  if (name != NIL && rt_type(name) != T_STRING) rt_error("java.lang.ClassCastException", "a thread's name is a string");
+  int daemon = self_thread()->daemon;
   Future *f = new_future(F_THREAD, fn);
   sync_lock();
   f->id = next_thread_name++;
   sync_unlock();
+  f->daemon = daemon;
+  if (name != NIL) f->name = name;
   return (V)f;
 }
+V rt_thread_new(V fn) { return rt_thread_new2(fn, NIL); }
 
 static Future *as_thread(V v) {
   Future *f = as_future(v, "Thread");
@@ -250,7 +318,7 @@ static Future *as_thread(V v) {
 V rt_thread_start(V v) {
   Future *f = as_thread(v);
   sync_lock();
-  if (f->started) { sync_unlock(); rt_error("java.lang.IllegalThreadStateException", "Thread already started"); }
+  if (f->started) { sync_unlock(); rt_throw(rt_make_exception("java.lang.IllegalThreadStateException", NIL)); }
   f->started = f->alive = 1;
   if (!f->daemon) live_threads++;
   sync_unlock();
@@ -258,35 +326,35 @@ V rt_thread_start(V v) {
   return NIL;
 }
 
-V rt_thread_join1(V v) {
-  Future *f = as_thread(v);
-  sync_lock();
-  while (f->alive) sync_wait();
-  sync_unlock();
-  return NIL;
-}
-
 V rt_thread_join2(V v, V ms) {
   Future *f = as_thread(v);
-  struct timespec deadline = deadline_after(rt_to_i64(ms));
+  int64_t t = ms == NIL ? 0 : rt_to_i64(ms);
+  if (t < 0) rt_error("java.lang.IllegalArgumentException", "timeout value is negative");
+  struct timespec deadline = deadline_after(t);
+  Future *me = self_thread();
   sync_lock();
-  while (f->alive)
-    if (!sync_wait_until(&deadline)) break;
+  while (f->alive && (t == 0 || !passed(&deadline)))
+    if (iwait(me, &sync_mu, &sync_cv, t ? &deadline : NULL, t ? W_TIMED : W_WAITING)) {
+      sync_unlock();
+      throw_interrupted(NULL);
+    }
   sync_unlock();
   return NIL;
 }
+V rt_thread_join1(V v) { return rt_thread_join2(v, NIL); }
 
 V rt_thread_alive_p(V v) { return BOOL(as_thread(v)->alive); }
 
 V rt_thread_set_daemon(V v, V on) {
   Future *f = as_thread(v);
-  if (f->started) rt_error("java.lang.IllegalThreadStateException", "Thread already started");
+  if (f->alive) rt_throw(rt_make_exception("java.lang.IllegalThreadStateException", NIL));
   f->daemon = TRUTHY(on);
   return NIL;
 }
 
 V rt_thread_name(V v) {
   Future *f = as_future(v, "getName");
+  if (f->kind == F_THREAD && f->name) return f->name;
   char name[48];
   if (f->kind != F_THREAD) snprintf(name, sizeof name, "clojure-agent-send-off-pool-%d", f->id);
   else if (f->id < 0) snprintf(name, sizeof name, "main");
@@ -294,20 +362,84 @@ V rt_thread_name(V v) {
   return rt_str_cstr(name);
 }
 
-/* The Thread running this code: made on first use for threads that did not
-   start as a Thread (main, futures, C threads). */
-V rt_current_thread(void) {
+/* The Thread running this code, always the same object: made on first use
+   for threads that did not start as a Thread (main, futures, agents, C
+   threads). */
+static Future *self_thread(void) {
   rt_thread *t = rt_self;
-  if (t->current == NIL || ((Future *)t->current)->kind != F_THREAD) {
-    Future *f = new_future(F_THREAD, NIL);
-    f->started = f->alive = 1;
-    f->daemon = 1;
-    if (t->id == 0) f->id = -1;
-    else { sync_lock(); f->id = next_thread_name++; sync_unlock(); }
-    if (t->current == NIL) t->current = (V)f;
-    return (V)f;
+  if (t->jthread) return (Future *)t->jthread;
+  Future *f = new_future(F_THREAD, NIL);
+  f->started = f->alive = 1;
+  if (t->id == 0) { f->id = -1; f->tid = 1; f->name = rt_str_cstr("main"); }
+  else {
+    char name[48];
+    sync_lock();
+    f->id = next_thread_name++;
+    int n = next_pool_thread++;
+    sync_unlock();
+    snprintf(name, sizeof name, "clojure-agent-send-off-pool-%d", n);
+    f->name = rt_str_cstr(name);
   }
-  return t->current;
+  t->jthread = (V)f;
+  return f;
+}
+V rt_current_thread(void) { return (V)self_thread(); }
+
+/* Thread.interrupt: the flag, and a wake-up for a wait in progress */
+V rt_thread_interrupt(V v) {
+  Future *f = as_thread(v);
+  __atomic_store_n(&f->interrupted, 1, __ATOMIC_SEQ_CST);
+  pthread_mutex_t *mu = __atomic_load_n(&f->wmu, __ATOMIC_SEQ_CST);
+  if (mu) {
+    pthread_cond_t *cv = f->wcv;
+    if (pthread_mutex_trylock(mu) == 0) { pthread_cond_broadcast(cv); pthread_mutex_unlock(mu); }
+    else pthread_cond_broadcast(cv);
+  }
+  return NIL;
+}
+/* Thread.interrupted: whether this thread's flag was set; clears it */
+V rt_thread_interrupted(void) {
+  return BOOL(__atomic_exchange_n(&self_thread()->interrupted, 0, __ATOMIC_SEQ_CST) != 0);
+}
+V rt_thread_interrupted_p(V v) { return BOOL(__atomic_load_n(&as_thread(v)->interrupted, __ATOMIC_SEQ_CST)); }
+V rt_thread_id(V v) { return rt_from_i64(as_thread(v)->tid); }
+V rt_thread_daemon_p(V v) { return BOOL(as_thread(v)->daemon); }
+V rt_thread_state(V v) {
+  Future *f = as_thread(v);
+  const char *s = !f->started ? "NEW" : !f->alive ? "TERMINATED"
+                : f->wstate == W_BLOCKED ? "BLOCKED" : f->wstate == W_WAITING ? "WAITING"
+                : f->wstate == W_TIMED ? "TIMED_WAITING" : "RUNNABLE";
+  return rt_str_cstr(s);
+}
+/* this thread's ThreadLocal values: a map, read and written by it alone */
+V rt_thread_locals(void) { V m = self_thread()->locals; return m ? m : NIL; }
+V rt_set_thread_locals(V m) { self_thread()->locals = m; return NIL; }
+
+/* Thread.sleep: interruptible */
+V rt_thread_sleep(V ms) {
+  int64_t m = rt_to_i64(ms);
+  if (m < 0) rt_error("java.lang.IllegalArgumentException", "timeout value is negative");
+  Future *me = self_thread();
+  struct timespec deadline = deadline_after(m);
+  lock_blocking(&me->smu);
+  do {
+    if (iwait(me, &me->smu, &me->scv, &deadline, W_TIMED)) {
+      pthread_mutex_unlock(&me->smu);
+      throw_interrupted("sleep interrupted");
+    }
+  } while (!passed(&deadline));
+  pthread_mutex_unlock(&me->smu);
+  return NIL;
+}
+
+/* The live Threads (those whose OS thread has asked for or started as one) */
+V rt_all_threads(void) {
+  V out[1024];
+  int n = rt_thread_objects(out, 1024);
+  V r = rt_vector_n(0, NULL);
+  for (int i = 0; i < n; i++)
+    if (((Future *)out[i])->alive) r = rt_conj(r, out[i]);
+  return r;
 }
 
 /* At the end of a program, like the JVM: wait for non-daemon Threads. */
@@ -317,13 +449,25 @@ void rt_wait_for_threads(void) {
   sync_unlock();
 }
 
+/* Thread.toString: false for a future or promise */
+bool rt_thread_text(Buf *b, V v) {
+  Future *f = (Future *)v;
+  if (f->kind != F_THREAD) return false;
+  char q[48];
+  snprintf(q, sizeof q, "Thread[#%lld,", (long long)f->tid);
+  buf_puts(b, q);
+  buf_puts(b, rt_cstr(rt_thread_name(v)));
+  buf_puts(b, f->alive || !f->started ? ",5,main]" : ",5,]");
+  return true;
+}
+
 void rt_print_future(Buf *b, V v) {
   Future *f = (Future *)v;
-  if (f->kind == F_THREAD) {
-    char name[48];
-    V n = rt_thread_name(v);
-    buf_puts(b, "#object[java.lang.Thread \"");
-    buf_puts(b, rt_cstr(n));
+  if (f->kind == F_THREAD) {             /* Thread.toString in a #object */
+    char q[48];
+    snprintf(q, sizeof q, "#object[java.lang.Thread %p \"", (void *)v);
+    buf_puts(b, q);
+    rt_thread_text(b, v);
     buf_puts(b, "\"]");
     return;
   }
@@ -462,6 +606,7 @@ typedef struct Monitor {
   pthread_cond_t cv;
   rt_thread *owner;
   long depth;
+  unsigned long notified;       /* notify count: a waiter wakes when it moves */
   struct Monitor *next;
 } Monitor;
 #define NMON 1024
@@ -491,7 +636,14 @@ static Monitor *monitor_of(V x) {
 V rt_monitor_enter(V x) {
   Monitor *m = monitor_of(x);
   if (m->owner == rt_self) { m->depth++; return NIL; }
-  lock_blocking(&m->mu);
+  if (pthread_mutex_trylock(&m->mu) != 0) {
+    Future *me = self_thread();
+    me->wstate = W_BLOCKED;
+    rt_blocking_enter();
+    pthread_mutex_lock(&m->mu);
+    rt_blocking_leave();
+    me->wstate = W_NONE;
+  }
   m->owner = rt_self;
   m->depth = 1;
   return NIL;
@@ -500,7 +652,7 @@ V rt_monitor_enter(V x) {
 static Monitor *owned_monitor(V x, const char *what) {
   Monitor *m = monitor_of(x);
   if (m->owner != rt_self)
-    rt_error("java.lang.IllegalMonitorStateException", "current thread is not owner (%s)", what);
+    rt_error("java.lang.IllegalMonitorStateException", "current thread is not owner");
   return m;
 }
 
@@ -519,28 +671,30 @@ V rt_monitor_wait(V x, V ms) {
   Monitor *m = owned_monitor(x, "wait");
   int64_t t = ms == NIL ? 0 : rt_to_i64(ms);
   if (t < 0) rt_error("java.lang.IllegalArgumentException", "timeout value is negative");
+  Future *me = self_thread();
   long depth = m->depth;
+  unsigned long seen = m->notified;
+  struct timespec d = deadline_after(t);
   m->owner = NULL;
   m->depth = 0;
-  rt_blocking_enter();
-  if (t == 0) {
-    pthread_cond_wait(&m->cv, &m->mu);
-  } else {
-    struct timespec d;
-    clock_gettime(CLOCK_REALTIME, &d);
-    d.tv_sec += t / 1000;
-    d.tv_nsec += (t % 1000) * 1000000;
-    if (d.tv_nsec >= 1000000000) { d.tv_sec++; d.tv_nsec -= 1000000000; }
-    pthread_cond_timedwait(&m->cv, &m->mu, &d);
-  }
-  rt_blocking_leave();
+  bool intr = false;
+  while (m->notified == seen && (t == 0 || !passed(&d)))
+    if ((intr = iwait(me, &m->mu, &m->cv, t ? &d : NULL, t ? W_TIMED : W_WAITING))) break;
   m->owner = rt_self;
   m->depth = depth;
+  if (intr) throw_interrupted(NULL);
   return NIL;
 }
 
-V rt_monitor_notify(V x) { pthread_cond_signal(&owned_monitor(x, "notify")->cv); return NIL; }
-V rt_monitor_notify_all(V x) { pthread_cond_broadcast(&owned_monitor(x, "notifyAll")->cv); return NIL; }
+/* notify wakes every waiter (a spurious wake-up for all but one, which
+   Object.wait allows) */
+V rt_monitor_notify(V x) {
+  Monitor *m = owned_monitor(x, "notify");
+  m->notified++;
+  pthread_cond_broadcast(&m->cv);
+  return NIL;
+}
+V rt_monitor_notify_all(V x) { return rt_monitor_notify(x); }
 
 /* ----------------------------------------------------------------- refs */
 

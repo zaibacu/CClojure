@@ -672,19 +672,118 @@
 ;; ------------------------------------------------------------------ misc
 
 (defn line-seq
-  "Lines of stdin (*in*) read lazily, or the lines of a string (the
-  'reader' that clojure.java.io/reader returns here)."
+  "The lines of a reader, read lazily."
   [rdr]
-  (if (= rdr :cclojure/stdin)
-    (lazy-seq
-     (let [line (read-line)]
-       (when line (cons line (line-seq rdr)))))
-    (seq (clojure.string/split-lines rdr))))
+  (when-let [line (read-line* rdr)]
+    (cons line (lazy-seq (line-seq rdr)))))
 
-(defn clojure.java.io/reader [x] (if (= x :cclojure/stdin) x (slurp x)))
-(defn clojure.java.io/file [& parts] (clojure.string/join "/" parts))
+;; ------------------------------------------------------- clojure.java.io
+
+(defn- file-normalize
+  "java.io.File's normal form of a path: runs of / as one, no / at the end
+  (but the root's)."
+  [p]
+  (let [s (clojure.string/replace p #"/+" "/")]
+    (if (and (> (count s) 1) (clojure.string/ends-with? s "/")) (subs s 0 (dec (count s))) s)))
+
+(defn- file-resolve [parent child]
+  (cond (= "" child) parent
+        (clojure.string/starts-with? child "/") (if (= parent "/") child (str parent child))
+        (= parent "/") (str parent child)
+        :else (str parent "/" child)))
+
+(defn clojure.java.io/as-file [x]
+  (cond (nil? x) nil
+        (file?* x) x
+        (string? x) (file* (file-normalize x))
+        :else (throw (IllegalArgumentException. (str "Cannot coerce " (pr-str x) " to a file")))))
+
+(defn file-of*
+  "new File(parent, child): parent a string, a file or nil."
+  [parent child]
+  (let [c (file-normalize (str child))
+        p (if (file?* parent) (file-path* parent) parent)]
+    (file* (cond (nil? p) c
+                 (= "" p) (file-resolve "/" c)
+                 :else (file-resolve (file-normalize p) c)))))
+
+(defn clojure.java.io/as-relative-path [x]
+  (let [f (clojure.java.io/as-file x)]
+    (if (clojure.string/starts-with? (file-path* f) "/")
+      (throw (IllegalArgumentException. (str f " is not a relative path")))
+      (file-path* f))))
+
+(defn clojure.java.io/file
+  ([x] (clojure.java.io/as-file x))
+  ([parent child]
+   (let [c (clojure.java.io/as-relative-path child)
+         p (clojure.java.io/as-file parent)]
+     (file* (cond (nil? p) c
+                  (= "" (file-path* p)) (file-resolve "/" c)
+                  :else (file-resolve (file-path* p) c)))))
+  ([parent child & more]
+   (reduce clojure.java.io/file (clojure.java.io/file parent child) more)))
+
+(defn- io-opt [opts k] (get (apply hash-map opts) k))
+
+(defn- cannot-open [x what]
+  (throw (IllegalArgumentException. (str "Cannot open <" (pr-str x) "> as an " what "."))))
+
+(defn clojure.java.io/input-stream [x & opts]
+  (let [k (stream-kind* x)]
+    (cond (= k :input-stream) (buffered-stream* x)
+          k (cannot-open x "InputStream")
+          (bytes? x) (bytes-input-stream* x 0 (alength x))
+          (or (string? x) (file?* x)) (buffered-stream* (open-file* x 0))
+          :else (cannot-open x "InputStream"))))
+
+(defn clojure.java.io/output-stream [x & opts]
+  (let [k (stream-kind* x)]
+    (cond (= k :output-stream) (buffered-stream* x)
+          k (cannot-open x "OutputStream")
+          (or (string? x) (file?* x)) (buffered-stream* (open-file* x (if (io-opt opts :append) 2 1)))
+          :else (cannot-open x "OutputStream"))))
+
+(defn clojure.java.io/reader [x & opts]
+  (if (= :reader (stream-kind* x))
+    x
+    (reader* (apply clojure.java.io/input-stream x opts) (io-opt opts :encoding))))
+
+(defn clojure.java.io/writer [x & opts]
+  (if (= :writer (stream-kind* x))
+    x
+    (writer* (apply clojure.java.io/output-stream x opts) (io-opt opts :encoding))))
+
+(defn clojure.java.io/copy [in out & opts]
+  (let [buf (byte-array 8192)
+        in (if (stream-kind* in) in (clojure.java.io/input-stream in))]
+    (if (= :writer (stream-kind* out))
+      (write-str* out (slurp in))
+      (loop []
+        (let [n (read-bytes* in buf 0 8192)]
+          (when (pos? n)
+            (write-bytes* out buf 0 n)
+            (recur)))))
+    nil))
 
 (defn string-split* [s re] (clojure.string/split s (re-pattern re)))
+
+;; Java methods whose name more than one class has
+(defn method-split*
+  ([x s] (if (pattern?* x) (re-split* x s 0) (string-split* x s)))
+  ([x s limit] (if (pattern?* x) (re-split* x s limit) (re-split* (re-pattern s) x limit))))
+(defn method-matches*
+  ([m] (matcher-matches* m))
+  ([s re] (matcher-matches* (re-matcher (re-pattern re) s))))
+(defn method-pattern* [x] (if (matcher?* x) (matcher-pattern* x) (str x)))
+(defn method-replace-all* [s re repl] (re-replace-all* (re-pattern re) s repl))
+(defn method-replace-first* [s re repl] (re-replace-first* (re-pattern re) s repl))
+(defn method-start*
+  ([x] (if (matcher?* x) (matcher-start* x) (thread-start* x)))
+  ([m g] (matcher-start* m g)))
+(defn method-reset*
+  ([m] (matcher-reset* m))
+  ([x v] (if (matcher?* x) (matcher-reset* x v) (reset! x v))))
 
 ;; clojure.set
 (defn clojure.set/union
@@ -793,3 +892,14 @@
   "Calls the functions in parallel; a lazy sequence of their values."
   [& fns]
   (pmap (fn [f] (f)) fns))
+
+;; clojure.core/Inst: a host object whose class registers :inst-ms
+(defn inst? [x] (boolean (some-> (host-class* x) (host-class-opt* :inst-ms))))
+(defn inst-ms [x]
+  (if-let [f (some-> (host-class* x) (host-class-opt* :inst-ms))]
+    (f x)
+    (throw (IllegalArgumentException.
+            (str "No implementation of method: :inst-ms* of protocol: #'clojure.core/Inst found for class: "
+                 (if (nil? x) "nil" (type x)))))))
+
+(defn infinite? [num] (let [d (double num)] (or (== d ##Inf) (== d ##-Inf))))

@@ -1,0 +1,11 @@
+/tmp/cclj-test-24-io/a/b /x /x a/b/c true
+[line one line two line três  last]
+"line one\r\nline two\rline três\n\nlastmore\n"
+"line one\r\nline two\rline três\n\nlastmore\n"
+"a 1[1 x]\nz"
+"to file 42\né"
+abc
+/nonexistent/x (No such file or directory)
+/tmp (Is a directory)
+"{:a \"b\"}\n"
+(x y)

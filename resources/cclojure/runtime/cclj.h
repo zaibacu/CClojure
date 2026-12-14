@@ -6,7 +6,6 @@
 #include <stddef.h>
 #include <setjmp.h>
 #include <stdbool.h>
-#include <regex.h>
 
 typedef struct Obj Obj;
 typedef Obj *V;
@@ -38,6 +37,13 @@ enum {
   T_AGENT,
   T_REF,       /* STM ref (an Atom) */
   T_SBUF,      /* java.lang.StringBuilder (str.c) */
+  T_QUEUE,     /* clojure.lang.PersistentQueue (coll.c) */
+  T_PARR,      /* primitive array, kind in aux (array.c) */
+  T_STREAM,    /* java.io stream, reader or writer (io.c) */
+  T_FILE,      /* java.io.File (io.c) */
+  T_MATCHER,   /* java.util.regex.Matcher (str.c) */
+  T_HOBJ,      /* a host object: a class name and a payload (core.c) */
+  T_UUID,      /* java.util.UUID (core.c) */
   T_NTYPES
 };
 
@@ -88,12 +94,81 @@ typedef V (*FnCode)(V self, int argc, V *argv);
 typedef struct { Obj h; FnCode code; const char *name; int64_t nfree; V free[]; } Fn;
 typedef struct { Obj h; V val; V validator; } Atom;
 typedef struct { Obj h; V msg; V data; V cause; const char *cls; } Exc;
-typedef struct { Obj h; V src; regex_t re; int ngroups; } Regex;
+/* A host object stands for a JVM object a library models in Clojure: it is
+ * = to another of its class with an = payload, hashes and compares by the
+ * payload, and str / pr call the functions registered for its class. */
+typedef struct { Obj h; V cls; V payload; } HObj;
+typedef struct { Obj h; int64_t msb, lsb; } Uuid;
+V rt_uuid_new(int64_t msb, int64_t lsb);
+V rt_uuid(V msb, V lsb);
+V rt_uuid_msb(V u);
+V rt_uuid_lsb(V u);
+V rt_uuid_p(V x);
+V rt_random_uuid(void);
+V rt_parse_uuid(V s);
+V rt_uuid_from_string(V s);
+V rt_name_uuid(V bytes);
+void rt_uuid_text(V u, char out[37]);
+/* n cryptographically secure random bytes from the system */
+void rt_secure_random(void *buf, size_t n);
+/* crypto.c */
+V rt_crypto_digest(V alg, V data);
+V rt_crypto_hmac(V alg, V key, V data);
+V rt_crypto_equal(V a, V b);
+V rt_crypto_pbkdf2(V alg, V pass, V salt, V iters, V bits);
+V rt_crypto_aes_gcm(V encrypt, V key, V iv, V tag_bits, V data);
+V rt_crypto_random_bytes(V n);
+V rt_crypto_random_long(void);
+V rt_crypto_generate_key(V alg, V bits);
+V rt_hobj_new(V cls, V payload);
+/* thread.c: java.lang.Thread */
+V rt_thread_new2(V fn, V name);
+V rt_thread_interrupt(V t);
+V rt_thread_interrupted(void);
+V rt_thread_interrupted_p(V t);
+V rt_thread_id(V t);
+V rt_thread_daemon_p(V t);
+V rt_thread_state(V t);
+V rt_thread_locals(void);
+V rt_set_thread_locals(V m);
+V rt_thread_sleep(V ms);
+V rt_all_threads(void);
+/* gc.c: the Thread objects of the registered threads, at most max */
+int rt_thread_objects(V *out, int max);
+V rt_hobj_class(V x);
+V rt_hobj_payload(V x);
+V rt_hobj_register(V cls, V opts);
+V rt_hobj_opt(V cls, V key);
+typedef struct ReProg ReProg;   /* a compiled pattern (regex.c) */
+typedef struct { Obj h; V src; ReProg *prog; int ngroups; int flags; } Regex;
+/* java.util.regex.Matcher: offsets in bytes of str; first < 0 when there is no match */
+typedef struct { Obj h; V re; V str; int64_t from, to, first, last, oldlast, append; int64_t caps[]; } Matcher;
 typedef struct { Obj h; V val; } Reduced;
 typedef struct { Obj h; int64_t n; V items[]; } Array;
 typedef struct { char *data; size_t len, cap; } Buf;
+bool rt_thread_text(Buf *b, V t);    /* thread.c: Thread.toString */
 /* A StringBuilder: UTF-8 bytes in a collected block, and their count in code points. */
 typedef struct { Obj h; int64_t len; int64_t ncp; int64_t cap; char *data; } SBuf;
+/* A primitive array: n elements of kind h.aux, unboxed */
+enum { PA_BOOLEAN, PA_BYTE, PA_SHORT, PA_CHAR, PA_INT, PA_LONG, PA_FLOAT, PA_DOUBLE, PA_NKINDS };
+typedef struct { Obj h; int64_t n; _Alignas(8) unsigned char data[]; } PArr;
+/* A stream (io.c): dir is one of S_IN, S_OUT, S_READER, S_WRITER */
+enum { S_IN = 1, S_OUT = 2, S_READER = 4, S_WRITER = 8, S_CHAN = 16 /* a channel or random-access file */ };
+typedef struct {
+  Obj h;
+  uint8_t kind, dir, charset, closed, skip_lf, own;
+  int fd;
+  void *fp;               /* FILE * of stdout or stderr */
+  const char *cls;        /* the java.io class it stands for */
+  V inner;                /* the stream a reader, writer or buffer is over */
+  V arr;                  /* its buffer, source or sink (a byte array or a string) */
+  int64_t pos, lim;
+  int64_t pushback;       /* a pushed back code point, or -1 */
+  V fns;                  /* a stream of functions: {:read :write :flush :close :available} */
+} Stream;
+typedef struct { Obj h; V path; } File;
+/* A persistent queue, as Clojure's: the front a seq, the rear a vector. */
+typedef struct { Obj h; int64_t count; V front; V rear; } Queue;
 
 /* ------------------------------------------------------------------ */
 /* Memory                                                              */
@@ -186,6 +261,7 @@ typedef struct rt_thread {
   V binding_stack;        /* list of enclosing bindings maps */
   V sort_cmp;
   V current;              /* the Thread/future object running here, or nil */
+  V jthread;              /* this thread's java.lang.Thread, once asked for */
   V start;                /* what a new thread runs (until it starts) */
   int out_depth;          /* with-out-str */
   Buf out_stack[RT_MAX_OUT];
@@ -468,6 +544,47 @@ V rt_sb_p(V x);
 
 /* regex */
 V rt_re_pattern(V s);
+const char *rt_type_name(V v);
+/* regex.c: the engine. Flags are java.util.regex.Pattern's. */
+ReProg *rt_re_compile(const char *src, int64_t len, int flags, char *err, size_t errlen);
+void rt_re_free(ReProg *g);
+enum { RE_FIND, RE_MATCHES, RE_LOOKING_AT };
+bool rt_re_exec(ReProg *g, const char *text, int64_t len, int64_t from, int mode, int64_t prevend, int64_t *caps);
+int rt_re_ngroups(ReProg *g);
+int rt_re_group_index(ReProg *g, const char *name);
+int rt_uc_prop(uint32_t cp);
+int rt_uc_category(uint32_t cp);
+uint32_t rt_uc_lower(uint32_t cp);
+uint32_t rt_uc_upper(uint32_t cp);
+V rt_re_pattern2(V s, V flags);
+V rt_re_flags(V re);
+V rt_re_quote(V s);
+V rt_re_matcher(V re, V s);
+V rt_matcher_p(V x);
+V rt_pattern_p(V x);
+V rt_matcher_find1(V m);
+V rt_matcher_find2(V m, V from);
+V rt_matcher_matches(V m);
+V rt_matcher_looking_at(V m);
+V rt_matcher_group1(V m);
+V rt_matcher_group2(V m, V g);
+V rt_matcher_start1(V m);
+V rt_matcher_start2(V m, V g);
+V rt_matcher_end1(V m);
+V rt_matcher_end2(V m, V g);
+V rt_matcher_group_count(V m);
+V rt_matcher_region(V m, V from, V to);
+V rt_matcher_region_start(V m);
+V rt_matcher_region_end(V m);
+V rt_matcher_reset1(V m);
+V rt_matcher_reset2(V m, V s);
+V rt_matcher_pattern(V m);
+V rt_re_groups(V m);
+V rt_re_find_m(V m);
+V rt_re_split(V re, V s, V limit);
+V rt_re_replace_all(V re, V s, V repl);
+V rt_re_replace_first(V re, V s, V repl);
+V rt_re_quote_replacement(V s);
 V rt_re_find(V re, V s);
 V rt_re_matches(V re, V s);
 V rt_re_seq(V re, V s);
@@ -534,6 +651,86 @@ V rt_alength(V a);
 V rt_object_array(V n);
 V rt_vec_from_array(int64_t n, V *items);
 V rt_map_entry(V k, V v);
+V rt_queue_empty(void);
+/* array.c */
+V rt_parr_new(int kind, int64_t n);
+const char *rt_parr_sig(V a);
+V rt_parr_get(V a, int64_t i);
+V rt_parr_set(V a, int64_t i, V x);
+V rt_parr_seq(V a);
+V rt_parr1(V kind, V size_or_seq);
+V rt_parr2(V kind, V size, V init_or_seq);
+V rt_bytes_p(V x);
+V rt_parr_kind(V x);
+V rt_cast_byte(V x);
+V rt_cast_short(V x);
+V rt_cast_int(V x);
+V rt_cast_long(V x);
+V rt_cast_char(V x);
+V rt_cast_float(V x);
+V rt_unchecked_byte(V x);
+V rt_unchecked_short(V x);
+V rt_unchecked_int(V x);
+V rt_unchecked_char(V x);
+V rt_arraycopy(V src, V sp, V dst, V dp, V len);
+V rt_aclone(V a);
+V rt_arrays_copy_of(V a, V n);
+V rt_arrays_copy_of_range(V a, V from, V to);
+V rt_arrays_fill2(V a, V x);
+V rt_arrays_fill4(V a, V from, V to, V x);
+V rt_arrays_equals(V a, V b);
+unsigned char *rt_bytes_data(V a);
+/* io.c */
+void rt_io_init(void);
+V rt_add_shutdown_hook(V f);
+V rt_remove_shutdown_hook(V h);
+V rt_start_time_ms(void);
+V rt_heap_stats(V k);
+V rt_cur_in(void);
+V rt_cur_out(void);
+V rt_cur_err(void);
+V rt_stdin(void);
+extern V rt_out_root, rt_err_root;
+V rt_io_fd_stream(V fd, V dir, V own);
+V rt_io_fd_stream5(V fd, V dir, V own, V cls, V inner);
+V rt_io_closed_p(V x);
+V rt_io_open(V path, V mode);
+V rt_io_bytes_in(V arr, V off, V len);
+V rt_io_sink(V cap, V writer);
+V rt_io_sink_bytes(V s);
+V rt_io_sink_size(V s);
+V rt_io_sink_reset(V s);
+V rt_io_sink_string(Stream *s);
+V rt_io_string_reader(V str);
+V rt_io_reader(V in, V cs);
+V rt_io_writer(V out, V cs);
+V rt_io_buffered(V x);
+V rt_io_pushback(V r);
+V rt_io_fn_stream(V dir, V fns, V cls);
+V rt_io_kind(V x);
+V rt_io_fd(V x);
+V rt_io_read_byte(V s);
+V rt_io_read(V s, V arr, V off, V len);
+V rt_io_write_byte(V s, V b);
+V rt_io_write(V s, V arr, V off, V len);
+V rt_io_available(V s);
+V rt_io_flush(V s);
+V rt_io_close(V s);
+V rt_io_read_char(V r);
+V rt_io_unread_char(V r, V c);
+V rt_io_read_line(V r);
+void rt_io_write_utf8(V w, const char *p, size_t n);
+V rt_io_write_str(V w, V x);
+V rt_io_slurp(V x);
+V rt_io_write_any(V x, V a);
+V rt_io_write_any4(V x, V a, V off, V len);
+V rt_io_read_any(V x);
+V rt_io_read_all(V x);
+V rt_str_get_bytes(V s, V cs);
+V rt_bytes_to_str(V arr, V cs);
+V rt_file_new(V path);
+V rt_file_p(V x);
+V rt_file_path(V x);
 V rt_reduce_kv(V f, V init, V m);
 V rt_reduce3(V f, V init, V coll);
 V rt_reduce2(V f, V coll);

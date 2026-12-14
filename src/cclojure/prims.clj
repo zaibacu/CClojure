@@ -25,6 +25,7 @@
    'unchecked-subtract {:arities {2 "rt_sub"}}
    'unchecked-multiply {:arities {2 "rt_mul"}}
    'unchecked-inc {:arities {1 "rt_inc"}}
+   'unchecked-inc-int {:arities {1 "rt_inc"}}
    'unchecked-dec {:arities {1 "rt_dec"}}
    'unchecked-negate {:arities {1 "rt_neg"}}
    'inc {:arities {1 "rt_inc"}}
@@ -58,16 +59,21 @@
    'ratio? {:arities {1 "rt_ratio_p"}}
    'rational? {:arities {1 "rt_rational_p"}}
    'NaN? {:arities {1 "rt_nan_p"}}
-   'long {:arities {1 "rt_to_long"}}
-   'int {:arities {1 "rt_to_long"}}
-   'short {:arities {1 "rt_to_long"}}
-   'byte {:arities {1 "rt_to_long"}}
+   'long {:arities {1 "rt_cast_long"}}
+   'int {:arities {1 "rt_cast_int"}}
+   'short {:arities {1 "rt_cast_short"}}
+   'byte {:arities {1 "rt_cast_byte"}}
    'bigint {:arities {1 "rt_to_long"}}
    'biginteger {:arities {1 "rt_to_long"}}
-   'unchecked-int {:arities {1 "rt_to_long"}}
+   'unchecked-int {:arities {1 "rt_unchecked_int"}}
+   'unchecked-short {:arities {1 "rt_unchecked_short"}}
+   'unchecked-byte {:arities {1 "rt_unchecked_byte"}}
+   'unchecked-char {:arities {1 "rt_unchecked_char"}}
+   'unchecked-float {:arities {1 "rt_to_dbl"}}
+   'unchecked-double {:arities {1 "rt_to_dbl"}}
    'unchecked-long {:arities {1 "rt_to_long"}}
    'double {:arities {1 "rt_to_dbl"}}
-   'float {:arities {1 "rt_to_dbl"}}
+   'float {:arities {1 "rt_cast_float"}}
    'num {:arities {1 "%1"}}
    'numerator {:arities {1 "rt_numerator"}}
    'denominator {:arities {1 "rt_denominator"}}
@@ -129,6 +135,10 @@
    'System/nanoTime {:arities {0 "rt_nano_time()"}}
    'System/exit {:arities {1 "rt_system_exit"}}
    'System/getenv {:arities {1 "rt_getenv"}}
+   'add-shutdown-hook* {:arities {1 "rt_add_shutdown_hook"}}
+   'remove-shutdown-hook* {:arities {1 "rt_remove_shutdown_hook"}}
+   'start-time-ms* {:arities {0 "rt_start_time_ms()"}}
+   'heap-stats* {:arities {1 "rt_heap_stats"}}
    'Thread/sleep {:arities {1 "rt_sleep"}}
 
    ;; equality / predicates
@@ -222,6 +232,38 @@
    'aget {:arities {2 "rt_aget"}}
    'aset {:arities {3 "rt_aset"}}
    'alength {:arities {1 "rt_alength"}}
+   'aclone {:arities {1 "rt_aclone"}}
+   'aset-boolean {:arities {3 "rt_aset"}}
+   'aset-byte {:arities {3 "rt_aset(%1, %2, rt_cast_byte(%3))"}}
+   'aset-short {:arities {3 "rt_aset(%1, %2, rt_cast_short(%3))"}}
+   'aset-char {:arities {3 "rt_aset(%1, %2, rt_cast_char(%3))"}}
+   'aset-int {:arities {3 "rt_aset(%1, %2, rt_cast_int(%3))"}}
+   'aset-long {:arities {3 "rt_aset"}}
+   'aset-float {:arities {3 "rt_aset(%1, %2, rt_cast_float(%3))"}}
+   'aset-double {:arities {3 "rt_aset"}}
+   'boolean-array {:arities {1 "rt_parr1(FIX(0), %1)" 2 "rt_parr2(FIX(0), %1, %2)"}}
+   'byte-array {:arities {1 "rt_parr1(FIX(1), %1)" 2 "rt_parr2(FIX(1), %1, %2)"}}
+   'short-array {:arities {1 "rt_parr1(FIX(2), %1)" 2 "rt_parr2(FIX(2), %1, %2)"}}
+   'char-array {:arities {1 "rt_parr1(FIX(3), %1)" 2 "rt_parr2(FIX(3), %1, %2)"}}
+   'int-array {:arities {1 "rt_parr1(FIX(4), %1)" 2 "rt_parr2(FIX(4), %1, %2)"}}
+   'long-array {:arities {1 "rt_parr1(FIX(5), %1)" 2 "rt_parr2(FIX(5), %1, %2)"}}
+   'float-array {:arities {1 "rt_parr1(FIX(6), %1)" 2 "rt_parr2(FIX(6), %1, %2)"}}
+   'double-array {:arities {1 "rt_parr1(FIX(7), %1)" 2 "rt_parr2(FIX(7), %1, %2)"}}
+   'booleans {:arities {1 "%1"}}
+   'bytes {:arities {1 "%1"}}
+   'shorts {:arities {1 "%1"}}
+   'chars {:arities {1 "%1"}}
+   'ints {:arities {1 "%1"}}
+   'longs {:arities {1 "%1"}}
+   'floats {:arities {1 "%1"}}
+   'doubles {:arities {1 "%1"}}
+   'bytes? {:arities {1 "rt_bytes_p"}}
+   'array-kind* {:arities {1 "rt_parr_kind"}}
+   'System/arraycopy {:arities {5 "rt_arraycopy"}}
+   'java.util.Arrays/copyOf {:arities {2 "rt_arrays_copy_of"}}
+   'java.util.Arrays/copyOfRange {:arities {3 "rt_arrays_copy_of_range"}}
+   'java.util.Arrays/fill {:arities {2 "rt_arrays_fill2" 4 "rt_arrays_fill4"}}
+   'java.util.Arrays/equals {:arities {2 "rt_arrays_equals"}}
    'map-entry {:arities {2 "rt_map_entry"}}
    'clojure.lang.MapEntry/create {:arities {2 "rt_map_entry"}}
 
@@ -260,7 +302,17 @@
    'push-thread-bindings {:arities {1 "rt_push_bindings"}}
    'pop-thread-bindings {:arities {0 "rt_pop_bindings()"}}
    'get-thread-bindings {:arities {0 "rt_get_thread_bindings()"}}
-   'thread-new* {:arities {1 "rt_thread_new"}}
+   'thread-new* {:arities {1 "rt_thread_new" 2 "rt_thread_new2"}}
+   'thread-interrupt* {:arities {1 "rt_thread_interrupt"}}
+   'thread-interrupted?* {:arities {1 "rt_thread_interrupted_p"}}
+   'thread-id* {:arities {1 "rt_thread_id"}}
+   'thread-daemon?* {:arities {1 "rt_thread_daemon_p"}}
+   'thread-state* {:arities {1 "rt_thread_state"}}
+   'thread-name* {:arities {1 "rt_thread_name"}}
+   'thread-locals* {:arities {0 "rt_thread_locals()"}}
+   'set-thread-locals!* {:arities {1 "rt_set_thread_locals"}}
+   'all-threads* {:arities {0 "rt_all_threads()"}}
+   'Thread/interrupted {:arities {0 "rt_thread_interrupted()"}}
    'monitor-wait* {:arities {1 "rt_monitor_wait(%1, NIL)" 2 "rt_monitor_wait"}}
    'monitor-notify* {:arities {1 "rt_monitor_notify"}}
    'monitor-notify-all* {:arities {1 "rt_monitor_notify_all"}}
@@ -291,10 +343,57 @@
    'name {:arities {1 "rt_name"}}
    'namespace {:arities {1 "rt_namespace"}}
    'gensym {:arities {0 "rt_gensym0()" 1 "rt_gensym1"}}
-   'char {:arities {1 "rt_to_char"}}
+   'char {:arities {1 "rt_cast_char"}}
    'char-code* {:arities {1 "rt_char_code"}}
    're-pattern {:arities {1 "rt_re_pattern"}}
-   're-find {:arities {2 "rt_re_find"}}
+   're-find {:arities {1 "rt_re_find_m" 2 "rt_re_find"}}
+   're-matcher {:arities {2 "rt_re_matcher"}}
+   'host-object* {:arities {2 "rt_hobj_new"}}
+   'host-class* {:arities {1 "rt_hobj_class"}}
+   'host-payload* {:arities {1 "rt_hobj_payload"}}
+   'register-host-class!* {:arities {2 "rt_hobj_register"}}
+   'host-class-opt* {:arities {2 "rt_hobj_opt"}}
+   're-groups {:arities {1 "rt_re_groups"}}
+   'Pattern/compile {:arities {1 "rt_re_pattern" 2 "rt_re_pattern2"}}
+   ;; java.util.UUID
+   'uuid? {:arities {1 "rt_uuid_p"}}
+   'random-uuid {:arities {0 "rt_random_uuid()"}}
+   'parse-uuid {:arities {1 "rt_parse_uuid"}}
+   'uuid* {:arities {2 "rt_uuid"}}
+   'uuid-msb* {:arities {1 "rt_uuid_msb"}}
+   'uuid-lsb* {:arities {1 "rt_uuid_lsb"}}
+   'UUID/randomUUID {:arities {0 "rt_random_uuid()"}}
+   'UUID/fromString {:arities {1 "rt_uuid_from_string"}}
+   'UUID/nameUUIDFromBytes {:arities {1 "rt_name_uuid"}}
+   ;; java.security, javax.crypto (crypto.c)
+   'crypto-digest* {:arities {2 "rt_crypto_digest"}}
+   'crypto-hmac* {:arities {3 "rt_crypto_hmac"}}
+   'crypto-equal?* {:arities {2 "rt_crypto_equal"}}
+   'crypto-pbkdf2* {:arities {5 "rt_crypto_pbkdf2"}}
+   'crypto-aes-gcm* {:arities {5 "rt_crypto_aes_gcm"}}
+   'crypto-random-bytes* {:arities {1 "rt_crypto_random_bytes"}}
+   'crypto-random-long* {:arities {0 "rt_crypto_random_long()"}}
+   'crypto-generate-key* {:arities {2 "rt_crypto_generate_key"}}
+   'Pattern/quote {:arities {1 "rt_re_quote"}}
+   'Matcher/quoteReplacement {:arities {1 "rt_re_quote_replacement"}}
+   'pattern?* {:arities {1 "rt_pattern_p"}}
+   'matcher?* {:arities {1 "rt_matcher_p"}}
+   'pattern-flags* {:arities {1 "rt_re_flags"}}
+   're-split* {:arities {3 "rt_re_split"}}
+   're-replace-all* {:arities {3 "rt_re_replace_all"}}
+   're-replace-first* {:arities {3 "rt_re_replace_first"}}
+   'matcher-find* {:arities {1 "rt_matcher_find1" 2 "rt_matcher_find2"}}
+   'matcher-matches* {:arities {1 "rt_matcher_matches"}}
+   'matcher-looking-at* {:arities {1 "rt_matcher_looking_at"}}
+   'matcher-group* {:arities {1 "rt_matcher_group1" 2 "rt_matcher_group2"}}
+   'matcher-start* {:arities {1 "rt_matcher_start1" 2 "rt_matcher_start2"}}
+   'matcher-end* {:arities {1 "rt_matcher_end1" 2 "rt_matcher_end2"}}
+   'matcher-group-count* {:arities {1 "rt_matcher_group_count"}}
+   'matcher-region* {:arities {3 "rt_matcher_region"}}
+   'matcher-region-start* {:arities {1 "rt_matcher_region_start"}}
+   'matcher-region-end* {:arities {1 "rt_matcher_region_end"}}
+   'matcher-reset* {:arities {1 "rt_matcher_reset1" 2 "rt_matcher_reset2"}}
+   'matcher-pattern* {:arities {1 "rt_matcher_pattern"}}
    're-matches {:arities {2 "rt_re_matches"}}
    're-seq {:arities {2 "rt_re_seq"}}
    'clojure.string/upper-case {:arities {1 "rt_str_upper"}}
@@ -348,10 +447,48 @@
    'println-str {:arities {} :varargs "rt_println_str_n"}
    'eprintln* {:arities {} :varargs "rt_print_err_n"}
    'push-out! {:arities {0 "rt_push_out()"}}
+   ;; streams (io.c)
+   'stdin* {:arities {0 "rt_stdin()"}}
+   'open-file* {:arities {2 "rt_io_open"}}
+   'fd-stream* {:arities {3 "rt_io_fd_stream" 5 "rt_io_fd_stream5"}}
+   'stream-closed?* {:arities {1 "rt_io_closed_p"}}
+   'bytes-input-stream* {:arities {3 "rt_io_bytes_in"}}
+   'sink* {:arities {2 "rt_io_sink"}}
+   'sink-bytes* {:arities {1 "rt_io_sink_bytes"}}
+   'sink-size* {:arities {1 "rt_io_sink_size"}}
+   'sink-reset!* {:arities {1 "rt_io_sink_reset"}}
+   'string-reader* {:arities {1 "rt_io_string_reader"}}
+   'string-writer* {:arities {0 "rt_io_sink(FIX(64), TRUE_V)"}}
+   'reader* {:arities {2 "rt_io_reader"}}
+   'writer* {:arities {2 "rt_io_writer"}}
+   'buffered-stream* {:arities {1 "rt_io_buffered"}}
+   'pushback-reader* {:arities {1 "rt_io_pushback"}}
+   'fn-stream* {:arities {3 "rt_io_fn_stream"}}
+   'stream-kind* {:arities {1 "rt_io_kind"}}
+   'stream-fd* {:arities {1 "rt_io_fd"}}
+   'read-byte* {:arities {1 "rt_io_read_byte"}}
+   'read-bytes* {:arities {4 "rt_io_read"}}
+   'write-byte* {:arities {2 "rt_io_write_byte"}}
+   'write-bytes* {:arities {4 "rt_io_write"}}
+   'available* {:arities {1 "rt_io_available"}}
+   'flush* {:arities {1 "rt_io_flush"}}
+   'close* {:arities {1 "rt_io_close"}}
+   'read-char* {:arities {1 "rt_io_read_char"}}
+   'unread-char* {:arities {2 "rt_io_unread_char"}}
+   'read-line* {:arities {1 "rt_io_read_line"}}
+   'write-str* {:arities {2 "rt_io_write_str"}}
+   'file* {:arities {1 "rt_file_new"}}
+   'write* {:arities {2 "rt_io_write_any" 4 "rt_io_write_any4"}}
+   'read* {:arities {1 "rt_io_read_any" 4 "rt_io_read"}}
+   'read-all-bytes* {:arities {1 "rt_io_read_all"}}
+   'string-bytes* {:arities {1 "rt_str_get_bytes(%1, NIL)" 2 "rt_str_get_bytes"}}
+   'bytes->string* {:arities {1 "rt_bytes_to_str(%1, NIL)" 2 "rt_bytes_to_str"}}
+   'file?* {:arities {1 "rt_file_p"}}
+   'file-path* {:arities {1 "rt_file_path"}}
    'pop-out! {:arities {0 "rt_pop_out()"}}
    'read-line {:arities {0 "rt_read_line()"}}
    'slurp {:arities {1 "rt_slurp"}}
-   'spit {:arities {2 "rt_spit"}}
+   'spit {:arities {2 "rt_spit" 4 "(TRUTHY(rt_get2(rt_hash_map_n(2, (V[]){%3, %4}), rt_keyword(NULL, \"append\"))) ? rt_spit_append(%1, %2) : rt_spit(%1, %2))"}}
    'spit-append* {:arities {2 "rt_spit_append"}}
    'nano-time* {:arities {0 "rt_nano_time()"}}
    'command-line-args* {:arities {0 "rt_command_line()"}}})
@@ -368,12 +505,23 @@
    'Double/MIN_VALUE Double/MIN_VALUE
    'Double/POSITIVE_INFINITY Double/POSITIVE_INFINITY
    'Double/NEGATIVE_INFINITY Double/NEGATIVE_INFINITY
-   'Double/NaN Double/NaN})
+   'Double/NaN Double/NaN
+   'Pattern/UNIX_LINES 1
+   'Pattern/CASE_INSENSITIVE 2
+   'Pattern/COMMENTS 4
+   'Pattern/MULTILINE 8
+   'Pattern/LITERAL 16
+   'Pattern/DOTALL 32
+   'Pattern/UNICODE_CASE 64
+   'Pattern/CANON_EQ 128
+   'Pattern/UNICODE_CHARACTER_CLASS 256})
 
 (def methods
   "Java instance methods, mapped to the clojure function that implements them
   (the target object becomes the first argument)."
   {'.toUpperCase 'clojure.string/upper-case
+   '.getMostSignificantBits 'uuid-msb*
+   '.getLeastSignificantBits 'uuid-lsb*
    '.toLowerCase 'clojure.string/lower-case
    '.trim 'clojure.string/trim
    '.length 'count
@@ -391,18 +539,45 @@
    '.getMessage 'ex-message
    '.getCause 'ex-cause
    '.getData 'ex-data
-   '.split 'string-split*
+   '.split 'method-split*
+   '.matcher 're-matcher
+   '.find 'matcher-find*
+   '.group 'matcher-group*
+   '.end 'matcher-end*
+   '.matches 'method-matches*
+   '.lookingAt 'matcher-looking-at*
+   '.groupCount 'matcher-group-count*
+   '.region 'matcher-region*
+   '.regionStart 'matcher-region-start*
+   '.regionEnd 'matcher-region-end*
+   '.pattern 'method-pattern*
+   '.flags 'pattern-flags*
+   '.replaceAll 'method-replace-all*
+   '.replaceFirst 'method-replace-first*
    '.replace 'clojure.string/replace
    '.concat 'str
    '.getName 'name
    '.deref 'deref
-   '.start 'thread-start*
+   '.start 'method-start*
    '.join 'thread-join*
    '.isAlive 'thread-alive?*
    '.setDaemon 'thread-set-daemon*
+   '.interrupt 'thread-interrupt*
+   '.isInterrupted 'thread-interrupted?*
+   '.getId 'thread-id*
+   '.threadId 'thread-id*
+   '.isDaemon 'thread-daemon?*
    '.availableProcessors 'available-processors*
-   '.reset 'reset!
+   '.reset 'method-reset*
    '.append 'sb-append*
+   '.close 'close*
+   '.write 'write*
+   '.read 'read*
+   '.readAllBytes 'read-all-bytes*
+   '.getBytes 'string-bytes*
+   '.toByteArray 'sink-bytes*
+   '.flush 'flush*
+   '.readLine 'read-line*
    '.wait 'monitor-wait*
    '.notify 'monitor-notify*
    '.notifyAll 'monitor-notify-all*

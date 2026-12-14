@@ -1,0 +1,14 @@
+true main false
+sleeper true true
+[:interrupted sleep interrupted false]
+false
+[:i nil]
+:woken
+java.lang.InterruptedException: "sleep interrupted" false
+java.lang.InterruptedException: nil nil java.lang.IllegalMonitorStateException: "current thread is not owner"
+:joined
+java.lang.IllegalThreadStateException: nil java.lang.IllegalArgumentException: "timeout value is negative"
+true true
+[true false]
+[true false true] [false true true] [false true true]
+Thread[#N,named,5,main] named false true Thread[#N,named,5,]

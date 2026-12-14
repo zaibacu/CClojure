@@ -543,8 +543,12 @@ static V string_seq(V s) {
   return vseq_make(v, 0, T_VSEQ);
 }
 
+static V queue_seq(V c);
+
 V rt_seq(V c) {
   switch (rt_type(c)) {
+  case T_QUEUE: return queue_seq(c);
+  case T_PARR: return rt_parr_seq(c);
   case T_NIL: case T_EMPTY: return NIL;
   case T_CONS: case T_VSEQ: case T_RSEQ: return c;
   case T_LAZY: return lazy_sval(c);
@@ -622,6 +626,8 @@ int64_t rt_count_c(V c) {
   case T_RSEQ: return ((VSeq *)c)->i + 1;
   case T_ARRAY: return ((Array *)c)->n;
   case T_SBUF: return ((SBuf *)c)->ncp;
+  case T_QUEUE: return ((Queue *)c)->count;
+  case T_PARR: return ((PArr *)c)->n;
   case T_CONS: if (((Cons *)c)->count > 0) return ((Cons *)c)->count; break;
   case T_LAZY: case T_FN: break;
   default: bad_type("count", c);
@@ -650,6 +656,9 @@ static V nth_impl(V c, V iv, V nf, bool has_nf) {
     if (i >= 0 && i < a->n) return a->items[i];
     break;
   }
+  case T_PARR:
+    if (i >= 0 && i < ((PArr *)c)->n) return rt_parr_get(c, i);
+    break;
   case T_STRING: {
     if (i >= 0 && i < rt_count_c(c)) {
       Str *s = (Str *)c;
@@ -684,6 +693,43 @@ V rt_empty_p(V c) {
 }
 V rt_not_empty(V c) { return TRUTHY(rt_empty_p(c)) ? NIL : c; }
 
+/* ---------------------------------------------------------- queues */
+
+static V queue_make(int64_t count, V front, V rear) {
+  Queue *q = NEW(Queue, T_QUEUE);
+  q->count = count; q->front = front; q->rear = rear;
+  return (V)q;
+}
+V rt_queue_empty(void) { return queue_make(0, NIL, NIL); }
+
+static V queue_conj(V c, V x) {
+  Queue *q = (Queue *)c;
+  if (q->front == NIL) return queue_make(q->count + 1, list_cons(x, EMPTY_V, 1), NIL);
+  return queue_make(q->count + 1, q->front, vec_conj(q->rear ? q->rear : empty_vector(), x));
+}
+
+static V queue_pop(V c) {
+  Queue *q = (Queue *)c;
+  if (q->front == NIL) return c;
+  V f = rt_next(q->front);
+  if (f == NIL) return queue_make(q->count - 1, rt_seq(q->rear), NIL);
+  return queue_make(q->count - 1, f, q->rear);
+}
+
+/* the front's elements, then the rear's */
+static V queue_seq(V c) {
+  Queue *q = (Queue *)c;
+  if (q->count == 0) return NIL;
+  if (q->rear == NIL) return q->front;
+  int64_t n = rt_count_c(q->rear);
+  V tail = EMPTY_V;
+  for (int64_t i = n - 1; i >= 0; i--) tail = list_cons(rt_nth2(q->rear, FIX(i)), tail, n - i);
+  V front = rt_vec(q->front);
+  int64_t m = rt_count_c(front);
+  for (int64_t i = m - 1; i >= 0; i--) tail = list_cons(rt_nth2(front, FIX(i)), tail, n + m - i);
+  return tail;
+}
+
 V rt_conj1(V c) { return c == NIL ? rt_vec_from_array(0, NULL) : c; }
 V rt_conj(V c, V x) {
   switch (rt_type(c)) {
@@ -695,6 +741,7 @@ V rt_conj(V c, V x) {
     return list_cons(x, c, n > 0 ? n + 1 : -1);
   }
   case T_LAZY: case T_VSEQ: case T_RSEQ: return list_cons(x, c, -1);
+  case T_QUEUE: return queue_conj(c, x);
   case T_SET: return set_conj(c, x);
   case T_AMAP: case T_HMAP: {
     if (x == NIL) return c;
@@ -755,6 +802,11 @@ V rt_get3(V m, V k, V nf) {
     int64_t i = rt_to_i64(k);
     return (i >= 0 && i < ((Array *)m)->n) ? ((Array *)m)->items[i] : nf;
   }
+  case T_PARR: {
+    if (rt_type(k) != T_LONG) return nf;
+    int64_t i = rt_to_i64(k);
+    return (i >= 0 && i < ((PArr *)m)->n) ? rt_parr_get(m, i) : nf;
+  }
   }
   return nf;
 }
@@ -805,7 +857,7 @@ V rt_contains_p(V m, V k) {
   case T_NIL: return FALSE_V;
   case T_AMAP: case T_HMAP: return BOOL(map_has(m, k));
   case T_SET: return BOOL(map_has(((Set *)m)->map, k));
-  case T_VECTOR: case T_STRING: case T_ARRAY: {
+  case T_VECTOR: case T_STRING: case T_ARRAY: case T_PARR: {
     if (rt_type(k) != T_LONG) return FALSE_V;
     int64_t i = rt_to_i64(k);
     return BOOL(i >= 0 && i < rt_count_c(m));
@@ -857,6 +909,7 @@ V rt_peek(V c) {
   case T_VECTOR: { Vector *v = (Vector *)c; return v->count ? v->buf->items[v->count - 1] : NIL; }
   case T_EMPTY: return NIL;
   case T_CONS: return ((Cons *)c)->first;
+  case T_QUEUE: return rt_first(((Queue *)c)->front);
   }
   bad_type("peek", c);
 }
@@ -870,6 +923,7 @@ V rt_pop(V c) {
   }
   case T_EMPTY: rt_error("java.lang.IllegalStateException", "Can't pop empty list");
   case T_CONS: { V r = ((Cons *)c)->rest; return r ? r : EMPTY_V; }
+  case T_QUEUE: return queue_pop(c);
   }
   bad_type("pop", c);
 }
@@ -887,6 +941,7 @@ V rt_empty(V c) {
   case T_VECTOR: return empty_vector();
   case T_AMAP: case T_HMAP: return empty_map();
   case T_SET: return set_make(empty_map());
+  case T_QUEUE: return rt_queue_empty();
   case T_EMPTY: case T_CONS: case T_LAZY: case T_VSEQ: case T_RSEQ: return EMPTY_V;
   }
   return NIL;
@@ -917,23 +972,26 @@ V rt_object_array(V nv) {
   return (V)a;
 }
 static Array *as_array(V a) {
-  if (rt_type(a) != T_ARRAY) bad_type("array access", a);
+  if (a == NIL) rt_error("java.lang.NullPointerException", "Cannot load from null array");
+  if (rt_type(a) != T_ARRAY) rt_error("java.lang.IllegalArgumentException", "Argument is not an array");
   return (Array *)a;
 }
 V rt_aget(V a, V i) {
+  if (rt_type(a) == T_PARR) return rt_parr_get(a, rt_to_i64(i));
   Array *arr = as_array(a);
   int64_t k = rt_to_i64(i);
   if (k < 0 || k >= arr->n) rt_error("java.lang.ArrayIndexOutOfBoundsException", "Index %lld out of bounds for length %lld", (long long)k, (long long)arr->n);
   return arr->items[k];
 }
 V rt_aset(V a, V i, V v) {
+  if (rt_type(a) == T_PARR) return rt_parr_set(a, rt_to_i64(i), v);
   Array *arr = as_array(a);
   int64_t k = rt_to_i64(i);
   if (k < 0 || k >= arr->n) rt_error("java.lang.ArrayIndexOutOfBoundsException", "Index %lld out of bounds for length %lld", (long long)k, (long long)arr->n);
   arr->items[k] = v;
   return v;
 }
-V rt_alength(V a) { return FIX(as_array(a)->n); }
+V rt_alength(V a) { return FIX(rt_type(a) == T_PARR ? ((PArr *)a)->n : as_array(a)->n); }
 
 /* ---------------------------------------------------------------- sort */
 

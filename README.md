@@ -378,8 +378,14 @@ clojure -M -m cclojure.main run examples/threads.clj
   `pcalls`, `pvalues`, `locking`, atoms (`swap!` retries with
   compare-and-set, as on the JVM), agents (`send`, `send-off`, `await`,
   `agent-error`, `restart-agent`), refs (`dosync`, `ref-set`, `alter`,
-  `commute`, `ensure`), `java.lang.Thread` (`Thread.`, `.start`, `.join`,
-  `.isAlive`, `.setDaemon`, `.getName`, `Thread/currentThread`),
+  `commute`, `ensure`), `java.lang.Thread` (`Thread.` with an optional
+  name, `.start`, `.join`, `.isAlive`, `.setDaemon`, `.isDaemon`,
+  `.getName`, `.getId`, `.interrupt`, `.isInterrupted`,
+  `Thread/interrupted`, `Thread/currentThread`, which is the same object
+  on every call; a new thread is a daemon when its maker is),
+  interrupts (`Thread/sleep`, `.wait`, `.join` and `deref` of a future or
+  promise throw InterruptedException; `future-cancel` interrupts the
+  future's thread),
   `Object.wait`/`notify`/`notifyAll` inside `locking` (`.wait` releases a
   monitor held several times whole, as on the JVM, and takes an optional
   timeout in milliseconds), and
@@ -423,9 +429,38 @@ clojure -M -m cclojure.main run examples/threads.clj
   (small array maps keep insertion order, larger ones are a HAMT); hash sets;
   lazy sequences; atoms; volatiles; delays; transducers; futures, promises,
   agents and refs (see [Threads](#threads)).
-- About 300 `clojure.core` functions, plus `clojure.string`, `clojure.set` and
-  `clojure.walk`. Regular expressions are translated to POSIX extended
-  regexes (`\d`, `\s`, `\w`, classes, groups, `(?:)`).
+- About 300 `clojure.core` functions, plus `clojure.string`, `clojure.set`,
+  `clojure.walk` and most of `clojure.java.io`.
+- Regular expressions with `java.util.regex`'s syntax and matching rules,
+  by the runtime's own backtracking engine (`regex.c`): lazy and possessive
+  quantifiers, atomic groups, lookahead and lookbehind, backreferences, named
+  groups, inline flags, `\b`, `\G`, `\Q…\E`, class intersection, `\p{…}`
+  with the JVM's Unicode tables, and its error messages. `re-matcher`,
+  `re-groups` and the `Matcher` methods (`.find`, `.group`, `.start`,
+  `.end`, `.matches`, `.lookingAt`, `.region`), `Pattern/compile` with flags,
+  `Pattern/quote`. Replacement strings take `$1` and `${name}`.
+- Primitive arrays: `byte-array` … `double-array`, `aget`/`aset`/`alength`,
+  `aclone`, `areduce`/`amap`, `System/arraycopy`, `java.util.Arrays`'
+  `copyOf`/`copyOfRange`/`fill`/`equals`. `byte`, `short`, `int`, `char` and
+  `float` check their range as Clojure does; `unchecked-*` wrap.
+- I/O as `java.io` has it: input and output streams, readers and writers
+  (UTF-8, ISO-8859-1, US-ASCII), `File`, `FileInputStream`,
+  `ByteArrayOutputStream`, `StringWriter`, buffered and pushback streams;
+  `slurp`/`spit` take a stream or a file; `with-open` closes; `*out*`,
+  `*err*` and `*in*` can be rebound. Shutdown hooks run at exit.
+- `java.util.UUID`: `#uuid` literals, `uuid?`, `random-uuid`,
+  `parse-uuid`, `(UUID. msb lsb)`, `UUID/randomUUID`, `UUID/fromString`,
+  `UUID/nameUUIDFromBytes` and the bits' getters, printing, hashing and
+  comparing as on the JVM.
+- `java.security`/`javax.crypto` as functions on byte arrays (`crypto.c`):
+  `crypto-digest*`, `crypto-hmac*`, `crypto-equal?*`, `crypto-aes-gcm*`,
+  `crypto-pbkdf2*`, `crypto-generate-key*`, `crypto-random-bytes*`,
+  `crypto-random-long*`, with the JDK's algorithm names and exceptions.
+- Host objects, for libraries that model a JVM class in Clojure:
+  `(host-object* "java.time.Instant" payload)` is `=` to another of its
+  class with an `=` payload, hashes and `compare`s by the payload, and
+  `(register-host-class!* cls {:str f :print f :compare f :inst-ms f})`
+  gives its class `str`, printing, a comparator and `inst?`/`inst-ms`.
 - Java interop for the common cases: `Math/*`, `System/*`,
   `Integer/parseInt` and friends, string methods such as `.toUpperCase`,
   exception constructors (`(Exception. "msg")`, `(Exception. "msg" cause)`),
@@ -466,7 +501,8 @@ with `*out*` and `*err*` discarded and an empty `*in*`.
 - core.async, executors and the rest of `java.util.concurrent`.
 - `eval` and `read-string` at runtime.
 - BigInt/BigDecimal (`1N`, `1M`); integer overflow throws instead.
-- Sorted collections (`sorted-map`, `sorted-set`).
+- Sorted collections (`sorted-map`, `sorted-set`), `vector-of`.
+- `clojure.test`.
 - Metadata: it is accepted and ignored, except `^:private`.
 - Loading code at runtime: `require` and `use` must be top-level forms with
   quoted literal specs, and are resolved at compile time; `load`,
@@ -477,7 +513,9 @@ Behavioural differences from the JVM:
 - Hash sets, and hash maps with more than 8 entries, iterate in a different
   order.
 - `count` and `subs` on strings work on Unicode code points; Java uses UTF-16
-  units, so results differ only for characters outside the BMP.
+  units, so results differ only for characters outside the BMP. Regex match
+  offsets count code points too, and an empty match never falls between
+  the two halves of a surrogate pair.
 - Thread-local bindings are keyed by the var's name: `get-thread-bindings`
   returns a map of symbols, and `with-bindings` takes such a map (not one
   keyed by `#'vars`).
