@@ -1,0 +1,27 @@
+future: 3 true true true
+deref timeout: :timeout
+atom: 40000
+pmap: (285 328350 332833500 333283335000)
+pmap 2 colls: (11 22 33)
+pcalls: (30 55)
+pvalues: (2 ab)
+churn: [1000 500 1000 250 200 500 1000 125]
+caught: clojure.lang.ExceptionInfo: boom {:a 1}
+cause data: {:a 1}
+promise: :delivered true nil :delivered
+binding: :bound :bound
+plain thread sees: :root
+bound-fn in thread: :bound
+after: :root
+set!: 2
+root set!: Can't change/establish root binding of: *level* with set
+locking: 4 (0 1 2 3)
+agent: 4950
+agent error: agent failed
+send to failed: Agent is failed, needs restart
+restarted: 11
+refs: 50 50 100
+no tx: No transaction running
+delay: #{:value} 1
+threads: (0 1 4 9 16) nil
+main thread: main

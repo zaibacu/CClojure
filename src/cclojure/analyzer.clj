@@ -104,29 +104,32 @@
   (swap! *state* #(-> % (assoc :ns (symbol (str ns)) :mode :user :aliases {} :refers {} :refer-all #{})
                       (update :user-nss conj (str ns)))))
 
-(defn- define-global! [sym private?]
+(defn- define-global! [sym private? dynamic?]
   (if (user-mode?)
     (let [ns (cur-ns)
           existing (get-in @*state* [:ns-globals ns sym])
           info (or existing
                    {:id (:next-global @*state*) :sym sym :user-ns ns
                     :cname (user-cname ns sym) :name (str ns "/" sym)})
-          info (assoc info :private (boolean private?))]
+          info (cond-> (assoc info :private (boolean private?))
+                 dynamic? (assoc :dynamic true))]
       (swap! *state* #(cond-> (assoc-in % [:ns-globals ns sym] info)
                         (not existing) (update :next-global inc)))
       info)
     (or (get-in @*state* [:core-globals sym])
-        (let [info {:id (:next-global @*state*) :sym sym
-                    :cname (lib-cname sym)
-                    :lib-ns (lib-ns-of sym)
-                    :name (if (namespace sym) (str sym) (str "clojure.core/" sym))}]
+        (let [info (cond-> {:id (:next-global @*state*) :sym sym
+                            :cname (lib-cname sym)
+                            :lib-ns (lib-ns-of sym)
+                            :name (if (namespace sym) (str sym) (str "clojure.core/" sym))}
+                     dynamic? (assoc :dynamic true))]
           (swap! *state* #(-> % (assoc-in [:core-globals sym] info) (update :next-global inc)))
           info))))
 
 (defn- global-node [info]
   (when *refs* (swap! *refs* conj (:id info)))
   {:op :global :id (:id info) :cname (:cname info) :lib-ns (:lib-ns info)
-   :user-ns (:user-ns info) :sym (:sym info)})
+   :user-ns (:user-ns info) :sym (:sym info)
+   :dynamic (:dynamic info) :name (:name info)})
 
 (defn- core-lookup [sym]
   (if-let [info (get-in @*state* [:core-globals sym])]
@@ -339,7 +342,7 @@
         sym (if (user-mode?) (symbol (name sym)) sym)
         _ (when (and (user-mode?) (get-in @*state* [:c-fns (cur-ns) sym]))
             (error (str sym " is already declared as a C function in " (cur-ns))))
-        info (define-global! sym private?)
+        info (define-global! sym private? (:dynamic (meta sym-form)))
         init (if (and (string? (first more)) (next more)) (second more) (first more))
         init-node (when (seq more)
                     (let [form init]
@@ -658,7 +661,8 @@
 
 (def special-forms
   '#{def if do let* loop* recur fn* letfn* quote throw try var new set! ns in-ns
-     require use import refer-clojure defmacro exception-instance? monitor-enter monitor-exit})
+     require use import refer-clojure defmacro exception-instance? monitor-enter monitor-exit
+     clojure.core/set-root!* clojure.core/var-key* clojure.core/var-root*})
 
 (defn- analyze-interop [[op & args :as form] env]
   (let [nm (name op)]
@@ -680,6 +684,12 @@
     (cond
       (= full "clojure.lang.ExceptionInfo")
       (prim-call 'ex-info (get p/prims 'ex-info) args)
+      ;; a fresh object for (locking ...)
+      (and (#{"Object" "java.lang.Object"} (str cls)) (empty? args))
+      {:op :prim-call :c "rt_atom(NIL)" :args []}
+      (#{"Thread" "java.lang.Thread"} (str cls))
+      (do (when-not (= 1 (count args)) (error "Thread takes one argument: the function to run"))
+          (prim-call 'thread-new* (get p/prims 'thread-new*) args))
       (#{"BufferedReader" "java.io.BufferedReader" "InputStreamReader" "java.io.InputStreamReader"
          "StringReader" "java.io.StringReader" "java.io.FileReader" "FileReader"} (str cls))
       (or (first args) (const nil))
@@ -688,10 +698,34 @@
        :args [(or (first args) (const nil))]}
       :else (error (str "Unsupported Java constructor: " cls)))))
 
+(defn- var-key
+  "The symbol naming dynamic var `sym`: the key of its thread bindings."
+  [node]
+  (symbol (:name node)))
+
+(defn- set-root [target value env]
+  (let [node (when (symbol? target) (resolve-symbol target env))]
+    (when-not (= :global (:op node)) (error (str "Can't change the root of " target)))
+    {:op :set-global :id (:id node) :cname (:cname node) :lib-ns (:lib-ns node)
+     :user-ns (:user-ns node) :val (analyze value (non-tail env))}))
+
+(defn- analyze-var-key
+  "(clojure.core/var-key* x): the binding key of dynamic var x, for binding."
+  [[_ target]]
+  (let [node (when (symbol? target)
+               (try (resolve-symbol target {}) (catch clojure.lang.ExceptionInfo _ nil)))]
+    (cond
+      (not= :global (:op node)) (error (str "Unable to resolve var: " target " in this context"))
+      (not (:dynamic node)) (error (str "Can't dynamically bind non-dynamic var: " (:name node)))
+      :else (const (var-key node)))))
+
 (defn- analyze-set! [[_ target value] env]
   (let [node (when (symbol? target)
                (try (resolve-symbol target env) (catch clojure.lang.ExceptionInfo _ nil)))]
     (cond
+      ;; a dynamic var: its binding in this thread
+      (and (= :global (:op node)) (:dynamic node))
+      (prim-call 'set! {:arities {2 "rt_dyn_set"}} [(const (var-key node)) (analyze value (non-tail env))])
       (= :global (:op node))
       {:op :set-global :id (:id node) :cname (:cname node) :lib-ns (:lib-ns node)
        :val (analyze value (non-tail env))}
@@ -725,7 +759,13 @@
         set! (analyze-set! form env)
         ns (handle-ns! form)
         (require use) (add-requires! (toplevel-requires form))
-        (in-ns import refer-clojure monitor-enter monitor-exit) (const nil)
+        (in-ns import refer-clojure) (const nil)
+        monitor-enter (prim-call 'monitor-enter {:arities {1 "rt_monitor_enter"}} [(analyze (second form) (non-tail env))])
+        monitor-exit (prim-call 'monitor-exit {:arities {1 "rt_monitor_exit"}} [(analyze (second form) (non-tail env))])
+        clojure.core/set-root!* (set-root (second form) (nth form 2) env)
+        clojure.core/var-key* (analyze-var-key form)
+        clojure.core/var-root* (let [node (resolve-symbol (second form) env)]
+                                 (if (= :global (:op node)) (assoc node :dynamic false) node))
         defmacro (define-macro! form)
         exception-instance?
         {:op :prim-call :c (str "BOOL(rt_exc_matches(%1, \"" (nth form 2) "\"))")

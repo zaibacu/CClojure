@@ -6,3 +6,5 @@
 examples/*
 !examples/*.clj
 *.c
+!resources/cclojure/runtime/*.c
+!tests/**/*.c

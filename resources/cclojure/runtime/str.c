@@ -1,5 +1,6 @@
 /* str.c - strings, symbols, keywords, chars, regex, printing and IO. */
 #include "cclj.h"
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -73,7 +74,18 @@ static bool named_is(V v, const char *ns, const char *name) {
   if (ns && strcmp(((Str *)n->ns)->data, ns)) return false;
   return !strcmp(((Str *)n->name)->data, name);
 }
+static pthread_mutex_t intern_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Interned names are permanent (malloc'd), so the lock is never held while
+   collecting. */
+static V intern_locked(Intern *t, uint32_t tag, const char *ns, const char *name);
 static V intern(Intern *t, uint32_t tag, const char *ns, const char *name) {
+  pthread_mutex_lock(&intern_lock);
+  V v = intern_locked(t, tag, ns, name);
+  pthread_mutex_unlock(&intern_lock);
+  return v;
+}
+static V intern_locked(Intern *t, uint32_t tag, const char *ns, const char *name) {
   if ((t->n + 1) * 2 > t->cap) {
     size_t oc = t->cap;
     V *old = t->items;
@@ -138,6 +150,7 @@ V rt_name(V a) {
   int t = rt_type(a);
   if (t == T_STRING) return a;
   if (t == T_KEYWORD || t == T_SYMBOL) return ((Named *)a)->name;
+  if (t == T_FUTURE) return rt_thread_name(a);       /* (.getName thread) */
   rt_error("java.lang.ClassCastException", "name: not a named thing");
 }
 V rt_namespace(V a) {
@@ -148,7 +161,7 @@ V rt_namespace(V a) {
 static int64_t gensym_counter = 1000;
 V rt_gensym1(V prefix) {
   char tmp[256];
-  snprintf(tmp, sizeof tmp, "%s%lld", prefix ? rt_cstr(prefix) : "G__", (long long)gensym_counter++);
+  snprintf(tmp, sizeof tmp, "%s%lld", prefix ? rt_cstr(prefix) : "G__", (long long)__atomic_fetch_add(&gensym_counter, 1, __ATOMIC_RELAXED));
   return rt_symbol(NULL, tmp);
 }
 V rt_gensym0(void) { return rt_gensym1(NIL); }
@@ -156,12 +169,11 @@ V rt_gensym0(void) { return rt_gensym1(NIL); }
 /* --------------------------------------------------------------- chars */
 
 static Char ascii_chars[128];
+void rt_init_chars(void) {
+  for (uint32_t cp = 0; cp < 128; cp++) { ascii_chars[cp].h.tag = T_CHAR; ascii_chars[cp].cp = cp; }
+}
 V rt_char(uint32_t cp) {
-  if (cp < 128) {
-    Char *c = &ascii_chars[cp];
-    c->h.tag = T_CHAR; c->cp = cp;
-    return (V)c;
-  }
+  if (cp < 128) return (V)&ascii_chars[cp];
   Char *c = NEW(Char, T_CHAR);
   c->cp = cp;
   return (V)c;
@@ -352,13 +364,23 @@ void rt_print_to(Buf *b, V v, bool r) {
     buf_puts(b, ((Fn *)v)->name ? ((Fn *)v)->name : "fn");
     buf_puts(b, "]");
     return;
-  case T_ATOM: case T_VOLATILE:
-    buf_puts(b, v->tag == T_ATOM ? "#object[clojure.lang.Atom {:status :ready, :val " : "#object[clojure.lang.Volatile {:status :ready, :val ");
-    rt_print_to(b, ((Atom *)v)->val, true);
+  case T_ATOM: case T_VOLATILE: case T_REF:
+    buf_puts(b, v->tag == T_ATOM ? "#object[clojure.lang.Atom {:status :ready, :val "
+                : v->tag == T_REF ? "#object[clojure.lang.Ref {:status :ready, :val "
+                : "#object[clojure.lang.Volatile {:status :ready, :val ");
+    rt_print_to(b, rt_deref(v), true);
     buf_puts(b, "}]");
     return;
+  case T_AGENT:
+    buf_puts(b, "#object[clojure.lang.Agent {:status :ready, :val ");
+    rt_print_to(b, rt_deref(v), true);
+    buf_puts(b, "}]");
+    return;
+  case T_FUTURE:
+    rt_print_future(b, v);
+    return;
   case T_DELAY:
-    if (((Lazy *)v)->realized) {
+    if (((Lazy *)v)->realized == LAZY_DONE) {
       buf_puts(b, "#object[clojure.lang.Delay {:status :ready, :val ");
       rt_print_to(b, ((Lazy *)v)->val, true);
       buf_puts(b, "}]");
@@ -390,26 +412,30 @@ void rt_print_to(Buf *b, V v, bool r) {
 
 /* ----------------------------------------------------------------- output */
 
-#define MAX_OUT 64
-static Buf out_stack[MAX_OUT];
-int rt_out_depth = 0;
-
+/* with-out-str captures output in a per-thread stack of buffers */
 static void out_write(const char *s, size_t n) {
-  if (rt_out_depth > 0) buf_put(&out_stack[rt_out_depth - 1], s, n);
-  else fwrite(s, 1, n, stdout);
+  if (rt_out_depth > 0) { buf_put(&rt_self->out_stack[rt_out_depth - 1], s, n); return; }
+  rt_blocking_enter();                 /* a full pipe blocks */
+  fwrite(s, 1, n, stdout);
+  rt_blocking_leave();
 }
-void rt_flush_all(void) { fflush(stdout); }
+void rt_flush_all(void) {
+  bool running = rt_self && rt_self->state == RT_RUNNING;
+  if (running) rt_blocking_enter();
+  fflush(stdout);
+  if (running) rt_blocking_leave();
+}
 
 V rt_push_out(void) {
-  if (rt_out_depth == MAX_OUT) rt_error("java.lang.IllegalStateException", "with-out-str nested too deeply");
-  Buf *b = &out_stack[rt_out_depth++];
+  if (rt_out_depth == RT_MAX_OUT) rt_error("java.lang.IllegalStateException", "with-out-str nested too deeply");
+  Buf *b = &rt_self->out_stack[rt_out_depth++];
   b->len = 0;
   if (b->data) b->data[0] = 0;
   return NIL;
 }
 V rt_pop_out(void) {
   if (!rt_out_depth) return rt_str_from("", 0);
-  Buf *b = &out_stack[--rt_out_depth];
+  Buf *b = &rt_self->out_stack[--rt_out_depth];
   V s = rt_str_from(b->data ? b->data : "", (int64_t)b->len);
   b->len = 0;
   return s;
@@ -434,7 +460,7 @@ V rt_print_n(int n, V *a) { return emit_args(n, a, false, false); }
 V rt_prn_n(int n, V *a) { return emit_args(n, a, true, true); }
 V rt_pr_n(int n, V *a) { return emit_args(n, a, true, false); }
 V rt_newline(void) { out_write("\n", 1); return NIL; }
-V rt_flush(void) { if (!rt_out_depth) fflush(stdout); return NIL; }
+V rt_flush(void) { if (!rt_out_depth) rt_flush_all(); return NIL; }
 V rt_print_err_n(int n, V *a) {
   fflush(stdout);
   Buf b = {0};
@@ -467,7 +493,9 @@ V rt_read_line(void) {
   fflush(stdout);
   char *line = NULL;
   size_t cap = 0;
+  rt_blocking_enter();
   ssize_t n = getline(&line, &cap, stdin);
+  rt_blocking_leave();
   if (n < 0) { free(line); return NIL; }
   if (n && line[n - 1] == '\n') n--;
   if (n && line[n - 1] == '\r') n--;
@@ -481,8 +509,10 @@ V rt_slurp(V path) {
   Buf b = {0};
   char tmp[8192];
   size_t n;
+  rt_blocking_enter();
   while ((n = fread(tmp, 1, sizeof tmp, f)) > 0) buf_put(&b, tmp, n);
   fclose(f);
+  rt_blocking_leave();
   return buf_to_str(&b);
 }
 static V spit_mode(V path, V content, const char *mode) {

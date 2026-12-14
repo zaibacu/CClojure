@@ -251,17 +251,30 @@
           (list (cc 'defn) mctor [m] m))))
 
 (defn expand-binding
-  "Programs are single threaded, so a dynamic binding is a global assignment
-  undone in a finally block."
+  "Bindings of dynamic vars are thread-local: pushed onto this thread's
+  bindings (a map from var name to value) and popped in a finally block."
+  [[_ bindings & body]]
+  (let [pairs (partition 2 bindings)
+        news (map (fn [_] (gensym "new__")) pairs)]
+    (list (cc 'let) (vec (mapcat (fn [n [_ v]] [n v]) news pairs))
+          (list (cc 'push-thread-bindings)
+                (list* (cc 'hash-map) (mapcat (fn [n [s _]] [(list 'clojure.core/var-key* s) n]) news pairs)))
+          (list 'try (list* 'do body)
+                (list 'finally (list (cc 'pop-thread-bindings)))))))
+
+(defn expand-with-redefs
+  "Sets the roots of the vars, for all threads, and restores them."
   [[_ bindings & body]]
   (let [pairs (partition 2 bindings)
         news (map (fn [_] (gensym "new__")) pairs)
         olds (map (fn [_] (gensym "old__")) pairs)]
     (list (cc 'let) (vec (concat (mapcat (fn [n [_ v]] [n v]) news pairs)
                                  (mapcat (fn [o [s _]] [o s]) olds pairs)))
-          (list* 'do (map (fn [n [s _]] (list 'set! s n)) news pairs))
+          (list* 'do (map (fn [n [s _]] (list 'clojure.core/set-root!* s n)) news pairs))
           (list 'try (list* 'do body)
-                (list* 'finally (map (fn [o [s _]] (list 'set! s o)) olds pairs))))))
+                (list* 'finally (map (fn [o [s _]] (list 'clojure.core/set-root!* s o)) olds pairs))))))
+
+(defn- var-sym [v] (if (and (seq? v) (= 'var (first v))) (second v) v))
 
 (def own-macros
   {'fn expand-fn
@@ -289,16 +302,27 @@
                    r)))
    'defonce (fn [[_ name expr]] (list 'def name expr))
    'vswap! (fn [[_ v f & args]] (list (cc 'vreset!) v (list* f (list (cc 'deref) v) args)))
-   'locking (fn [[_ _ & body]] (list* 'do body))
+   'locking (fn [[_ x & body]]
+              (let [l (gensym "lock__")]
+                (list (cc 'let) [l x]
+                      (list 'monitor-enter l)
+                      (list 'try (list* 'do body) (list 'finally (list 'monitor-exit l))))))
    'binding expand-binding
-   'with-redefs expand-binding
+   'with-redefs expand-with-redefs
    'alter-var-root (fn [[_ v f & args]]
-                     (let [sym (if (and (seq? v) (= 'var (first v))) (second v) v)]
-                       (list 'set! sym (list* f sym args))))
+                     (let [sym (var-sym v)]
+                       ;; the root, even while this thread has a binding
+                       (list 'clojure.core/set-root!* sym (list* f (list 'clojure.core/var-root* sym) args))))
+   'future (fn [[_ & body]] (list (cc 'future-call) (list* 'fn* [] body)))
+   'dosync (fn [[_ & body]] (list (cc 'sync*) (list* 'fn* [] body)))
+   'sync (fn [[_ _ & body]] (list (cc 'sync*) (list* 'fn* [] body)))
+   'io! (fn [[_ & body]] (list* 'do body))
+   'bound-fn (fn [[_ & fntail]] (list (cc 'bound-fn*) (list* (cc 'fn) fntail)))
+   'with-bindings (fn [[_ m & body]] (list (cc 'with-bindings*) m (list* 'fn* [] body)))
+   'pvalues (fn [[_ & exprs]] (list* (cc 'pcalls) (map (fn [e] (list 'fn* [] e)) exprs)))
    'defprotocol (fn [form] (throw (ex-info "defprotocol is not supported" {})))
    'deftype (fn [form] (throw (ex-info "deftype is not supported" {})))
    'reify (fn [form] (throw (ex-info "reify is not supported" {})))
-   'future (fn [form] (throw (ex-info "future is not supported (no threads)" {})))
    'with-open (fn [[_ bindings & body]] (list* (cc 'let) bindings body))
    'eprintln (fn [[_ & args]] (list* (cc 'eprintln*) args))
    '*command-line-args* nil})

@@ -746,3 +746,50 @@
        (into {} (map (fn [[k v]] [(if (keyword? k) (name k) k) v]) x))
        x))
    m))
+
+;; ------------------------------------------------------------ concurrency
+
+(defn with-bindings*
+  "Calls (apply f args) with the bindings in binding-map (as returned by
+  get-thread-bindings) pushed onto this thread's bindings."
+  [binding-map f & args]
+  (push-thread-bindings binding-map)
+  (try (apply f args) (finally (pop-thread-bindings))))
+
+(defn bound-fn*
+  "A function that calls f with the dynamic bindings of this thread, on
+  whatever thread it runs."
+  [f]
+  (let [bindings (get-thread-bindings)]
+    (fn [& args] (apply with-bindings* bindings f args))))
+
+(defn await-for
+  "Like await; the timeout is not supported, so it waits and returns true."
+  [timeout-ms & agents]
+  (apply await agents)
+  true)
+
+(defn pmap
+  "Like map, but f runs in parallel on futures, a few elements ahead of the
+  consumer."
+  ([f coll]
+   (let [n (+ 2 (available-processors* nil))
+         rets (map (fn [x] (future (f x))) coll)
+         step (fn step [vs fs]
+                (lazy-seq
+                 (if-let [s (seq fs)]
+                   (cons (deref (first vs)) (step (rest vs) (rest s)))
+                   (map deref vs))))]
+     (step rets (drop n rets))))
+  ([f coll & colls]
+   (let [step (fn step [cs]
+                (lazy-seq
+                 (let [ss (map seq cs)]
+                   (when (every? identity ss)
+                     (cons (map first ss) (step (map rest ss)))))))]
+     (pmap (fn [args] (apply f args)) (step (cons coll colls))))))
+
+(defn pcalls
+  "Calls the functions in parallel; a lazy sequence of their values."
+  [& fns]
+  (pmap (fn [f] (f)) fns))

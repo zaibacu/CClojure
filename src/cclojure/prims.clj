@@ -208,7 +208,7 @@
    'delay* {:arities {1 "rt_make_delay"}}
    'force {:arities {1 "rt_force"}}
    'realized? {:arities {1 "rt_realized_p"}}
-   'deref {:arities {1 "rt_deref"}}
+   'deref {:arities {1 "rt_deref" 3 "rt_deref_timeout"}}
    'reduced {:arities {1 "rt_reduced"}}
    'reduced? {:arities {1 "rt_reduced_p"}}
    'unreduced {:arities {1 "rt_unreduced"}}
@@ -236,6 +236,39 @@
    'volatile! {:arities {1 "rt_volatile"}}
    'vreset! {:arities {2 "rt_vreset"}}
    'atom? {:arities {1 "rt_atom_p"}}
+
+   ;; concurrency (thread.c)
+   'future-call {:arities {1 "rt_future_call"}}
+   'future? {:arities {1 "rt_future_p"}}
+   'future-done? {:arities {1 "rt_future_done_p"}}
+   'future-cancel {:arities {1 "rt_future_cancel"}}
+   'future-cancelled? {:arities {1 "rt_future_cancelled_p"}}
+   'promise {:arities {0 "rt_promise()"}}
+   'deliver {:arities {2 "rt_deliver"}}
+   'agent {:arities {1 "rt_agent"}}
+   'send {:arities {} :varargs "rt_send_n"}
+   'send-off {:arities {} :varargs "rt_send_n"}
+   'await {:arities {} :varargs "rt_await_n"}
+   'agent-error {:arities {1 "rt_agent_error"}}
+   'restart-agent {:arities {2 "rt_restart_agent"}}
+   'ref {:arities {1 "rt_ref"}}
+   'ref-set {:arities {2 "rt_ref_set"}}
+   'alter {:arities {} :varargs "rt_alter_n"}
+   'commute {:arities {} :varargs "rt_alter_n"}
+   'ensure {:arities {1 "rt_ensure"}}
+   'sync* {:arities {1 "rt_sync_call"}}
+   'push-thread-bindings {:arities {1 "rt_push_bindings"}}
+   'pop-thread-bindings {:arities {0 "rt_pop_bindings()"}}
+   'get-thread-bindings {:arities {0 "rt_get_thread_bindings()"}}
+   'thread-new* {:arities {1 "rt_thread_new"}}
+   'thread-start* {:arities {1 "rt_thread_start"}}
+   'thread-join* {:arities {1 "rt_thread_join1" 2 "rt_thread_join2"}}
+   'thread-alive?* {:arities {1 "rt_thread_alive_p"}}
+   'thread-set-daemon* {:arities {2 "rt_thread_set_daemon"}}
+   'Thread/currentThread {:arities {0 "rt_current_thread()"}}
+   'Runtime/getRuntime {:arities {0 "(NIL)"}}
+   'shutdown-agents {:arities {0 "(NIL)"}}
+   'available-processors* {:arities {1 "((void)(%1), rt_available_processors())"}}
 
    ;; exceptions
    'ex-info {:arities {2 "rt_ex_info" 3 "rt_ex_info3"}}
@@ -353,6 +386,11 @@
    '.concat 'str
    '.getName 'name
    '.deref 'deref
+   '.start 'thread-start*
+   '.join 'thread-join*
+   '.isAlive 'thread-alive?*
+   '.setDaemon 'thread-set-daemon*
+   '.availableProcessors 'available-processors*
    '.reset 'reset!
    '.get 'get
    '.count 'count

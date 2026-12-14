@@ -17,22 +17,21 @@ Obj rt_true_obj = {T_TRUE, 0};
 Obj rt_false_obj = {T_FALSE, 0};
 Obj rt_empty_obj = {T_EMPTY, 0};
 
-rt_handler *rt_handlers;
-V rt_argbuf[RT_MAXARGS];
-V rt_exc;
 V rt_command_line_args;
 static V core_roots[4];
 
 void rt_flush_all(void);
+void rt_init_chars(void);
 
+/* Once per process, on an attached thread. */
+static bool runtime_ready;
 void rt_init(int argc, char **argv, void *stack_bottom) {
+  if (runtime_ready) return;
+  runtime_ready = true;
   rt_gc_init(stack_bottom);
-  rt_gc_add_root(&rt_exc, sizeof(V));
+  rt_init_chars();
   rt_gc_add_root(&rt_command_line_args, sizeof(V));
   rt_gc_add_root(core_roots, sizeof(core_roots));
-  rt_gc_add_root(rt_argbuf, sizeof(rt_argbuf));
-  rt_gc_add_root(&rt_c_pending, sizeof(V));
-  srand48((long)time(NULL) ^ (long)clock());
   V args = NIL;
   for (int i = argc - 1; i >= 1; i--) args = rt_cons(rt_str_cstr(argv[i]), args);
   rt_command_line_args = args;
@@ -47,20 +46,31 @@ static void write_err(const char *s) { ssize_t r = write(2, s, strlen(s)); (void
 static void on_fault(int sig, siginfo_t *si, void *ctx) {
   (void)ctx;
   char *a = (char *)si->si_addr;
+  rt_thread *t = rt_self;
   fflush(stdout);
-  if (start.stack_lo && a >= start.stack_lo - (16 << 20) && a < start.stack_hi)
-    write_err("Exception in thread \"main\" java.lang.StackOverflowError\n");
-  else
+  if (t && t->stack_size && a < t->stack_bottom && a >= t->stack_bottom - t->stack_size - (16 << 20)) {
+    write_err("Exception in thread \"");
+    if (t->id == 0) write_err("main");
+    else { char n[32]; snprintf(n, sizeof n, "Thread-%d", t->id - 1); write_err(n); }
+    write_err("\" java.lang.StackOverflowError\n");
+  } else {
     write_err(sig == SIGBUS ? "cclj: bus error\n" : "cclj: segmentation fault\n");
+  }
   _exit(1);
 }
 
-static void install_fault_handler(void) {
-  static char altstack[64 * 1024];
+/* Each thread handles a stack overflow on its own alternate signal stack. */
+void rt_install_altstack(rt_thread *t) {
+  size_t size = 64 * 1024;
+  t->altstack = malloc(size);
   stack_t ss = {0};
-  ss.ss_sp = altstack;
-  ss.ss_size = sizeof altstack;
+  ss.ss_sp = t->altstack;
+  ss.ss_size = size;
   sigaltstack(&ss, NULL);
+}
+
+static void install_fault_handler(void) {
+  rt_install_altstack(rt_self);
   struct sigaction sa;
   memset(&sa, 0, sizeof sa);
   sa.sa_sigaction = on_fault;
@@ -69,24 +79,38 @@ static void install_fault_handler(void) {
   sigaction(SIGBUS, &sa, NULL);
 }
 
-/* The thread running Clojure code: the program thread, or in a library the
-   thread inside the outermost rt_lib_call. Callbacks check it (ffi.c). */
-static pthread_t owner;
-static bool owner_set, lib_mode;
-
-bool rt_on_owner_thread(void) { return owner_set && pthread_equal(owner, pthread_self()); }
-bool rt_is_library(void) { return lib_mode; }
-
 static void *program_thread(void *unused) {
   (void)unused;
-  owner = pthread_self();
-  owner_set = true;
+  rt_thread *t = rt_thread_attach(__builtin_frame_address(0));
+  t->stack_size = (size_t)(start.stack_hi - start.stack_lo);
   install_fault_handler();
   rt_init(start.argc, start.argv, __builtin_frame_address(0));
   start.program();
+  rt_wait_for_threads();
   rt_exit(0);
   return NULL;
 }
+
+/* ---------------------------------------------------- foreign threads */
+
+/* A C thread that enters Clojure code (a library call, a callback) stays
+   attached until it exits; between calls it is idle. */
+static pthread_key_t foreign_key;
+static pthread_once_t foreign_once = PTHREAD_ONCE_INIT;
+static void foreign_exit(void *t) { rt_self = t; rt_thread_detach(); }
+static void foreign_key_init(void) { pthread_key_create(&foreign_key, foreign_exit); }
+
+void rt_foreign_enter(void *stack_bottom) {
+  if (!rt_self) {
+    pthread_once(&foreign_once, foreign_key_init);
+    rt_thread_attach(stack_bottom);
+    pthread_setspecific(foreign_key, rt_self);
+  } else {
+    rt_thread_resume(stack_bottom);
+  }
+}
+
+void rt_foreign_leave(void) { rt_thread_idle(); }
 
 int rt_main(int argc, char **argv, void (*program)(void)) {
   start.argc = argc; start.argv = argv; start.program = program;
@@ -195,19 +219,10 @@ static void print_uncaught(V e) {
    - catches whatever the call throws and keeps its description for
      rt_lib_error. */
 
-static pthread_mutex_t lib_lock;
-static pthread_once_t lib_once = PTHREAD_ONCE_INIT;
-static int lib_depth;
+static pthread_mutex_t lib_init_lock = PTHREAD_MUTEX_INITIALIZER;
 static enum { LIB_NEW, LIB_READY, LIB_FAILED } lib_state;
 static char *lib_init_error;
 static __thread char *lib_error;
-
-static void lib_lock_init(void) {
-  pthread_mutexattr_t a;
-  pthread_mutexattr_init(&a);
-  pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-  pthread_mutex_init(&lib_lock, &a);
-}
 
 static char *copy_buf(Buf *b) {
   char *s = malloc(b->len + 1);
@@ -218,48 +233,73 @@ static char *copy_buf(Buf *b) {
   return s;
 }
 
-bool __attribute__((noinline)) rt_lib_call(void (*fn)(void *), void *arg, void (*init)(void)) {
-  pthread_once(&lib_once, lib_lock_init);
-  pthread_mutex_lock(&lib_lock);
-  volatile char marker = 0;
-  void *saved_bottom = NULL;
-  bool outer = lib_depth++ == 0;
-  if (outer) {
-    static bool runtime_ready;
-    if (!runtime_ready) { rt_init(0, NULL, (void *)&marker); runtime_ready = true; }
-    saved_bottom = rt_gc_set_stack_bottom((void *)&marker);
-    owner = pthread_self();
-    owner_set = true;
-    lib_mode = true;
+char *rt_describe_exception(V e) {
+  Buf b = {0};
+  describe_exception(&b, e);
+  return copy_buf(&b);
+}
+
+/* Initializes the runtime and the library once; other threads wait. */
+static void lib_init(void (*init)(void)) {
+  if (__atomic_load_n(&lib_state, __ATOMIC_ACQUIRE) == LIB_READY) return;
+  if (!init && __atomic_load_n(&runtime_ready, __ATOMIC_ACQUIRE)) return;   /* a callback */
+  rt_blocking_enter();
+  pthread_mutex_lock(&lib_init_lock);
+  rt_blocking_leave();
+  rt_handler h;
+  rt_push_handler(&h);
+  if (_setjmp(h.jb) == 0) {
+    rt_init(0, NULL, NULL);
+    if (lib_state == LIB_NEW && init) {
+      lib_state = LIB_FAILED;           /* until init returns */
+      init();
+      __atomic_store_n(&lib_state, LIB_READY, __ATOMIC_RELEASE);
+    } else if (lib_state == LIB_FAILED) {
+      rt_error("java.lang.IllegalStateException", "library initialization failed: %s",
+               lib_init_error ? lib_init_error : "(in progress)");
+    }
+    rt_pop_handler(&h);
+    pthread_mutex_unlock(&lib_init_lock);
+  } else {
+    if (lib_state == LIB_FAILED && !lib_init_error) lib_init_error = rt_describe_exception(rt_exc);
+    pthread_mutex_unlock(&lib_init_lock);
+    rt_throw(rt_exc);
   }
+}
+
+/* An exported function of a library built from Clojure code: runs fn(arg)
+   on the calling thread, which becomes a Clojure thread for the call.
+   Calls from several threads run in parallel. Whatever fn throws is caught
+   and described by rt_lib_error. */
+bool __attribute__((noinline)) rt_lib_call(void (*fn)(void *), void *arg, void (*init)(void)) {
+  volatile char marker = 0;
+  /* entering from: a C thread (or one idle between calls); C code that
+     Clojure code called (a blocking region); Clojure code itself */
+  int state = rt_self ? __atomic_load_n(&rt_self->state, __ATOMIC_SEQ_CST) : RT_IDLE;
+  bool foreign = state == RT_IDLE || state == RT_IDLE_GC;
+  bool blocked = state == RT_BLOCKED || state == RT_BLOCKED_GC;
+  if (foreign) rt_foreign_enter((void *)&marker);
+  else if (blocked) rt_blocking_leave();
+  rt_thread *t = rt_self;
+  t->lib_depth++;
   free(lib_error);
   lib_error = NULL;
   volatile bool ok = true;
   rt_handler h;
   rt_push_handler(&h);
   if (_setjmp(h.jb) == 0) {
-    if (lib_state == LIB_NEW && init) {
-      lib_state = LIB_FAILED;           /* until init returns */
-      init();
-      lib_state = LIB_READY;
-    } else if (lib_state == LIB_FAILED) {
-      rt_error("java.lang.IllegalStateException", "library initialization failed: %s",
-               lib_init_error ? lib_init_error : "(in progress)");
-    }
+    lib_init(init);
     if (fn) fn(arg);
     rt_pop_handler(&h);
   } else {
     ok = false;
-    Buf b = {0};
-    describe_exception(&b, rt_exc);
-    lib_error = copy_buf(&b);
-    if (lib_state == LIB_FAILED && !lib_init_error) lib_init_error = strdup(lib_error);
+    lib_error = rt_describe_exception(rt_exc);
     rt_exc = NIL;
   }
   rt_flush_all();
-  if (outer) { rt_gc_set_stack_bottom(saved_bottom); owner_set = false; }
-  lib_depth--;
-  pthread_mutex_unlock(&lib_lock);
+  t->lib_depth--;
+  if (foreign) rt_foreign_leave();
+  else if (blocked) rt_blocking_enter();
   return ok;
 }
 
@@ -294,6 +334,7 @@ void rt_throw(V e) {
   if (!h) { print_uncaught(e); exit(1); }
   rt_handlers = h->prev;
   while (rt_out_depth > h->out_depth) rt_pop_out();
+  rt_release_realizing(h->realizing);
   _longjmp(h->jb, 1);
 }
 
@@ -324,7 +365,8 @@ static const char *type_name(V v) {
     "clojure.lang.PersistentArrayMap", "clojure.lang.PersistentHashMap", "HNode", "HColl",
     "clojure.lang.PersistentHashSet", "clojure.lang.AFunction", "clojure.lang.Atom",
     "clojure.lang.Volatile", "clojure.lang.ExceptionInfo", "java.util.regex.Pattern",
-    "clojure.lang.Reduced", "[Ljava.lang.Object;", "cclojure.c.Pointer"};
+    "clojure.lang.Reduced", "[Ljava.lang.Object;", "cclojure.c.Pointer",
+    "clojure.core$future_call$reify", "clojure.lang.Agent", "clojure.lang.Ref"};
   int t = rt_type(v);
   if (t == T_CONS && ((Cons *)v)->count < 0) return "clojure.lang.Cons";
   if (t == T_EXC) return ((Exc *)v)->cls;
@@ -677,9 +719,9 @@ V rt_bit_shr(V a, V b) { return rt_from_i64(bits(a) >> (bits(b) & 63)); }
 V rt_ubit_shr(V a, V b) { return rt_from_i64((int64_t)((uint64_t)bits(a) >> (bits(b) & 63))); }
 V rt_bit_test(V a, V b) { return BOOL((bits(a) >> (bits(b) & 63)) & 1); }
 
-V rt_rand0(void) { return rt_from_double(drand48()); }
-V rt_rand1(V n) { return rt_from_double(drand48() * rt_to_double(n)); }
-V rt_rand_int(V n) { return rt_from_i64((int64_t)(drand48() * rt_to_double(n))); }
+V rt_rand0(void) { return rt_from_double(erand48(rt_self->rand_state)); }
+V rt_rand1(V n) { return rt_from_double(erand48(rt_self->rand_state) * rt_to_double(n)); }
+V rt_rand_int(V n) { return rt_from_i64((int64_t)(erand48(rt_self->rand_state) * rt_to_double(n))); }
 
 V rt_math1(V which, V x) {
   double d = rt_to_double(x), r;
@@ -1009,8 +1051,11 @@ V rt_getenv(V name) {
 V rt_sleep(V ms) {
   struct timespec ts;
   int64_t m = rt_to_i64(ms);
+  if (m < 0) rt_error("java.lang.IllegalArgumentException", "timeout value is negative");
   ts.tv_sec = m / 1000; ts.tv_nsec = (m % 1000) * 1000000;
-  nanosleep(&ts, NULL);
+  rt_blocking_enter();
+  while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
+  rt_blocking_leave();
   return NIL;
 }
 V rt_command_line(void) { return rt_command_line_args; }

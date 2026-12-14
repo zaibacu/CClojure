@@ -1,16 +1,26 @@
-/* gc.c - conservative, non-moving mark & sweep collector.
+/* gc.c - conservative, non-moving, stop-the-world mark & sweep collector,
+ * and the registry of threads running Clojure code (mutators).
  *
  * Small objects live in 64 KiB pages split into fixed size classes; each page
- * starts with its own header so allocation needs no lookup. Large objects get
- * their own aligned block. Roots are the C stack (from the frame of main down
- * to the collector, registers spilled via setjmp) plus registered ranges
- * (globals and constants of the generated program, runtime statics).
- * Every word of a reachable object is treated as a potential pointer, and
- * interior pointers keep an object alive. */
+ * starts with its own header so allocation needs no lookup. A thread
+ * allocates from pages it owns, without locking; claiming a page takes the
+ * heap lock. Large objects get their own aligned block.
+ *
+ * To collect, a thread stops all others: each must reach a safepoint (it
+ * polls rt_gc_requested at function entry, loop back edges and allocation)
+ * or be in a blocking region (a C call, a wait). Stopped threads have saved
+ * their registers and stack top. Roots are every thread's stack, registers
+ * and rt_thread struct, plus registered ranges (globals and constants of
+ * the generated program, runtime statics). Every word of a reachable object
+ * is treated as a potential pointer, and interior pointers keep an object
+ * alive. */
 #include "cclj.h"
+#include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define PAGE_SHIFT 16
 #define PAGE_SIZE ((size_t)1 << PAGE_SHIFT)
@@ -31,6 +41,7 @@ typedef struct Page {
   int large;
   size_t total;          /* bytes of the block */
   struct Page *next;     /* all pages / all large objects */
+  rt_thread *owner;      /* the thread allocating from it (small pages) */
   uint64_t alloc_bits[BITWORDS];
   uint64_t mark_bits[BITWORDS];
 } Page;
@@ -39,8 +50,7 @@ typedef struct Page {
 
 static Page *small_pages[NCLASSES];   /* list head, in allocation order */
 static Page *small_tail[NCLASSES];
-static Page *cur_page[NCLASSES];      /* allocation cursor */
-static uint32_t cur_idx[NCLASSES];
+static Page *scan_cur[NCLASSES];      /* next page to look at for free slots */
 static Page *large_list;
 static uint8_t class_of_16[MAX_SMALL / 16 + 1];
 
@@ -53,10 +63,18 @@ static size_t ptab_cap, ptab_count;
 
 static uintptr_t heap_lo = UINTPTR_MAX, heap_hi = 0;
 static size_t bytes_since_gc, heap_live, gc_threshold = 32u << 20;
-static long gc_stress, allocs_until_gc;   /* CCLJ_GC_STRESS=n: collect every n allocations */
+static long gc_stress;   /* CCLJ_GC_STRESS=n: collect every n allocations (per thread) */
 static size_t total_heap;
-static char *stack_bottom;
 static int gc_disabled = 1;
+
+/* threads */
+__thread rt_thread *rt_self;
+volatile int rt_gc_requested;
+static pthread_mutex_t world = PTHREAD_MUTEX_INITIALIZER;     /* thread list, collections */
+static pthread_cond_t world_cv = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t heap_lock = PTHREAD_MUTEX_INITIALIZER; /* pages, large objects, roots */
+static rt_thread *threads;
+static int next_thread_id;
 
 typedef struct { void *start; size_t n; } Root;
 static Root *roots;
@@ -149,23 +167,153 @@ static void init_classes(void) {
   }
 }
 
-void *rt_gc_set_stack_bottom(void *sb) {
-  void *old = stack_bottom;
-  stack_bottom = (char *)sb;
-  return old;
-}
-
-void rt_gc_init(void *sb) {
-  stack_bottom = (char *)sb;
+static pthread_once_t gc_once = PTHREAD_ONCE_INIT;
+static void gc_init_once(void) {
   init_classes();
   const char *e = getenv("CCLJ_GC_THRESHOLD_MB");
   if (e) gc_threshold = (size_t)atol(e) << 20;
   gc_disabled = getenv("CCLJ_NO_GC") != NULL;
   const char *st = getenv("CCLJ_GC_STRESS");
-  if (st) allocs_until_gc = gc_stress = atol(st) > 0 ? atol(st) : 1;
+  if (st) gc_stress = atol(st) > 0 ? atol(st) : 1;
+}
+
+void rt_gc_init(void *sb) {
+  (void)sb;
+  pthread_once(&gc_once, gc_init_once);
+}
+
+/* ------------------------------------------------------------- threads */
+
+static rt_thread *new_thread_struct(void) {
+  pthread_once(&gc_once, gc_init_once);
+  rt_thread *t = calloc(1, sizeof(rt_thread));
+  if (!t) oom();
+  t->allocs_until_gc = gc_stress;
+  t->rand_state[0] = (unsigned short)(time(NULL) ^ (uintptr_t)t);
+  t->rand_state[1] = (unsigned short)((uintptr_t)t >> 16);
+  t->rand_state[2] = (unsigned short)clock();
+  return t;
+}
+
+/* with the world lock held */
+static void link_thread(rt_thread *t) {
+  t->id = next_thread_id++;
+  t->next = threads;
+  if (threads) threads->prev = t;
+  threads = t;
+}
+
+static void unlink_thread(rt_thread *t) {
+  if (t->prev) t->prev->next = t->next; else threads = t->next;
+  if (t->next) t->next->prev = t->prev;
+}
+
+rt_thread *rt_thread_attach(void *stack_bottom) {
+  rt_thread *t = new_thread_struct();
+  t->stack_bottom = stack_bottom;
+  t->state = RT_RUNNING;
+  pthread_mutex_lock(&world);
+  while (rt_gc_requested) pthread_cond_wait(&world_cv, &world);   /* not mid-collection */
+  link_thread(t);
+  pthread_mutex_unlock(&world);
+  rt_self = t;
+  return t;
+}
+
+/* A thread about to be created: registered (its struct, holding `start`,
+   is scanned) but idle until it begins. */
+rt_thread *rt_thread_prepare(V start) {
+  rt_thread *t = new_thread_struct();
+  t->start = start;
+  t->state = RT_IDLE;
+  pthread_mutex_lock(&world);
+  link_thread(t);
+  pthread_mutex_unlock(&world);
+  return t;
+}
+
+/* A prepared thread whose creation failed. */
+void rt_thread_discard(rt_thread *t) {
+  pthread_mutex_lock(&world);
+  unlink_thread(t);
+  pthread_cond_broadcast(&world_cv);
+  pthread_mutex_unlock(&world);
+  free(t);
+}
+
+void rt_thread_resume(void *stack_bottom) {
+  rt_thread *t = rt_self;
+  t->stack_bottom = stack_bottom;
+  for (;;) {
+    int idle = RT_IDLE;
+    if (__atomic_compare_exchange_n(&t->state, &idle, RT_RUNNING, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return;
+    pthread_mutex_lock(&world);                 /* a collection has claimed us: wait */
+    while (__atomic_load_n(&t->state, __ATOMIC_SEQ_CST) == RT_IDLE_GC) pthread_cond_wait(&world_cv, &world);
+    pthread_mutex_unlock(&world);
+  }
+}
+
+void rt_thread_begin(rt_thread *t, void *stack_bottom) {
+  rt_self = t;
+  rt_thread_resume(stack_bottom);
+}
+
+/* Attached, but not running Clojure code: holds no values on its stack. */
+void rt_thread_idle(void) {
+  __atomic_store_n(&rt_self->state, RT_IDLE, __ATOMIC_SEQ_CST);
+}
+
+void rt_thread_detach(void) {
+  rt_thread *t = rt_self;
+  if (!t) return;
+  pthread_mutex_lock(&world);
+  unlink_thread(t);
+  pthread_cond_broadcast(&world_cv);          /* a collector may be waiting for us */
+  pthread_mutex_unlock(&world);
+  for (int i = 0; i < RT_MAX_OUT; i++) free(t->out_stack[i].data);
+  free(t->realizing);
+  free(t->altstack);
+  free(t);
+  rt_self = NULL;
+}
+
+void __attribute__((noinline)) rt_blocking_enter(void) {
+  rt_thread *t = rt_self;
+  volatile char here = 0;
+  _setjmp(t->regs);                           /* callee-saved registers */
+  t->stack_top = (char *)&here;
+  __atomic_store_n(&t->state, RT_BLOCKED, __ATOMIC_SEQ_CST);
+}
+
+void rt_blocking_leave(void) {
+  rt_thread *t = rt_self;
+  for (;;) {
+    int blocked = RT_BLOCKED;
+    if (__atomic_compare_exchange_n(&t->state, &blocked, RT_RUNNING, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return;
+    pthread_mutex_lock(&world);                 /* stopped for a collection: wait */
+    while (__atomic_load_n(&t->state, __ATOMIC_SEQ_CST) == RT_BLOCKED_GC) pthread_cond_wait(&world_cv, &world);
+    pthread_mutex_unlock(&world);
+  }
+}
+
+void __attribute__((noinline)) rt_safepoint(void) {
+  rt_thread *t = rt_self;
+  if (!t) return;
+  volatile char here = 0;
+  _setjmp(t->regs);
+  t->stack_top = (char *)&here;
+  pthread_mutex_lock(&world);
+  if (rt_gc_requested) {
+    __atomic_store_n(&t->state, RT_PARKED, __ATOMIC_SEQ_CST);
+    pthread_cond_broadcast(&world_cv);
+    while (rt_gc_requested) pthread_cond_wait(&world_cv, &world);
+    __atomic_store_n(&t->state, RT_RUNNING, __ATOMIC_SEQ_CST);
+  }
+  pthread_mutex_unlock(&world);
 }
 
 void rt_gc_add_root(void *start, size_t n) {
+  pthread_mutex_lock(&heap_lock);
   if (nroots == roots_cap) {
     roots_cap = roots_cap ? roots_cap * 2 : 64;
     roots = realloc(roots, roots_cap * sizeof(Root));
@@ -174,6 +322,26 @@ void rt_gc_add_root(void *start, size_t n) {
   roots[nroots].start = start;
   roots[nroots].n = n;
   nroots++;
+  pthread_mutex_unlock(&heap_lock);
+}
+
+/* A page of size class cls with free slots, now owned by this thread. */
+static Page *claim_page(int cls) {
+  pthread_mutex_lock(&heap_lock);
+  Page *p = scan_cur[cls];
+  while (p && (p->owner || find_free(p, 0) >= p->nobjs)) p = p->next;
+  if (p) {
+    scan_cur[cls] = p->next;
+  } else {
+    p = new_small_page(cls);
+    scan_cur[cls] = NULL;
+  }
+  p->owner = rt_self;
+  size_t used = 0;
+  for (int w = 0; w < BITWORDS; w++) used += (size_t)__builtin_popcountll(p->alloc_bits[w]);
+  bytes_since_gc += (p->nobjs - used) * p->objsize;
+  pthread_mutex_unlock(&heap_lock);
+  return p;
 }
 
 void *rt_alloc_perm(size_t n) {
@@ -183,28 +351,29 @@ void *rt_alloc_perm(size_t n) {
 }
 
 void *rt_alloc(size_t n) {
+  rt_thread *t = rt_self;
   if (n == 0) n = 16;
-  if (gc_stress && --allocs_until_gc <= 0 && !gc_disabled) { allocs_until_gc = gc_stress; rt_gc_collect(); }
+  RT_POLL();
+  if (gc_stress && --t->allocs_until_gc <= 0 && !gc_disabled) { t->allocs_until_gc = gc_stress; rt_gc_collect(); }
   else if (bytes_since_gc > gc_threshold && !gc_disabled) rt_gc_collect();
   if (n <= MAX_SMALL) {
     int cls = class_of_16[(n + 15) >> 4];
-    Page *p = cur_page[cls];
-    uint32_t i = cur_idx[cls];
+    Page *p = t->cur_page[cls];
+    uint32_t i = t->cur_idx[cls];
     for (;;) {
-      if (!p) { p = new_small_page(cls); i = 0; }
+      if (!p) { p = claim_page(cls); i = 0; }
       i = find_free(p, i);
       if (i < p->nobjs) break;
-      p = p->next;
-      i = 0;
+      p = NULL;                                 /* full: stays owned until the next collection */
     }
     p->alloc_bits[i >> 6] |= (uint64_t)1 << (i & 63);
-    cur_page[cls] = p;
-    cur_idx[cls] = i + 1;
+    t->cur_page[cls] = p;
+    t->cur_idx[cls] = i + 1;
     void *o = p->objs + (size_t)i * p->objsize;
     memset(o, 0, p->objsize);
-    bytes_since_gc += p->objsize;
     return o;
   }
+  pthread_mutex_lock(&heap_lock);
   size_t total = HDR_SIZE + ((n + 15) & ~(size_t)15);
   char *base;
   if (posix_memalign((void **)&base, PAGE_SIZE, total)) oom();
@@ -221,6 +390,7 @@ void *rt_alloc(size_t n) {
   register_block(p, base, total);
   memset(p->objs, 0, total - HDR_SIZE);
   bytes_since_gc += total;
+  pthread_mutex_unlock(&heap_lock);
   return p->objs;
 }
 
@@ -262,11 +432,14 @@ static void drain(void) {
   }
 }
 
+static void scan_between(char *a, char *b) {
+  if (!a || !b) return;
+  if (a < b) scan_range(a, b); else scan_range(b, a);
+}
+
 static void __attribute__((noinline)) scan_stack(void) {
   volatile char here = 0;
-  char *top = (char *)&here;
-  if (top < stack_bottom) scan_range(top, stack_bottom);
-  else scan_range(stack_bottom, top);
+  scan_between((char *)&here, rt_self->stack_bottom);
 }
 
 /* --------------------------------------------------------------- sweep */
@@ -283,9 +456,11 @@ static void sweep(void) {
       }
       heap_live += live * p->objsize;
     }
-    cur_page[c] = small_pages[c];
-    cur_idx[c] = 0;
+    scan_cur[c] = small_pages[c];
+    for (Page *p = small_pages[c]; p; p = p->next) p->owner = NULL;
   }
+  for (rt_thread *t = threads; t; t = t->next)
+    for (int c = 0; c < NCLASSES; c++) { t->cur_page[c] = NULL; t->cur_idx[c] = 0; }
   Page **pp = &large_list;
   while (*pp) {
     Page *p = *pp;
@@ -304,19 +479,67 @@ static void sweep(void) {
 
 static double gc_total_ms;
 static int gc_count;
-#include <time.h>
 static double now_ms(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
 }
 
-void rt_gc_collect(void) {
+/* Claims every other thread: returns once each is parked at a safepoint,
+   blocked (now BLOCKED_GC) or idle (now IDLE_GC). With the world lock held. */
+static void stop_world(rt_thread *self) {
+  for (;;) {
+    bool all = true;
+    for (rt_thread *t = threads; t; t = t->next) {
+      if (t == self) continue;
+      int s = __atomic_load_n(&t->state, __ATOMIC_SEQ_CST);
+      if (s == RT_BLOCKED || s == RT_IDLE) {
+        int want = s == RT_BLOCKED ? RT_BLOCKED_GC : RT_IDLE_GC;
+        if (!__atomic_compare_exchange_n(&t->state, &s, want, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+          all = false;                          /* it just left: look again */
+      } else if (s == RT_RUNNING) {
+        all = false;
+      }
+    }
+    if (all) return;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += 100000;                       /* blocking regions don't signal: poll */
+    if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+    pthread_cond_timedwait(&world_cv, &world, &ts);
+  }
+}
+
+static void restart_world(void) {
+  for (rt_thread *t = threads; t; t = t->next) {
+    int s = __atomic_load_n(&t->state, __ATOMIC_SEQ_CST);
+    if (s == RT_BLOCKED_GC) __atomic_store_n(&t->state, RT_BLOCKED, __ATOMIC_SEQ_CST);
+    else if (s == RT_IDLE_GC) __atomic_store_n(&t->state, RT_IDLE, __ATOMIC_SEQ_CST);
+  }
+  rt_gc_requested = 0;
+  pthread_cond_broadcast(&world_cv);
+}
+
+void __attribute__((noinline)) rt_gc_collect(void) {
+  rt_thread *self = rt_self;
+  pthread_mutex_lock(&world);
+  if (rt_gc_requested) {                        /* another thread is collecting */
+    pthread_mutex_unlock(&world);
+    rt_safepoint();
+    return;
+  }
+  rt_gc_requested = 1;
+  stop_world(self);
   double t0 = now_ms();
   jmp_buf regs;
   _setjmp(regs);                         /* spill callee-saved registers */
   scan_range(&regs, (char *)&regs + sizeof(regs));
   scan_stack();
+  for (rt_thread *t = threads; t; t = t->next) {
+    scan_range(t, (char *)t + sizeof(rt_thread));          /* incl. saved registers */
+    if (t != self && (t->state == RT_PARKED || t->state == RT_BLOCKED_GC))
+      scan_between(t->stack_top, t->stack_bottom);
+  }
   for (size_t i = 0; i < nroots; i++) scan_range(roots[i].start, (char *)roots[i].start + roots[i].n);
   drain();
   sweep();
@@ -329,6 +552,8 @@ void rt_gc_collect(void) {
   if (getenv("CCLJ_GC_VERBOSE"))
     fprintf(stderr, "[gc #%d] %.2fms (total %.1fms) live=%zuK heap=%zuK next=%zuK\n", gc_count, dt, gc_total_ms,
             heap_live >> 10, total_heap >> 10, gc_threshold >> 10);
+  restart_world();
+  pthread_mutex_unlock(&world);
 }
 
 size_t rt_gc_heap_bytes(void) { return total_heap; }

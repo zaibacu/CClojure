@@ -54,7 +54,7 @@ will not compile, and a few behaviours differ.
 | --- | --- | --- |
 | Language | All of Clojure: protocols, `deftype`, BigInt, sorted collections | A subset: ~300 core functions, no protocols, `deftype` or BigInt (see [Not supported](#not-supported)) |
 | Libraries | Most of the Clojure and Java ecosystem, with some configuration | Your own Clojure code, plus C libraries |
-| Threads | Real JVM threads: futures, agents, core.async | Single-threaded |
+| Threads | Real JVM threads: futures, agents, refs, core.async | Real POSIX threads: futures, promises, `pmap`, agents, `locking`, refs (with a global transaction lock); no core.async |
 | Binary size | Tens of MB | 70–100 KB for small programs |
 | Build time | 30 s to minutes, several GB of RAM | Seconds |
 | Startup | Milliseconds | About 1 ms |
@@ -67,7 +67,7 @@ will not compile, and a few behaviours differ.
 The GraalVM figures are typical published ones, not measured here; the
 cclojure figures are measured.
 
-Use native-image for real applications that need libraries, threads, or
+Use native-image for real applications that need libraries, core.async, or
 exact JVM behaviour. Use cclojure for small, fast-building tools, for
 Clojure logic embedded in C or C++ code, for code that mostly talks to C
 APIs, and for targets where only a C compiler is available.
@@ -241,14 +241,12 @@ calls a C function pointer of that type:
   frames. The trampoline returns 0 to C, and the exception is rethrown when
   the C function that called back returns to Clojure. The first exception
   wins.
-- **Threads**: in a program, callbacks must arrive on the thread that called
-  into C, as with `qsort`, tree walkers and event loops run in place.
-  Calling one from another thread stops the program with an error message,
-  since the runtime is single-threaded. In a library (`cclj lib`), a
-  callback is an entry point like the exported functions. The host may call
-  it any time, from any thread, and it runs under the library's lock. An
-  exception there has no Clojure caller, so it is printed to stderr and the
-  callback returns 0.
+- **Threads**: C may call a callback from any thread. On the thread that
+  called into C (`qsort`, tree walkers, event loops run in place) it runs as
+  described above. A thread C started joins the runtime on its first call
+  and stays registered until it exits. Such a call has no Clojure caller, so
+  an exception there is printed to stderr and the callback returns 0. It
+  also starts with no dynamic bindings.
 - **Libraries**: exported functions also take and return `^pointer`, so a
   library can hand Clojure functions to its host as plain C function
   pointers and call the host's own (`tests/libs/events`).
@@ -306,10 +304,12 @@ char *mathlib_version(void);
   `clojure.lang.ExceptionInfo: negative {:x -1}`. After a call that returns
   normally, `<prefix>_last_error()` returns NULL. The error is kept per
   thread.
-- **Threads**: any thread may call the library, but calls are serialized,
-  because the runtime is single-threaded. Clojure values never leave the
-  library, so the host holds no references the garbage collector would need
-  to know about.
+- **Threads**: any thread may call the library, and calls run in parallel.
+  A host thread joins the runtime on its first call and leaves when it
+  exits. Clojure values never leave the library, so the host holds no
+  references the garbage collector would need to know about. The first call
+  initializes the library; calls made meanwhile from other threads wait
+  for it.
 - **Stack**: calls run on the calling thread's stack. A program gets a 512 MB
   stack, but a library call does not, so deep recursion needs a thread with a
   large stack.
@@ -329,10 +329,55 @@ Runtime environment variables:
 | variable | effect |
 | --- | --- |
 | `CCLJ_STACK_MB` | stack size of the program thread (default 512) |
+| `CCLJ_THREAD_STACK_MB` | stack size of threads made by `future`, `Thread.`, agents (default 64) |
 | `CCLJ_GC_THRESHOLD_MB` | allocation between collections at startup (default 32) |
 | `CCLJ_GC_VERBOSE` | log every collection to stderr |
 | `CCLJ_NO_GC` | disable the collector |
 | `CCLJ_GC_STRESS` | collect every n allocations (for testing the collector) |
+
+## Threads
+
+Clojure code runs on real POSIX threads, in parallel:
+
+```clojure
+(def counter (atom 0))
+(run! deref (for [_ (range 8)] (future (dotimes [_ 1000] (swap! counter inc)))))
+@counter                                         ;; => 8000
+(pmap slow-fn inputs)                            ;; f runs on several cores
+(def p (promise)) (future (deliver p :done)) @p  ;; => :done
+(deref (future (Thread/sleep 1000)) 10 :timeout) ;; => :timeout
+(locking lock (swap! log conj x))
+(dosync (alter from - 5) (alter to + 5))
+(send agent + 1) (await agent)
+(doto (Thread. #(println "hi")) (.start) (.join))
+```
+
+- **Supported**: `future`, `future-call`, `deref` with a timeout,
+  `realized?`, `future-done?`, `future-cancel`, `promise`/`deliver`, `pmap`,
+  `pcalls`, `pvalues`, `locking`, atoms (`swap!` retries with
+  compare-and-set, as on the JVM), agents (`send`, `send-off`, `await`,
+  `agent-error`, `restart-agent`), refs (`dosync`, `ref-set`, `alter`,
+  `commute`, `ensure`), `java.lang.Thread` (`Thread.`, `.start`, `.join`,
+  `.isAlive`, `.setDaemon`, `.getName`, `Thread/currentThread`), and
+  `(.availableProcessors (Runtime/getRuntime))`.
+- **Dynamic vars** (`^:dynamic`) have thread-local bindings, as in Clojure.
+  `binding` binds them in the current thread only. `future`, agent
+  actions and `bound-fn` carry the bindings of the thread that created
+  them. A plain `Thread` starts with none. `set!` changes the current
+  thread's binding, and throws outside `binding`. `with-redefs` and
+  `alter-var-root` change the root, which all threads see. `binding` a
+  var that is not dynamic is a compile error.
+- **Lazy sequences and delays** are computed once even when several threads
+  force them at the same time. The others wait for the result.
+- **Garbage collection** stops all threads. Each thread allocates from its
+  own pages without locking. Generated code checks for a pending collection
+  at every function entry and `recur`. A thread that is sleeping, waiting
+  (`deref`, `await`, a lock) or inside a C function does not hold a
+  collection up: it saves its registers and is scanned where it stopped.
+- **C calls** made with `c/defn` run outside the runtime, so other threads
+  keep running and collecting while one blocks in C. Functions with a
+  `^value` parameter or result are the exception, since they may use the
+  runtime.
 
 ## What is supported
 
@@ -346,12 +391,14 @@ Runtime environment variables:
   `condp`, `->`, `->>`, `as->`, `some->`, `cond->`, `if-let`, `when-let`,
   `doseq`, `for` (including `:let`, `:when` and `:while`), `dotimes`, `while`,
   `lazy-seq`, `delay`, `with-out-str`, `time`, `assert`, `binding`,
-  `with-redefs`, `defmulti`/`defmethod` and a map-based `defrecord`.
+  `with-redefs`, `locking`, `future`, `dosync`, `bound-fn`,
+  `defmulti`/`defmethod` and a map-based `defrecord`.
 - Data: 63-bit integers (fixnums) with boxed 64-bit overflow, and
   `ArithmeticException` on overflow just like Clojure; doubles; ratios;
   strings (UTF-8); characters; keywords; symbols; lists; vectors; hash maps
   (small array maps keep insertion order, larger ones are a HAMT); hash sets;
-  lazy sequences; atoms; volatiles; delays; transducers.
+  lazy sequences; atoms; volatiles; delays; transducers; futures, promises,
+  agents and refs (see [Threads](#threads)).
 - About 300 `clojure.core` functions, plus `clojure.string`, `clojure.set` and
   `clojure.walk`. Regular expressions are translated to POSIX extended
   regexes (`\d`, `\s`, `\w`, classes, groups, `(?:)`).
@@ -368,7 +415,7 @@ punctuation). The test suite checks this.
 
 - `deftype`, `defprotocol`, `reify`, `extend-type`, and general Java interop
   (C interop is the native equivalent; see "Calling C").
-- Threads and the STM (`future`, `agent`, `ref`, `pmap`).
+- core.async, executors and the rest of `java.util.concurrent`.
 - `eval` and `read-string` at runtime.
 - BigInt/BigDecimal (`1N`, `1M`); integer overflow throws instead.
 - Sorted collections (`sorted-map`, `sorted-set`).
@@ -386,8 +433,19 @@ Behavioural differences from the JVM:
   order.
 - `count` and `subs` on strings work on Unicode code points; Java uses UTF-16
   units, so results differ only for characters outside the BMP.
-- `binding` is a global assignment restored on exit, which is equivalent for
-  single-threaded programs.
+- Thread-local bindings are keyed by the var's name: `get-thread-bindings`
+  returns a map of symbols, and `with-bindings` takes such a map (not one
+  keyed by `#'vars`).
+- Transactions (`dosync`) never retry: they run one at a time under a global
+  lock, so `commute` is the same as `alter`. Refs are consistent, but
+  transactions do not run in parallel.
+- Agents run their actions on a thread started for the purpose, not a pool;
+  `await-for` ignores its timeout, `agent` takes no options and
+  `future-cancel` does not interrupt the thread, it only drops its result.
+- Futures and agent threads do not keep the program alive: it ends when its
+  top-level forms are done, after waiting for every started non-daemon
+  `Thread`, as the JVM does. (On the JVM, idle future and agent threads
+  delay exit by up to a minute unless the program calls `shutdown-agents`.)
 
 ## How it works
 
@@ -405,7 +463,7 @@ source ──read──▶ forms ──macroexpand──▶ ──analyze──�
 | `src/cclojure/emit.clj` | AST → C, one module (and header) per namespace |
 | `src/cclojure/prims.clj` | the core functions implemented in C, with their arities |
 | `resources/cclojure/prelude.clj` | the rest of `clojure.core` (and `clojure.set`, `clojure.walk`, ...), written in Clojure; compiled into `clojure_core.c`/`.h` etc. |
-| `resources/cclojure/runtime/` | the C runtime: `cclj.h`, `gc.c`, `core.c`, `coll.c`, `str.c`, `ffi.c` (C interop) |
+| `resources/cclojure/runtime/` | the C runtime: `cclj.h`, `gc.c` (collector, thread registry), `core.c`, `coll.c`, `str.c`, `ffi.c` (C interop), `thread.c` (futures, agents, refs, bindings) |
 
 Key design points:
 
@@ -429,7 +487,8 @@ Key design points:
 - **Garbage collection** is mark & sweep, conservative and non-moving. Small
   objects live in size-classed 64 KiB pages with mark and allocation bitmaps,
   so a sweep just copies bitmaps. Roots are the program stack and the
-  program's global and constant tables. Two measures keep lazy sequences from
+  program's global and constant tables, and every thread's stack and
+  registers (see [Threads](#threads)). Two measures keep lazy sequences from
   being retained by stale stack slots: callees clear their argument arrays
   (a form of locals clearing), and tail calls drop the caller's frame. A
   pipeline like `(reduce + (map f (filter p (range N))))` runs in constant
@@ -476,7 +535,7 @@ Each directory in `tests/libs` is a C library and a C host program
 (`host.c`) that uses it. Each library is built both static and shared, and
 the host's output must match `expected.out`. `tests/libs/counter` covers
 every C type, errors, state across calls, and 4 host threads allocating
-heavily through the library.
+heavily through the library, in parallel.
 
 ## Performance
 
@@ -485,10 +544,30 @@ warm-up within the same run:
 
 | benchmark | native | JVM |
 | --- | --- | --- |
-| `(fib 30)` | 4 ms | 12 ms |
-| `(reduce + (map sq (filter odd? (range 3e6))))` | ~165 ms | ~50 ms |
-| `(frequencies (map #(mod % 1000) (range 1e6)))` | ~130 ms | ~50 ms |
+| `(fib 30)` | 5 ms | 12 ms |
+| `(reduce + (map sq (filter odd? (range 3e6))))` | ~180 ms | ~50 ms |
+| `(frequencies (map #(mod % 1000) (range 1e6)))` | ~150 ms | ~50 ms |
 
-Startup takes a few milliseconds. Lazy-sequence-heavy code is slower than on
+Thread support costs about 10% here: per-thread state is reached through
+thread-local storage, and functions check for a pending collection on
+entry. Startup takes a few milliseconds. Lazy-sequence-heavy code is slower than on
 the JVM, because Clojure uses chunked sequences there and this compiler does
 not yet.
+
+## License
+
+cclojure is released under the MIT license (see [LICENSE](LICENSE)), except
+for `resources/cclojure/prelude.clj`.
+
+The prelude, the part of `clojure.core` written in Clojure, contains code
+adapted from [Clojure](https://github.com/clojure/clojure), Copyright (c)
+Rich Hickey. It is distributed under the
+[Eclipse Public License 1.0](https://opensource.org/license/epl-1-0/), as
+Clojure is.
+
+Programs and libraries built with cclojure contain the C runtime
+(`resources/cclojure/runtime/`, MIT) and the compiled prelude (EPL 1.0).
+If you distribute binaries, keep the MIT copyright notice with them (in
+documentation is enough) and follow the EPL's terms for the prelude: say
+that this part is under the EPL, and tell recipients where its source code
+is available.

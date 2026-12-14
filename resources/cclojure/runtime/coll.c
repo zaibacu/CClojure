@@ -1,5 +1,6 @@
 /* coll.c - sequences, lists, vectors, maps, sets, lazy seqs, atoms. */
 #include "cclj.h"
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -37,9 +38,12 @@ static V empty_vector(void) { return vec_make(vbuf_new(4), 0); }
 static V vec_conj(V vv, V x) {
   Vector *v = (Vector *)vv;
   VBuf *b = v->buf;
-  if (v->count == b->fill && b->fill < b->cap) {
-    b->items[b->fill++] = x;
-    return vec_make(b, v->count + 1);
+  int64_t n = v->count;
+  /* claim the slot after our last item, unless another version did */
+  if (n < b->cap && __atomic_load_n(&b->fill, __ATOMIC_RELAXED) == n &&
+      __atomic_compare_exchange_n(&b->fill, &n, n + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+    b->items[n] = x;
+    return vec_make(b, n + 1);
   }
   VBuf *nb = vbuf_new(v->count < 4 ? 8 : v->count * 2);
   memcpy(nb->items, b->items, sizeof(V) * (size_t)v->count);
@@ -91,20 +95,86 @@ V rt_cons(V x, V coll) {
 
 /* ---------------------------------------------------------------- lazy */
 
+/* A lazy seq or delay is computed once: the first thread to claim it
+   (NEW -> BUSY) computes it, others wait. If the computation throws,
+   rt_throw puts it back to NEW (rt_release_realizing), so a later access
+   tries again. */
+static pthread_mutex_t lazy_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t lazy_cv = PTHREAD_COND_INITIALIZER;
+static int lazy_waiters;
+
+static void lazy_wake(void) {
+  if (__atomic_load_n(&lazy_waiters, __ATOMIC_SEQ_CST) == 0) return;
+  pthread_mutex_lock(&lazy_mu);
+  pthread_cond_broadcast(&lazy_cv);
+  pthread_mutex_unlock(&lazy_mu);
+}
+
+static void lazy_wait(Lazy *l) {
+  rt_blocking_enter();
+  pthread_mutex_lock(&lazy_mu);
+  __atomic_fetch_add(&lazy_waiters, 1, __ATOMIC_SEQ_CST);
+  while (__atomic_load_n(&l->realized, __ATOMIC_SEQ_CST) == LAZY_BUSY) pthread_cond_wait(&lazy_cv, &lazy_mu);
+  __atomic_fetch_sub(&lazy_waiters, 1, __ATOMIC_SEQ_CST);
+  pthread_mutex_unlock(&lazy_mu);
+  rt_blocking_leave();
+}
+
+static bool realizing_here(Lazy *l) {
+  rt_thread *t = rt_self;
+  for (int i = 0; i < t->nrealizing; i++) if (t->realizing[i] == l) return true;
+  return false;
+}
+
+void rt_release_realizing(int depth) {
+  rt_thread *t = rt_self;
+  bool any = false;
+  while (t->nrealizing > depth) {
+    Lazy *l = t->realizing[--t->nrealizing];
+    __atomic_store_n(&l->realized, LAZY_NEW, __ATOMIC_SEQ_CST);
+    any = true;
+  }
+  if (any) lazy_wake();
+}
+
+static V realize(Lazy *l, bool seq) {
+  for (;;) {
+    int64_t s = __atomic_load_n(&l->realized, __ATOMIC_ACQUIRE);
+    if (s == LAZY_DONE) return l->val;
+    if (s == LAZY_NEW) {
+      int64_t expect = LAZY_NEW;
+      if (!__atomic_compare_exchange_n(&l->realized, &expect, LAZY_BUSY, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        continue;
+      rt_thread *t = rt_self;
+      if (t->nrealizing == t->realizing_cap) {
+        t->realizing_cap = t->realizing_cap ? t->realizing_cap * 2 : 64;
+        t->realizing = realloc(t->realizing, sizeof(Lazy *) * (size_t)t->realizing_cap);
+        if (!t->realizing) abort();
+      }
+      t->realizing[t->nrealizing++] = l;
+      V v = rt_call(l->fn, 0, NULL);
+      if (seq) v = rt_seq(v);
+      l->val = v;
+      l->fn = NIL;
+      t->nrealizing--;
+      __atomic_store_n(&l->realized, LAZY_DONE, __ATOMIC_SEQ_CST);
+      lazy_wake();
+      return v;
+    }
+    if (realizing_here(l)) {            /* asked for itself while computing */
+      V v = rt_call(l->fn, 0, NULL);
+      return seq ? rt_seq(v) : v;
+    }
+    lazy_wait(l);
+  }
+}
+
 V rt_make_lazy(V fn) {
   Lazy *l = NEW(Lazy, T_LAZY);
   l->fn = fn;
   return (V)l;
 }
-static V lazy_sval(V lv) {
-  Lazy *l = (Lazy *)lv;
-  if (!l->realized) {
-    V v = rt_call(l->fn, 0, NULL);
-    v = rt_seq(v);
-    l->val = v; l->fn = NIL; l->realized = 1;
-  }
-  return l->val;
-}
+static V lazy_sval(V lv) { return realize((Lazy *)lv, true); }
 V rt_make_delay(V fn) {
   Lazy *l = NEW(Lazy, T_DELAY);
   l->fn = fn;
@@ -112,16 +182,12 @@ V rt_make_delay(V fn) {
 }
 V rt_force(V d) {
   if (rt_type(d) != T_DELAY) return d;
-  Lazy *l = (Lazy *)d;
-  if (!l->realized) {
-    V v = rt_call(l->fn, 0, NULL);
-    l->val = v; l->fn = NIL; l->realized = 1;
-  }
-  return l->val;
+  return realize((Lazy *)d, false);
 }
 V rt_realized_p(V d) {
   int t = rt_type(d);
-  if (t == T_LAZY || t == T_DELAY) return BOOL(((Lazy *)d)->realized);
+  if (t == T_LAZY || t == T_DELAY) return BOOL(__atomic_load_n(&((Lazy *)d)->realized, __ATOMIC_ACQUIRE) == LAZY_DONE);
+  if (t == T_FUTURE) return BOOL(rt_future_realized(d));
   return TRUE_V;
 }
 
@@ -865,7 +931,7 @@ V rt_alength(V a) { return FIX(as_array(a)->n); }
 
 /* ---------------------------------------------------------------- sort */
 
-static V sort_cmp;
+#define sort_cmp (rt_self->sort_cmp)
 static void merge_sort(V *a, V *tmp, int64_t n) {
   if (n < 2) return;
   if (n <= 12) {
@@ -968,54 +1034,68 @@ static Atom *as_atom(V a) {
   if (t != T_ATOM && t != T_VOLATILE) bad_type("atom operation", a);
   return (Atom *)a;
 }
+static inline V atom_get(Atom *a) { return __atomic_load_n(&a->val, __ATOMIC_ACQUIRE); }
+static inline bool atom_cas(Atom *a, V old, V nv) {
+  return __atomic_compare_exchange_n(&a->val, &old, nv, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+V rt_agent_deref(V a);
 static void validate(Atom *a, V v) {
   if (a->validator && !TRUTHY(rt_call(a->validator, 1, &v)))
     rt_error("java.lang.IllegalStateException", "Invalid reference state");
 }
 V rt_deref(V r) {
   switch (rt_type(r)) {
-  case T_ATOM: case T_VOLATILE: return ((Atom *)r)->val;
+  case T_ATOM: case T_VOLATILE: case T_REF: return atom_get((Atom *)r);
   case T_DELAY: return rt_force(r);
+  case T_FUTURE: return rt_deref_future(r);
+  case T_AGENT: return rt_agent_deref(r);
   case T_REDUCED: return ((Reduced *)r)->val;
   }
   bad_type("deref", r);
 }
-V rt_reset(V a, V v) { Atom *at = as_atom(a); validate(at, v); at->val = v; return v; }
+V rt_reset(V a, V v) { Atom *at = as_atom(a); validate(at, v); __atomic_store_n(&at->val, v, __ATOMIC_SEQ_CST); return v; }
 V rt_vreset(V a, V v) { as_atom(a)->val = v; return v; }
 V rt_reset_vals(V a, V v) {
   Atom *at = as_atom(a);
-  V old = at->val;
   validate(at, v);
-  at->val = v;
+  V old = __atomic_exchange_n(&at->val, v, __ATOMIC_SEQ_CST);
   return rt_map_entry(old, v);
 }
-static V swap_compute(int n, V *a) {
+/* (f old args...) */
+static V swap_compute(int n, V *a, V old) {
   Atom *at = as_atom(a[0]);
   V *args = rt_alloc(sizeof(V) * (size_t)(n - 1));
-  args[0] = at->val;
+  args[0] = old;
   for (int i = 2; i < n; i++) args[i - 1] = a[i];
   V nv = rt_call(a[1], n - 1, args);
   validate(at, nv);
   return nv;
 }
+/* swap! retries until no other thread changed the atom meanwhile, so f may
+   run more than once (as in Clojure). */
 V rt_swap_n(int n, V *a) {
   if (n < 2) rt_error("clojure.lang.ArityException", "Wrong number of args (%d) passed to: clojure.core/swap!", n);
-  V nv = swap_compute(n, a);
-  ((Atom *)a[0])->val = nv;
-  return nv;
+  Atom *at = as_atom(a[0]);
+  for (;;) {
+    V old = atom_get(at);
+    V nv = swap_compute(n, a, old);
+    if (at->h.tag == T_VOLATILE) { at->val = nv; return nv; }
+    if (atom_cas(at, old, nv)) return nv;
+  }
 }
 V rt_swap_vals_n(int n, V *a) {
   if (n < 2) rt_error("clojure.lang.ArityException", "Wrong number of args (%d) passed to: clojure.core/swap-vals!", n);
-  V old = as_atom(a[0])->val;
-  V nv = swap_compute(n, a);
-  ((Atom *)a[0])->val = nv;
-  return rt_map_entry(old, nv);
+  Atom *at = as_atom(a[0]);
+  for (;;) {
+    V old = atom_get(at);
+    V nv = swap_compute(n, a, old);
+    if (atom_cas(at, old, nv)) return rt_map_entry(old, nv);
+  }
 }
 V rt_cas(V a, V old, V nv) {
   Atom *at = as_atom(a);
-  if (at->val != old) return FALSE_V;
+  if (atom_get(at) != old) return FALSE_V;
   validate(at, nv);
-  at->val = nv;
-  return TRUE_V;
+  return BOOL(atom_cas(at, old, nv));
 }
 V rt_set_validator(V a, V f) { as_atom(a)->validator = f; return NIL; }

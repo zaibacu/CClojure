@@ -34,6 +34,9 @@ enum {
   T_FN, T_ATOM, T_VOLATILE, T_EXC, T_REGEX, T_REDUCED,
   T_ARRAY,     /* raw GC-scanned array of V */
   T_POINTER,   /* C pointer (cclojure.c) */
+  T_FUTURE,    /* future, promise or Thread (thread.c) */
+  T_AGENT,
+  T_REF,       /* STM ref (an Atom) */
   T_NTYPES
 };
 
@@ -68,7 +71,10 @@ typedef struct { Obj h; uint32_t cp; } Char;
 typedef struct { Obj h; int64_t len; int64_t ncp; char data[]; } Str;   /* ncp<0: unknown */
 typedef struct { Obj h; V ns; V name; } Named;                          /* keyword / symbol */
 typedef struct { Obj h; V first; V rest; int64_t count; } Cons;
-typedef struct { Obj h; V fn; V val; int64_t realized; } Lazy;           /* lazy-seq, delay */
+/* lazy-seq, delay. realized: LAZY_NEW, LAZY_BUSY (a thread is computing it;
+   others wait) or LAZY_DONE. */
+typedef struct { Obj h; V fn; V val; int64_t realized; } Lazy;
+enum { LAZY_NEW = 0, LAZY_DONE = 1, LAZY_BUSY = 2 };
 typedef struct { Obj h; int64_t cap; int64_t fill; V items[]; } VBuf;
 typedef struct { Obj h; int64_t count; VBuf *buf; } Vector;
 typedef struct { Obj h; V vec; int64_t i; } VSeq;
@@ -84,6 +90,7 @@ typedef struct { Obj h; V msg; V data; V cause; const char *cls; } Exc;
 typedef struct { Obj h; V src; regex_t re; int ngroups; } Regex;
 typedef struct { Obj h; V val; } Reduced;
 typedef struct { Obj h; int64_t n; V items[]; } Array;
+typedef struct { char *data; size_t len, cap; } Buf;
 
 /* ------------------------------------------------------------------ */
 /* Memory                                                              */
@@ -137,12 +144,9 @@ typedef struct CallbackTable {
 V rt_c_callback(CallbackTable *t, V f);
 V rt_c_release(V p);
 void rt_c_invoke(CallbackTable *t, int slot, void (*call)(V f, void *frame), void *frame);
-/* An exception thrown by a callback is kept here until the C function that
-   called back returns to Clojure code, which rethrows it. */
-extern V rt_c_pending;
+/* An exception thrown by a callback is kept in rt_c_pending until the C
+   function that called back returns to Clojure code, which rethrows it. */
 void rt_c_rethrow(void) __attribute__((noreturn));
-bool rt_on_owner_thread(void);
-bool rt_is_library(void);
 
 /* Embedding: entry points of a Clojure library called from C (see core.c). */
 bool rt_lib_call(void (*fn)(void *), void *arg, void (*init)(void));
@@ -154,13 +158,97 @@ int rt_main(int argc, char **argv, void (*program)(void));
 void rt_exit(int code) __attribute__((noreturn));
 extern V rt_command_line_args;
 
-typedef struct rt_handler { jmp_buf jb; struct rt_handler *prev; int out_depth; } rt_handler;
-extern rt_handler *rt_handlers;
-extern V rt_exc;
+typedef struct rt_handler { jmp_buf jb; struct rt_handler *prev; int out_depth; int realizing; } rt_handler;
+
+/* ------------------------------------------------------------------ */
+/* Threads (gc.c, thread.c)                                            */
+/* ------------------------------------------------------------------ */
+#define RT_MAXARGS 64
+#define RT_MAX_OUT 64
+#define RT_NCLASSES 32
+
+/* Everything the runtime keeps per thread. The collector scans the whole
+   struct conservatively, so any V stored here is a root. */
+typedef struct rt_thread {
+  /* Arguments of calls made by generated code. A callee copies its arguments
+   * out (and clears them) before doing anything else, so the buffer can be
+   * reused by the next call; calls in tail position then hold no pointers
+   * into the caller's frame and the C compiler can turn them into real tail
+   * calls. */
+  V argbuf[RT_MAXARGS];
+  rt_handler *handlers;
+  V exc;                  /* the exception being thrown */
+  V c_pending;            /* thrown by a callback, rethrown when C returns */
+  V bindings;             /* dynamic bindings: map of var symbol -> value */
+  V binding_stack;        /* list of enclosing bindings maps */
+  V sort_cmp;
+  V current;              /* the Thread/future object running here, or nil */
+  V start;                /* what a new thread runs (until it starts) */
+  int out_depth;          /* with-out-str */
+  Buf out_stack[RT_MAX_OUT];
+  int tx_depth;           /* dosync nesting */
+  int lib_depth;          /* library API call nesting */
+  Lazy **realizing;       /* lazy seqs/delays this thread is computing */
+  int nrealizing, realizing_cap;
+  unsigned short rand_state[3];
+  /* collector */
+  void *cur_page[RT_NCLASSES];
+  uint32_t cur_idx[RT_NCLASSES];
+  long allocs_until_gc;
+  char *stack_bottom, *stack_top;
+  size_t stack_size;      /* if known: for reporting stack overflows */
+  jmp_buf regs;
+  int state;              /* RT_RUNNING, ... */
+  int id;
+  void *altstack;
+  struct rt_thread *next, *prev;
+} rt_thread;
+
+/* thread states: running Clojure code; in a blocking region; attached but
+   outside Clojure code; stopped at a safepoint; the last two while a
+   collection runs */
+enum { RT_RUNNING, RT_BLOCKED, RT_IDLE, RT_PARKED, RT_BLOCKED_GC, RT_IDLE_GC };
+
+extern __thread rt_thread *rt_self;
+#define rt_argbuf (rt_self->argbuf)
+#define rt_handlers (rt_self->handlers)
+#define rt_exc (rt_self->exc)
+#define rt_c_pending (rt_self->c_pending)
+#define rt_out_depth (rt_self->out_depth)
+
+/* Stop-the-world collection: a thread that wants to collect sets
+   rt_gc_requested and waits until every other thread is stopped at a
+   safepoint (generated code polls at function entry and loop back edges,
+   the allocator on every allocation) or inside a blocking region. */
+extern volatile int rt_gc_requested;
+void rt_safepoint(void);
+#define RT_POLL() do { if (__builtin_expect(rt_gc_requested, 0)) rt_safepoint(); } while (0)
+
+/* A blocking region (a C call, a sleep, waiting for a lock or a future)
+   must not touch the heap: the collector may run meanwhile. */
+void rt_blocking_enter(void);
+void rt_blocking_leave(void);
+/* Keeps v alive (in a register or on the stack) up to this point. */
+#define RT_KEEP(v) __asm__ volatile("" :: "r"(v) : "memory")
+
+rt_thread *rt_thread_attach(void *stack_bottom);   /* make this thread a mutator */
+/* A C thread entering Clojure code (library call, callback): attaches it
+   (until the thread exits) or resumes it; rt_foreign_leave makes it idle. */
+void rt_foreign_enter(void *stack_bottom);
+void rt_foreign_leave(void);
+void rt_release_realizing(int depth);              /* on unwinding (coll.c) */
+void rt_thread_detach(void);
+rt_thread *rt_thread_prepare(V start);             /* for a thread about to be created */
+void rt_thread_discard(rt_thread *t);              /* ... whose creation failed */
+void rt_install_altstack(rt_thread *t);
+void rt_thread_begin(rt_thread *t, void *stack_bottom);
+void rt_thread_idle(void);                         /* attached, but outside Clojure code */
+void rt_thread_resume(void *stack_bottom);
+
 #define RT_SETJMP(b) _setjmp(b)
 static inline void rt_push_handler(rt_handler *h) {
-  extern int rt_out_depth;
-  h->prev = rt_handlers; h->out_depth = rt_out_depth; rt_handlers = h;
+  rt_thread *t = rt_self;
+  h->prev = t->handlers; h->out_depth = t->out_depth; h->realizing = t->nrealizing; t->handlers = h;
 }
 static inline void rt_pop_handler(rt_handler *h) { rt_handlers = h->prev; }
 void rt_throw(V e) __attribute__((noreturn));
@@ -186,12 +274,6 @@ static inline V rt_call(V f, int argc, V *argv) {
 void rt_arity_error(V f, int argc) __attribute__((noreturn));
 V rt_list_from_array(int n, V *items);
 
-/* Arguments of calls made by generated code. A callee copies its arguments
- * out (and clears them) before doing anything else, so the buffer can be
- * reused by the next call; calls in tail position then hold no pointers into
- * the caller's frame and the C compiler can turn them into real tail calls. */
-#define RT_MAXARGS 64
-extern V rt_argbuf[RT_MAXARGS];
 V rt_apply_n(int argc, V *argv);
 
 /* ------------------------------------------------------------------ */
@@ -457,7 +539,6 @@ V rt_set_validator(V a, V f);
 /* ------------------------------------------------------------------ */
 /* Printing / IO                                                       */
 /* ------------------------------------------------------------------ */
-typedef struct { char *data; size_t len, cap; } Buf;
 void buf_put(Buf *b, const char *s, size_t n);
 void buf_puts(Buf *b, const char *s);
 void buf_putc(Buf *b, char c);
@@ -485,6 +566,52 @@ V rt_system_exit(V code);
 V rt_getenv(V name);
 V rt_sleep(V ms);
 V rt_command_line(void);
-extern int rt_out_depth;
+
+/* ------------------------------------------------------------------ */
+/* Concurrency (thread.c)                                              */
+/* ------------------------------------------------------------------ */
+V rt_future_call(V f);
+V rt_promise(void);
+V rt_deliver(V p, V v);
+V rt_deref_timeout(V r, V ms, V timeout_val);
+V rt_future_p(V v);
+V rt_future_done_p(V f);
+V rt_future_cancel(V f);
+V rt_future_cancelled_p(V f);
+V rt_thread_new(V f);
+V rt_thread_start(V t);
+V rt_thread_join1(V t);
+V rt_thread_join2(V t, V ms);
+V rt_thread_alive_p(V t);
+V rt_thread_set_daemon(V t, V on);
+V rt_thread_name(V t);
+V rt_current_thread(void);
+V rt_agent(V state);
+V rt_send_n(int n, V *a);
+V rt_await_n(int n, V *agents);
+V rt_agent_error(V a);
+V rt_restart_agent(V a, V state);
+V rt_monitor_enter(V x);
+V rt_monitor_exit(V x);
+V rt_ref(V v);
+V rt_sync_call(V f);
+V rt_ref_set(V r, V v);
+V rt_alter_n(int n, V *a);
+V rt_ensure(V r);
+V rt_available_processors(void);
+V rt_push_bindings(V map);
+V rt_pop_bindings(void);
+V rt_get_thread_bindings(void);
+V rt_dyn_get_slow(V sym, V root);
+V rt_dyn_set(V sym, V v);
+/* Value of a dynamic var: its binding in this thread, else its root. */
+static inline V rt_dyn_get(V sym, V root) {
+  return rt_self->bindings == NIL ? root : rt_dyn_get_slow(sym, root);
+}
+void rt_wait_for_threads(void);      /* non-daemon threads, at program exit */
+char *rt_describe_exception(V e);    /* malloc'd "class: message" */
+V rt_deref_future(V f);
+bool rt_future_realized(V f);
+void rt_print_future(Buf *b, V v);
 
 #endif

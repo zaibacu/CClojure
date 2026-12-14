@@ -225,7 +225,10 @@
   (case (:op node)
     :const (const-expr (:val node))
     :local (:cname node)
-    :global (global-ref node)
+    :global (if (:dynamic node)
+              ;; this thread's binding, if any, else the root
+              (str "rt_dyn_get(" (const-expr (symbol (:name node))) ", " (global-ref node) ")")
+              (global-ref node))
     :prim-val (do (c-ns-ref (:c-ns (:spec node)))
                   (prim-wrapper (:sym node) (:spec node)))
     :c-expr
@@ -333,6 +336,8 @@
           tmps (mapv (fn [v] (let [t (tmp "rc")] (line "V " t " = " v ";") t)) vals)]
       (doseq [[target t] (map vector (:targets node) tmps)]
         (line target " = " t ";"))
+      ;; another thread may be waiting to collect
+      (line "RT_POLL();")
       (line "goto " (:label node) ";"))
 
     :letfn
@@ -376,6 +381,7 @@
       (line "static V " (:id node) "(V self, int argc, V *argv) {")
       (indented
        (line "(void)self; (void)argv;")
+       (line "RT_POLL();")
        (doseq [[i v] (map-indexed vector free)]
          (line "V " v " = FN_FREE(self, " i ");"))
        (when (:self node)
@@ -470,25 +476,42 @@
 (defn- c-wrapper-proto [{:keys [wrapper params]}]
   (str "V " wrapper "(" (if (empty? params) "void" (str/join ", " (map #(str "V a" %) (range (count params))))) ")"))
 
+(defn- c-decl-of [type name]
+  (let [c (:c (a/c-types type))]
+    (str c (if (str/ends-with? c "*") "" " ") name)))
+
+(defn- c-call-body
+  "Body that calls C function (or pointer) `f` with arguments a0.. converted
+  from Clojure values, and converts its result. The C function runs in a
+  blocking region (other threads may collect meanwhile), unless a parameter
+  or the result is a Clojure `value`, which C may use to call the runtime."
+  [f ret params]
+  (let [conv (map-indexed (fn [i t] (str "  " (c-decl-of t (str "c" i)) " = "
+                                         (fill (:to (a/c-types t)) (str "a" i)) ";\n"))
+                          params)
+        call (str f "(" (str/join ", " (map #(str "c" %) (range (count params)))) ")")
+        ret-c (:c (a/c-types ret))
+        void? (= "void" ret-c)
+        blocking? (not-any? #{"V"} (map (comp :c a/c-types) (cons ret params)))]
+    (str (apply str conv)
+         (when blocking? "  rt_blocking_enter();\n")
+         (if void? (str "  " call ";\n") (str "  " (c-decl-of ret "r") " = " call ";\n"))
+         (when blocking?
+           (str "  rt_blocking_leave();\n"
+                (apply str (map #(str "  RT_KEEP(a" % ");\n") (range (count params))))))
+         ;; a callback may have thrown while C ran
+         "  if (rt_c_pending) rt_c_rethrow();\n"
+         (if void? "  return NIL;\n" (str "  return " (fill (:from (a/c-types ret)) "r") ";\n")))))
+
 (defn- c-wrapper
   "Definition of the function that calls C function `c-name`, converting its
   arguments from and its result to Clojure values."
   [{:keys [c-name ret params file line] :as d}]
-  (let [args (map-indexed (fn [i t] (fill (:to (a/c-types t)) (str "a" i))) params)
-        call (str c-name "(" (str/join ", " args) ")")
-        from (:from (a/c-types ret))]
-    ;; C compiler errors (say, an undeclared function) point at the c/defn
-    (str (c-wrapper-proto d) " {\n"
-         (when (and file line) (str "#line " line " " (c-string (str file)) "\n"))
-         ;; a callback may have thrown while C ran
-         (if from
-           (str "  V r = " (fill from call) ";\n  if (rt_c_pending) rt_c_rethrow();\n  return r;\n")
-           (str "  " call ";\n  if (rt_c_pending) rt_c_rethrow();\n  return NIL;\n"))
-         "}")))
-
-(defn- c-decl-of [type name]
-  (let [c (:c (a/c-types type))]
-    (str c (if (str/ends-with? c "*") "" " ") name)))
+  ;; C compiler errors (say, an undeclared function) point at the c/defn
+  (str (c-wrapper-proto d) " {\n"
+       (when (and file line) (str "#line " line " " (c-string (str file)) "\n"))
+       (c-call-body c-name ret params)
+       "}"))
 
 (defn- c-invoker-proto [{:keys [base params]}]
   (str "V " base "__invoke(V fp" (apply str (map #(str ", V a" %) (range (count params)))) ")"))
@@ -529,11 +552,7 @@
       ;; calling a C function pointer of this type from Clojure
       [(str "V " base "__invoke(V fp" (apply str (map #(str ", V a" %) (range n))) ") {")
        (str "  " (c-decl-of ret (str "(*fn)(" cparams ")")) " = (" ret-c " (*)(" cparams "))rt_c_fn_pointer(fp);")
-       (let [call (str "fn(" (str/join ", " (map-indexed (fn [i t] (fill (:to (a/c-types t)) (str "a" i))) params)) ")")]
-         (if void?
-           (str "  " call ";\n  if (rt_c_pending) rt_c_rethrow();\n  return NIL;")
-           (str "  V r = " (fill (:from (a/c-types ret)) call) ";\n  if (rt_c_pending) rt_c_rethrow();\n  return r;")))
-       "}"]
+       (str (c-call-body "fn" ret params) "}")]
       [(str "static V " base "__fns[" slots "];")
        (str "static void *const " base "__trampolines[" slots "] = {"
             (str/join ", " (map #(str "(void *)" base "__t" %) (range slots))) "};")

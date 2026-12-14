@@ -301,7 +301,7 @@
 
 ;; ---------------------------------------------------------------- building
 
-(def runtime-files ["cclj.h" "gc.c" "core.c" "coll.c" "str.c" "ffi.c"])
+(def runtime-files ["cclj.h" "gc.c" "core.c" "coll.c" "str.c" "ffi.c" "thread.c"])
 
 (def ^:private compiler-sources
   ["cclojure/prelude.clj" "cclojure/analyzer.clj" "cclojure/emit.clj" "cclojure/compiler.clj"

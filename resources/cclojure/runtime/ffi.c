@@ -3,6 +3,7 @@
    functions of cclojure.c. */
 #include "cclj.h"
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -144,11 +145,14 @@ V rt_c_poke(V type, V p, V off, V val) {
 
 /* ------------------------------------------------------------ callbacks */
 
-V rt_c_pending;
+/* Callback slots are taken and freed under cb_lock; no allocation or
+   exception happens while it is held. */
+static pthread_mutex_t cb_lock = PTHREAD_MUTEX_INITIALIZER;
 static CallbackTable *tables;
 
 V rt_c_callback(CallbackTable *t, V f) {
   if (f == NIL) rt_error("java.lang.NullPointerException", "Cannot make a %s callback of nil", t->name);
+  pthread_mutex_lock(&cb_lock);
   if (!t->registered) {
     rt_gc_add_root(t->fns, sizeof(V) * (size_t)t->nslots);
     t->next = tables;
@@ -158,8 +162,10 @@ V rt_c_callback(CallbackTable *t, V f) {
   for (int i = 0; i < t->nslots; i++)
     if (t->fns[i] == NIL) {
       t->fns[i] = f;
+      pthread_mutex_unlock(&cb_lock);
       return rt_c_from_pointer(t->trampolines[i]);
     }
+  pthread_mutex_unlock(&cb_lock);
   rt_error("java.lang.IllegalStateException",
            "All %d %s callbacks are in use: release them with cclojure.c/release, "
            "or declare the type with ^{:slots n}", t->nslots, t->name);
@@ -167,13 +173,17 @@ V rt_c_callback(CallbackTable *t, V f) {
 
 V rt_c_release(V p) {
   void *q = rt_c_pointer(p);
+  pthread_mutex_lock(&cb_lock);
   for (CallbackTable *t = tables; t; t = t->next)
     for (int i = 0; i < t->nslots; i++)
       if (t->trampolines[i] == q) {
-        if (t->fns[i] == NIL) rt_error("java.lang.IllegalStateException", "%s callback released twice", t->name);
+        bool twice = t->fns[i] == NIL;
         t->fns[i] = NIL;
+        pthread_mutex_unlock(&cb_lock);
+        if (twice) rt_error("java.lang.IllegalStateException", "%s callback released twice", t->name);
         return NIL;
       }
+  pthread_mutex_unlock(&cb_lock);
   rt_error("java.lang.IllegalArgumentException", "Not a callback (cclojure.c/callback did not make it)");
 }
 
@@ -192,12 +202,19 @@ static void run_foreign(void *p) {
   c->call(f, c->frame);
 }
 
-/* Runs a callback from its trampoline. On the thread running Clojure code
-   (C called back from inside a C call), an exception is kept in rt_c_pending
-   and the trampoline returns 0; it is rethrown once the outer C call
-   returns. In a library, another thread enters like an API call. */
+/* Runs a callback from its trampoline.
+   - On a thread running Clojure code that called into C (it is in a
+     blocking region): runs it there. An exception is kept in rt_c_pending
+     and the trampoline returns 0; it is rethrown once the C call returns.
+   - On any other thread (one C created, or one waiting between library
+     calls): the thread enters like a library call; an exception is
+     printed. */
 void rt_c_invoke(CallbackTable *t, int slot, void (*call)(V f, void *frame), void *frame) {
-  if (rt_on_owner_thread()) {
+  rt_thread *self = rt_self;
+  int state = self ? __atomic_load_n(&self->state, __ATOMIC_SEQ_CST) : RT_IDLE;
+  if (self && state != RT_IDLE && state != RT_IDLE_GC) {
+    bool blocked = state != RT_RUNNING;
+    if (blocked) rt_blocking_leave();
     V f = t->fns[slot];
     rt_handler h;
     rt_push_handler(&h);
@@ -209,17 +226,13 @@ void rt_c_invoke(CallbackTable *t, int slot, void (*call)(V f, void *frame), voi
       if (rt_c_pending == NIL) rt_c_pending = rt_exc;   /* the first one wins */
       rt_exc = NIL;
     }
+    if (blocked) rt_blocking_enter();
     return;
   }
-  if (rt_is_library()) {
-    struct foreign_call c = {t, slot, call, frame};
-    if (!rt_lib_call(run_foreign, &c, NULL)) {
-      fprintf(stderr, "cclj: exception in %s callback: %s\n", t->name, rt_lib_error());
-      fflush(stderr);
-    }
-    return;
+  struct foreign_call c = {t, slot, call, frame};
+  if (!rt_lib_call(run_foreign, &c, NULL)) {
+    fflush(stdout);
+    fprintf(stderr, "Exception in %s callback: %s\n", t->name, rt_lib_error());
+    fflush(stderr);
   }
-  fprintf(stderr, "cclj: %s callback called from a thread that is not running Clojure code; "
-                  "callbacks must be called on the thread that called into C\n", t->name);
-  abort();
 }

@@ -1,0 +1,5 @@
+workers: 98000
+calls: 4000
+sum: 180
+tags seen by C threads: #{:root}
+slow: 42 busy: [200000 200000 200000 200000]
