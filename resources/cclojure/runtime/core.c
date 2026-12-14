@@ -163,23 +163,153 @@ static const char *simple_name(const char *c) {
   return d ? d + 1 : c;
 }
 
-/* Rough model of the JVM exception hierarchy used by catch clauses. */
+/* The JVM exception classes the runtime knows, each with its superclass
+   (by simple name). catch clauses match on simple names along this chain.
+   A class not listed is a RuntimeException, or an Error if its name says so. */
+static const struct { const char *cls, *parent; } exc_classes[] = {
+  {"java.lang.Throwable", NULL},
+  {"java.lang.Exception", "Throwable"},
+  {"java.lang.Error", "Throwable"},
+  {"java.lang.RuntimeException", "Exception"},
+  {"clojure.lang.ExceptionInfo", "RuntimeException"},
+  {"java.lang.IllegalArgumentException", "RuntimeException"},
+  {"clojure.lang.ArityException", "IllegalArgumentException"},
+  {"java.lang.NumberFormatException", "IllegalArgumentException"},
+  {"java.lang.IllegalStateException", "RuntimeException"},
+  {"java.lang.IndexOutOfBoundsException", "RuntimeException"},
+  {"java.lang.ArrayIndexOutOfBoundsException", "IndexOutOfBoundsException"},
+  {"java.lang.StringIndexOutOfBoundsException", "IndexOutOfBoundsException"},
+  {"java.lang.ClassCastException", "RuntimeException"},
+  {"java.lang.ArithmeticException", "RuntimeException"},
+  {"java.lang.NullPointerException", "RuntimeException"},
+  {"java.lang.UnsupportedOperationException", "RuntimeException"},
+  {"java.lang.ReflectiveOperationException", "Exception"},
+  {"java.lang.ClassNotFoundException", "ReflectiveOperationException"},
+  {"java.lang.InterruptedException", "Exception"},
+  {"java.lang.VirtualMachineError", "Error"},
+  {"java.lang.StackOverflowError", "VirtualMachineError"},
+  {"java.lang.OutOfMemoryError", "VirtualMachineError"},
+  {"java.lang.InternalError", "VirtualMachineError"},
+  {"java.lang.UnknownError", "VirtualMachineError"},
+  {"java.lang.LinkageError", "Error"},
+  {"java.lang.AssertionError", "Error"},
+  {"java.io.IOException", "Exception"},
+  {"java.io.EOFException", "IOException"},
+  {"java.io.FileNotFoundException", "IOException"},
+  {"java.io.InterruptedIOException", "IOException"},
+  {"java.io.UncheckedIOException", "RuntimeException"},
+  {"java.nio.file.FileSystemException", "IOException"},
+  {"java.nio.file.FileAlreadyExistsException", "FileSystemException"},
+  {"java.nio.file.NoSuchFileException", "FileSystemException"},
+  {"java.nio.file.DirectoryNotEmptyException", "FileSystemException"},
+  {"java.nio.file.AccessDeniedException", "FileSystemException"},
+  {"java.nio.file.AtomicMoveNotSupportedException", "FileSystemException"},
+  {"java.nio.file.InvalidPathException", "IllegalArgumentException"},
+  {"java.nio.BufferUnderflowException", "RuntimeException"},
+  {"java.nio.BufferOverflowException", "RuntimeException"},
+  {"java.util.zip.DataFormatException", "Exception"},
+  {"java.nio.channels.ClosedChannelException", "IOException"},
+  {"java.nio.channels.OverlappingFileLockException", "IllegalStateException"},
+  {"java.nio.channels.UnresolvedAddressException", "IllegalArgumentException"},
+  {"java.nio.charset.CharacterCodingException", "IOException"},
+  {"java.nio.charset.MalformedInputException", "CharacterCodingException"},
+  {"java.nio.charset.UnmappableCharacterException", "CharacterCodingException"},
+  {"java.nio.charset.UnsupportedCharsetException", "IllegalArgumentException"},
+  {"java.nio.charset.IllegalCharsetNameException", "IllegalArgumentException"},
+  {"java.lang.NegativeArraySizeException", "RuntimeException"},
+  {"java.lang.IllegalMonitorStateException", "RuntimeException"},
+  {"java.net.SocketException", "IOException"},
+  {"java.net.ConnectException", "SocketException"},
+  {"java.net.SocketTimeoutException", "InterruptedIOException"},
+  {"java.net.UnknownHostException", "IOException"},
+  {"java.net.URISyntaxException", "Exception"},
+  {"java.net.http.HttpTimeoutException", "IOException"},
+  {"java.net.http.HttpConnectTimeoutException", "HttpTimeoutException"},
+  {"java.util.NoSuchElementException", "RuntimeException"},
+  {"java.util.ConcurrentModificationException", "RuntimeException"},
+  {"java.util.concurrent.TimeoutException", "Exception"},
+  {"java.util.concurrent.ExecutionException", "Exception"},
+  {"java.util.concurrent.CompletionException", "RuntimeException"},
+  {"java.util.concurrent.CancellationException", "IllegalStateException"},
+  {"java.util.concurrent.RejectedExecutionException", "RuntimeException"},
+  {"java.time.DateTimeException", "RuntimeException"},
+  {"java.time.format.DateTimeParseException", "DateTimeException"},
+  {"java.security.GeneralSecurityException", "Exception"},
+  {"javax.crypto.BadPaddingException", "GeneralSecurityException"},
+  {"javax.crypto.AEADBadTagException", "BadPaddingException"},
+  {"java.sql.SQLException", "Exception"},
+  {"java.sql.SQLNonTransientException", "SQLException"},
+  {"java.sql.SQLIntegrityConstraintViolationException", "SQLNonTransientException"},
+};
+#define N_EXC_CLASSES ((int)(sizeof exc_classes / sizeof exc_classes[0]))
+
+/* index in exc_classes of a class given by full or simple name, or -1 */
+static int exc_class_index(const char *name) {
+  const char *s = simple_name(name);
+  for (int i = 0; i < N_EXC_CLASSES; i++)
+    if (!strcmp(simple_name(exc_classes[i].cls), s)) return i;
+  return -1;
+}
+
+/* The superclass (simple name) of a class (simple name), NULL above Throwable. */
+static const char *exc_parent(const char *simple) {
+  int i = exc_class_index(simple);
+  if (i >= 0) return exc_classes[i].parent;
+  if (!strcmp(simple, "Object")) return NULL;
+  return strstr(simple, "Error") ? "Error" : "RuntimeException";
+}
+
 bool rt_exc_matches(V e, const char *cls) {
   const char *want = simple_name(cls);
   if (!strcmp(want, "Throwable") || !strcmp(want, "Object")) return true;
-  if (rt_type(e) != T_EXC) return !strcmp(want, "Exception") || !strcmp(want, "RuntimeException");
-  const char *have = simple_name(((Exc *)e)->cls);
-  if (!strcmp(want, have)) return true;
-  bool is_error = strstr(have, "Error") != NULL && strcmp(have, "ExceptionInfo") != 0;
-  if (!strcmp(want, "Error")) return is_error;
-  if (is_error) return false;
-  if (!strcmp(want, "Exception")) return true;
-  if (!strcmp(want, "RuntimeException"))
-    return strcmp(have, "Exception") != 0 && strcmp(have, "IOException") != 0;
-  if (!strcmp(want, "IllegalArgumentException")) return !strcmp(have, "NumberFormatException");
-  if (!strcmp(want, "IndexOutOfBoundsException"))
-    return !strcmp(have, "ArrayIndexOutOfBoundsException") || !strcmp(have, "StringIndexOutOfBoundsException");
+  /* a thrown value that is not an exception: as Clojure wraps one */
+  const char *have = rt_type(e) == T_EXC ? simple_name(((Exc *)e)->cls) : "RuntimeException";
+  for (int depth = 0; have && depth < 32; depth++, have = exc_parent(have))
+    if (!strcmp(want, have)) return true;
   return false;
+}
+
+/* A stable copy of an exception class name: the table's, or one interned
+   for the life of the program. */
+static const char *exc_class_intern(const char *name) {
+  for (int i = 0; i < N_EXC_CLASSES; i++)
+    if (!strcmp(exc_classes[i].cls, name)) return exc_classes[i].cls;
+  static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+  static struct interned { struct interned *next; char name[]; } *names;
+  pthread_mutex_lock(&lock);
+  struct interned *n = names;
+  while (n && strcmp(n->name, name)) n = n->next;
+  if (!n) {
+    n = malloc(sizeof *n + strlen(name) + 1);
+    strcpy(n->name, name);
+    n->next = names;
+    names = n;
+  }
+  pthread_mutex_unlock(&lock);
+  return n->name;
+}
+
+/* (exception-instance?* x cls): whether x is an exception of class cls (a
+   string, full or simple name) or of a subclass. */
+V rt_exc_instance_p(V e, V cls) {
+  return BOOL(rt_type(e) == T_EXC && rt_exc_matches(e, rt_cstr(cls)));
+}
+
+/* (make-exception* cls msg cause): a new exception of class cls, a string
+   holding a full class name ("java.io.IOException"); a simple name the
+   runtime knows ("IOException") is completed. */
+V rt_make_exception3(V cls, V msg, V cause) {
+  const char *name = rt_cstr(cls);
+  if (!strchr(name, '.')) { int i = exc_class_index(name); if (i >= 0) name = exc_classes[i].cls; }
+  Exc *e = (Exc *)rt_make_exception(exc_class_intern(name), msg);
+  e->cause = cause;
+  return (V)e;
+}
+
+/* (exception-class* e): the full class name of an exception, as a string;
+   nil for anything else. */
+V rt_exc_class(V e) {
+  return rt_type(e) == T_EXC ? rt_str_cstr(((Exc *)e)->cls) : NIL;
 }
 
 /* "class: message data" of a thrown value, as the JVM prints it. */
@@ -366,7 +496,8 @@ static const char *type_name(V v) {
     "clojure.lang.PersistentHashSet", "clojure.lang.AFunction", "clojure.lang.Atom",
     "clojure.lang.Volatile", "clojure.lang.ExceptionInfo", "java.util.regex.Pattern",
     "clojure.lang.Reduced", "[Ljava.lang.Object;", "cclojure.c.Pointer",
-    "clojure.core$future_call$reify", "clojure.lang.Agent", "clojure.lang.Ref"};
+    "clojure.core$future_call$reify", "clojure.lang.Agent", "clojure.lang.Ref",
+    "java.lang.StringBuilder"};
   int t = rt_type(v);
   if (t == T_CONS && ((Cons *)v)->count < 0) return "clojure.lang.Cons";
   if (t == T_EXC) return ((Exc *)v)->cls;

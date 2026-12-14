@@ -451,9 +451,19 @@ V rt_restart_agent(V v, V state) {
 
 /* ------------------------------------------------------------- monitors */
 
-/* (locking x ...) locks a recursive mutex associated with x's identity.
-   Objects never move, so the address identifies them. */
-typedef struct Monitor { uintptr_t key; pthread_mutex_t mu; struct Monitor *next; } Monitor;
+/* (locking x ...) locks a monitor associated with x's identity. Objects
+   never move, so the address identifies them. A monitor is reentrant, and
+   has a condition for Object.wait / notify: its mutex is held once, the
+   owner and depth say who holds the monitor how many times, so that wait
+   can release it whole. */
+typedef struct Monitor {
+  uintptr_t key;
+  pthread_mutex_t mu;
+  pthread_cond_t cv;
+  rt_thread *owner;
+  long depth;
+  struct Monitor *next;
+} Monitor;
 #define NMON 1024
 static Monitor *monitors[NMON];
 static pthread_mutex_t monitors_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -466,13 +476,11 @@ static Monitor *monitor_of(V x) {
   Monitor *m = monitors[i];
   while (m && m->key != key) m = m->next;
   if (!m) {
-    m = malloc(sizeof *m);
+    m = calloc(1, sizeof *m);
     if (!m) abort();
     m->key = key;
-    pthread_mutexattr_t a;
-    pthread_mutexattr_init(&a);
-    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-    pthread_mutex_init(&m->mu, &a);
+    pthread_mutex_init(&m->mu, NULL);
+    pthread_cond_init(&m->cv, NULL);
     m->next = monitors[i];
     monitors[i] = m;
   }
@@ -480,8 +488,59 @@ static Monitor *monitor_of(V x) {
   return m;
 }
 
-V rt_monitor_enter(V x) { lock_blocking(&monitor_of(x)->mu); return NIL; }
-V rt_monitor_exit(V x) { pthread_mutex_unlock(&monitor_of(x)->mu); return NIL; }
+V rt_monitor_enter(V x) {
+  Monitor *m = monitor_of(x);
+  if (m->owner == rt_self) { m->depth++; return NIL; }
+  lock_blocking(&m->mu);
+  m->owner = rt_self;
+  m->depth = 1;
+  return NIL;
+}
+
+static Monitor *owned_monitor(V x, const char *what) {
+  Monitor *m = monitor_of(x);
+  if (m->owner != rt_self)
+    rt_error("java.lang.IllegalMonitorStateException", "current thread is not owner (%s)", what);
+  return m;
+}
+
+V rt_monitor_exit(V x) {
+  Monitor *m = owned_monitor(x, "unlock");
+  if (--m->depth == 0) {
+    m->owner = NULL;
+    pthread_mutex_unlock(&m->mu);
+  }
+  return NIL;
+}
+
+/* (.wait x) / (.wait x ms): Object.wait, inside (locking x ...). The
+   monitor is released whole while waiting, and taken back after. */
+V rt_monitor_wait(V x, V ms) {
+  Monitor *m = owned_monitor(x, "wait");
+  int64_t t = ms == NIL ? 0 : rt_to_i64(ms);
+  if (t < 0) rt_error("java.lang.IllegalArgumentException", "timeout value is negative");
+  long depth = m->depth;
+  m->owner = NULL;
+  m->depth = 0;
+  rt_blocking_enter();
+  if (t == 0) {
+    pthread_cond_wait(&m->cv, &m->mu);
+  } else {
+    struct timespec d;
+    clock_gettime(CLOCK_REALTIME, &d);
+    d.tv_sec += t / 1000;
+    d.tv_nsec += (t % 1000) * 1000000;
+    if (d.tv_nsec >= 1000000000) { d.tv_sec++; d.tv_nsec -= 1000000000; }
+    pthread_cond_timedwait(&m->cv, &m->mu, &d);
+  }
+  rt_blocking_leave();
+  m->owner = rt_self;
+  m->depth = depth;
+  return NIL;
+}
+
+V rt_monitor_notify(V x) { pthread_cond_signal(&owned_monitor(x, "notify")->cv); return NIL; }
+V rt_monitor_notify_all(V x) { pthread_cond_broadcast(&owned_monitor(x, "notifyAll")->cv); return NIL; }
 
 /* ----------------------------------------------------------------- refs */
 

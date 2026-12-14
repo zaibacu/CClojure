@@ -99,6 +99,17 @@ are the one implied by the entry file (`src/` for `src/app/main.clj`
 declaring `app.main`), the entry file's directory, and every `--src DIR`
 (also `-I DIR`).
 
+Reader conditionals in `.cljc` files see the features `:cclj` and `:clj`,
+and take the first branch that names one of them. Portable code written
+for the JVM (`:clj`) therefore works unchanged, and a library can give
+cclojure its own branch by putting `:cclj` first:
+
+```clojure
+(ns lib.host
+  #?(:cclj (:require [lib.host.native :as impl])
+     :clj  (:require [lib.host.jvm :as impl])))
+```
+
 ```
 bin/cclj build src/app/main.clj -o app
 ```
@@ -368,7 +379,10 @@ clojure -M -m cclojure.main run examples/threads.clj
   compare-and-set, as on the JVM), agents (`send`, `send-off`, `await`,
   `agent-error`, `restart-agent`), refs (`dosync`, `ref-set`, `alter`,
   `commute`, `ensure`), `java.lang.Thread` (`Thread.`, `.start`, `.join`,
-  `.isAlive`, `.setDaemon`, `.getName`, `Thread/currentThread`), and
+  `.isAlive`, `.setDaemon`, `.getName`, `Thread/currentThread`),
+  `Object.wait`/`notify`/`notifyAll` inside `locking` (`.wait` releases a
+  monitor held several times whole, as on the JVM, and takes an optional
+  timeout in milliseconds), and
   `(.availableProcessors (Runtime/getRuntime))`.
 - **Dynamic vars** (`^:dynamic`) have thread-local bindings, as in Clojure.
   `binding` binds them in the current thread only. `future`, agent
@@ -396,8 +410,8 @@ clojure -M -m cclojure.main run examples/threads.clj
   `set!`.
 - Full destructuring (vectors, maps, `:keys`/`:strs`/`:syms`, `:or`, `:as`,
   `&`, nesting) in `let`, `fn`, `loop`, `doseq` and `for`.
-- Macros: `defmacro` (macro bodies run on the JVM at compile time with
-  `clojure.core` available) and the usual core macros: `when`, `cond`, `case`,
+- Macros: `defmacro` (macro bodies run on the JVM at compile time; see
+  [Macros](#macros)) and the usual core macros: `when`, `cond`, `case`,
   `condp`, `->`, `->>`, `as->`, `some->`, `cond->`, `if-let`, `when-let`,
   `doseq`, `for` (including `:let`, `:when` and `:while`), `dotimes`, `while`,
   `lazy-seq`, `delay`, `with-out-str`, `time`, `assert`, `binding`,
@@ -414,12 +428,36 @@ clojure -M -m cclojure.main run examples/threads.clj
   regexes (`\d`, `\s`, `\w`, classes, groups, `(?:)`).
 - Java interop for the common cases: `Math/*`, `System/*`,
   `Integer/parseInt` and friends, string methods such as `.toUpperCase`,
-  exception constructors (`(Exception. "msg")`), `ex-info`, `instance?` on
-  common classes, and `line-seq` over `*in*` or a `clojure.java.io/reader`.
+  exception constructors (`(Exception. "msg")`, `(Exception. "msg" cause)`),
+  `ex-info`, `instance?` on common classes, `StringBuilder` (`.append`,
+  `.length`, `.setLength`, `.toString`, `str`), and `line-seq` over `*in*`
+  or a `clojure.java.io/reader`.
+- Exceptions are named by their JVM classes, and `catch` follows the JVM's
+  class hierarchy: `(catch java.io.IOException e ...)` catches a
+  `FileNotFoundException` or a `ConnectException`, `(catch
+  IllegalArgumentException e ...)` a `NumberFormatException`. The runtime
+  knows the classes of `java.lang`, `java.io`, `java.nio`, `java.net`,
+  `java.util.concurrent`, `java.time` and `java.sql` that programs commonly
+  throw and catch; any other class is a `RuntimeException` (an `Error` if
+  its name ends so). `(make-exception* "java.net.ConnectException" msg
+  cause)`, `(exception-instance?* e "java.io.IOException")` and
+  `(exception-class* e)` do the same with a class named at run time.
 
 Printing follows Clojure: `pr`, `prn`, `println`, `str` and `format` produce
 the same text the JVM does (double formatting, `##Inf`, string escapes, map
 punctuation). The test suite checks this.
+
+### Macros
+
+A macro runs on the JVM when the program is compiled. As on the JVM, its
+body may call the functions of its own namespace and of the namespaces that
+namespace requires: each program namespace has a twin namespace on the
+compiler's JVM, and when a macro is defined or expanded, the definitions
+(`def`, `defn`, `declare`, ...) it can see are evaluated there first. A
+program without macros evaluates nothing. A definition that cannot run on
+the JVM (one using `cclojure.c`, say) is skipped; only a macro that calls
+it fails, and its error names what could not be evaluated. Definitions run
+with `*out*` and `*err*` discarded and an empty `*in*`.
 
 ## Not supported
 
@@ -433,9 +471,6 @@ punctuation). The test suite checks this.
 - Loading code at runtime: `require` and `use` must be top-level forms with
   quoted literal specs, and are resolved at compile time; `load`,
   `load-file` and `in-ns` are not supported.
-- Code that runs at compile time cannot call functions defined in the program
-  (a `defmacro` body may only use `clojure.core`, `clojure.string`,
-  `clojure.set` and `clojure.walk`).
 
 Behavioural differences from the JVM:
 
@@ -493,7 +528,8 @@ Key design points:
   Calls in tail position therefore don't point into the caller's frame, and
   the C compiler turns them into real tail calls.
 - **Exceptions** use `setjmp`/`longjmp` with a handler stack; catch clauses
-  match on a small model of the JVM exception hierarchy.
+  match by class name along a table of the JVM exception hierarchy
+  (`core.c`).
 - **Garbage collection** is mark & sweep, conservative and non-moving. Small
   objects live in size-classed 64 KiB pages with mark and allocation bitmaps,
   so a sweep just copies bitmaps. Roots are the program stack and the

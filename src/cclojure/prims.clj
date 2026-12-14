@@ -261,6 +261,9 @@
    'pop-thread-bindings {:arities {0 "rt_pop_bindings()"}}
    'get-thread-bindings {:arities {0 "rt_get_thread_bindings()"}}
    'thread-new* {:arities {1 "rt_thread_new"}}
+   'monitor-wait* {:arities {1 "rt_monitor_wait(%1, NIL)" 2 "rt_monitor_wait"}}
+   'monitor-notify* {:arities {1 "rt_monitor_notify"}}
+   'monitor-notify-all* {:arities {1 "rt_monitor_notify_all"}}
    'thread-start* {:arities {1 "rt_thread_start"}}
    'thread-join* {:arities {1 "rt_thread_join1" 2 "rt_thread_join2"}}
    'thread-alive?* {:arities {1 "rt_thread_alive_p"}}
@@ -275,6 +278,9 @@
    'ex-message {:arities {1 "rt_ex_message"}}
    'ex-data {:arities {1 "rt_ex_data"}}
    'ex-cause {:arities {1 "rt_ex_cause"}}
+   'exception-instance?* {:arities {2 "rt_exc_instance_p"}}
+   'make-exception* {:arities {3 "rt_make_exception3"}}
+   'exception-class* {:arities {1 "rt_exc_class"}}
 
    ;; strings, symbols, keywords
    'str {:arities {0 "rt_str_n(0, NULL)"} :varargs "rt_str_n"}
@@ -292,6 +298,10 @@
    're-matches {:arities {2 "rt_re_matches"}}
    're-seq {:arities {2 "rt_re_seq"}}
    'clojure.string/upper-case {:arities {1 "rt_str_upper"}}
+   'string-builder* {:arities {0 "rt_sb_new(NIL)" 1 "rt_sb_new"}}
+   'string-builder?* {:arities {1 "rt_sb_p"}}
+   'sb-append* {:arities {2 "rt_sb_append"}}
+   'sb-set-length* {:arities {2 "rt_sb_set_length"}}
 
    ;; C interop (cclojure.c): pointers and C memory
    'cclojure.c/malloc {:arities {1 "rt_c_malloc"}}
@@ -392,6 +402,11 @@
    '.setDaemon 'thread-set-daemon*
    '.availableProcessors 'available-processors*
    '.reset 'reset!
+   '.append 'sb-append*
+   '.wait 'monitor-wait*
+   '.notify 'monitor-notify*
+   '.notifyAll 'monitor-notify-all*
+   '.setLength 'sb-set-length*
    '.get 'get
    '.count 'count
    '.nth 'nth

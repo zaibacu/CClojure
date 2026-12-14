@@ -37,6 +37,7 @@ enum {
   T_FUTURE,    /* future, promise or Thread (thread.c) */
   T_AGENT,
   T_REF,       /* STM ref (an Atom) */
+  T_SBUF,      /* java.lang.StringBuilder (str.c) */
   T_NTYPES
 };
 
@@ -91,6 +92,8 @@ typedef struct { Obj h; V src; regex_t re; int ngroups; } Regex;
 typedef struct { Obj h; V val; } Reduced;
 typedef struct { Obj h; int64_t n; V items[]; } Array;
 typedef struct { char *data; size_t len, cap; } Buf;
+/* A StringBuilder: UTF-8 bytes in a collected block, and their count in code points. */
+typedef struct { Obj h; int64_t len; int64_t ncp; int64_t cap; char *data; } SBuf;
 
 /* ------------------------------------------------------------------ */
 /* Memory                                                              */
@@ -260,6 +263,9 @@ V rt_ex_message(V e);
 V rt_ex_data(V e);
 V rt_ex_cause(V e);
 bool rt_exc_matches(V e, const char *cls);
+V rt_exc_instance_p(V e, V cls);
+V rt_make_exception3(V cls, V msg, V cause);
+V rt_exc_class(V e);
 
 /* ------------------------------------------------------------------ */
 /* Functions                                                           */
@@ -453,6 +459,13 @@ V rt_str_escape(V s, V cmap);
 V rt_char_is(V which, V c);
 const char *rt_cstr(V s);   /* NUL terminated bytes of a string */
 
+/* StringBuilder */
+V rt_sb_new(V init);        /* init: nil, a capacity, or the initial text */
+V rt_sb_append(V sb, V x);  /* x as .append(Object) adds it: nil is "null" */
+V rt_sb_length(V sb);
+V rt_sb_set_length(V sb, V n);
+V rt_sb_p(V x);
+
 /* regex */
 V rt_re_pattern(V s);
 V rt_re_find(V re, V s);
@@ -593,6 +606,9 @@ V rt_agent_error(V a);
 V rt_restart_agent(V a, V state);
 V rt_monitor_enter(V x);
 V rt_monitor_exit(V x);
+V rt_monitor_wait(V x, V ms);
+V rt_monitor_notify(V x);
+V rt_monitor_notify_all(V x);
 V rt_ref(V v);
 V rt_sync_call(V f);
 V rt_ref_set(V r, V v);

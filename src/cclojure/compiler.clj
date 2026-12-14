@@ -14,10 +14,53 @@
 
 ;; ----------------------------------------------------------------- reading
 
-(defn- reading-ns [sym]
+(def reader-features
+  "Reader conditional features, tried in the order a conditional lists them:
+  `:cclj` for code written for cclojure, then `:clj`, so that portable code
+  written for the JVM works unchanged. (As babashka does with `:bb`: a
+  library puts its `:cclj` branch before its `:clj` one.)"
+  #{:cclj :clj})
+
+(defn- protected-ns? [sym]
+  (let [s (str sym)]
+    (or (= s "user") (some #(str/starts-with? s %) ["clojure." "cclojure." "java." "javax."]))))
+
+(defn- reset-ns!
+  "Namespace `sym` with no vars or aliases of its own (one compilation's
+  leftovers must not leak into the next). The namespace object is kept, as
+  aliases to it may already exist."
+  [sym]
   (let [n (create-ns sym)]
-    (binding [*ns* n] (refer 'clojure.core))
+    (when-not (protected-ns? sym)
+      (doseq [[s v] (ns-map n) :when (var? v)] (ns-unmap n s))
+      (doseq [[a _] (ns-aliases n)] (ns-unalias n a)))
     n))
+
+(defn- lib-ns
+  "The JVM namespace a required lib stands for: the real one for the
+  clojure.* libraries the compiler can load, else an (empty) namespace of
+  that name."
+  [lib]
+  (or (when (and (str/starts-with? (str lib) "clojure.") (not (str/starts-with? (str lib) "clojure.java.")))
+        (try (require lib) (find-ns lib) (catch Throwable _ nil)))
+      (create-ns lib)))
+
+(defn- reading-ns
+  "The JVM namespace a program namespace is read in, and in which its
+  definitions are evaluated at compile time for macros (see
+  cclojure.analyzer/mirror-flush!): clojure.core referred as its ns form
+  says, and its aliases set up, so that syntax-quote qualifies symbols as
+  the JVM would."
+  ([sym] (reading-ns sym nil))
+  ([sym ns-form]
+   (let [n (reset-ns! sym)
+         clauses (drop 2 ns-form)
+         rc (some #(when (and (seq? %) (= :refer-clojure (first %))) (apply hash-map (rest %))) clauses)]
+     (binding [*ns* n] (apply refer 'clojure.core (mapcat identity rc)))
+     (doseq [{:keys [lib as]} (when ns-form (:requires (a/parse-ns-form ns-form)))
+             :when (and as (not= (symbol (str as)) sym))]
+       (.addAlias n (symbol (str as)) (lib-ns lib)))
+     n)))
 
 (defn read-forms
   "Reads every form of `src`. Symbols in syntax-quote resolve against the
@@ -27,11 +70,11 @@
     (binding [*ns* (if (symbol? initial-ns) (reading-ns initial-ns) initial-ns)
               *read-eval* false]
       (loop [forms []]
-        (let [form (read {:eof ::eof :read-cond :allow :features #{:clj}} rdr)]
+        (let [form (read {:eof ::eof :read-cond :allow :features reader-features} rdr)]
           (if (= form ::eof)
             forms
             (do (when (and (seq? form) (= 'ns (first form)) (symbol? (second form)))
-                  (set! *ns* (reading-ns (second form))))
+                  (set! *ns* (reading-ns (second form) form)))
                 (recur (conj forms form)))))))))
 
 (def ^:private prelude-forms
@@ -40,7 +83,11 @@
 ;; --------------------------------------------------------------- compiling
 
 (defn- analyze-all [forms]
-  (reduce (fn [acc f] (into acc (a/analyze-toplevel f))) [] forms))
+  (reduce (fn [acc f]
+            (let [items (a/analyze-toplevel f)]
+              (a/mirror-note! f)
+              (into acc items)))
+          [] forms))
 
 (defn- analyze-prelude []
   (analyze-all @prelude-forms))

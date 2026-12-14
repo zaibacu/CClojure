@@ -621,6 +621,7 @@ int64_t rt_count_c(V c) {
   case T_VSEQ: return ((Vector *)((VSeq *)c)->vec)->count - ((VSeq *)c)->i;
   case T_RSEQ: return ((VSeq *)c)->i + 1;
   case T_ARRAY: return ((Array *)c)->n;
+  case T_SBUF: return ((SBuf *)c)->ncp;
   case T_CONS: if (((Cons *)c)->count > 0) return ((Cons *)c)->count; break;
   case T_LAZY: case T_FN: break;
   default: bad_type("count", c);
@@ -655,7 +656,10 @@ static V nth_impl(V c, V iv, V nf, bool has_nf) {
       if (s->ncp == s->len) return rt_char((unsigned char)s->data[i]);
       return rt_first(rt_subs3(c, FIX(i), FIX(i + 1)));
     }
-    break;
+    if (has_nf) return nf;
+    /* as String.charAt */
+    rt_error("java.lang.StringIndexOutOfBoundsException", "Index %lld out of bounds for length %lld",
+             (long long)i, (long long)rt_count_c(c));
   }
   case T_AMAP: case T_HMAP: case T_SET: bad_type("nth", c);
   default: {
@@ -905,6 +909,8 @@ V rt_into_array(V c) {
   return (V)a;
 }
 V rt_object_array(V nv) {
+  /* (object-array size-or-seq) */
+  if (rt_type(nv) != T_LONG) return rt_into_array(nv);
   int64_t n = rt_to_i64(nv);
   Array *a = rt_alloc(sizeof(Array) + sizeof(V) * (size_t)n);
   a->h.tag = T_ARRAY; a->n = n;

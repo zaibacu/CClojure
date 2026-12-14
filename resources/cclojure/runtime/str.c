@@ -218,10 +218,11 @@ static void print_double_x(Buf *b, double d, bool tagged) {
   if (isnan(d)) { buf_puts(b, tagged ? "##NaN" : "NaN"); return; }
   if (isinf(d)) { buf_puts(b, d > 0 ? (tagged ? "##Inf" : "Infinity") : (tagged ? "##-Inf" : "-Infinity")); return; }
   if (d == 0) { buf_puts(b, signbit(d) ? "-0.0" : "0.0"); return; }
-  /* shortest representation that round-trips */
+  /* shortest representation that round-trips, of at least two digits: when
+     one digit would do, Java picks the closest two (4.9E-324, not 5.0E-324) */
   char tmp[64];
   int prec;
-  for (prec = 1; prec <= 17; prec++) {
+  for (prec = 2; prec <= 17; prec++) {
     snprintf(tmp, sizeof tmp, "%.*e", prec - 1, d);
     if (strtod(tmp, NULL) == d) break;
   }
@@ -262,9 +263,19 @@ static void print_double_x(Buf *b, double d, bool tagged) {
 static void print_double(Buf *b, double d) { print_double_x(b, d, true); }
 
 /* str / format %s use toString, which differs from printing only for doubles */
+/* (str v): Java's toString. A string, character or number is its text; a
+   collection prints readably, as Clojure's collections' toString does
+   ("[1 \"x\"]"). */
 static void to_string(Buf *b, V v) {
-  if (rt_type(v) == T_DOUBLE) print_double_x(b, ((Double *)v)->d, false);
-  else rt_print_to(b, v, false);
+  switch (rt_type(v)) {
+  case T_DOUBLE: print_double_x(b, ((Double *)v)->d, false); return;
+  case T_SBUF: buf_put(b, ((SBuf *)v)->data, (size_t)((SBuf *)v)->len); return;
+  case T_REGEX: { Str *src = (Str *)((Regex *)v)->src; buf_put(b, src->data, (size_t)src->len); return; }
+  case T_STRING: case T_CHAR: case T_EXC: case T_NIL: case T_TRUE: case T_FALSE: case T_LONG:
+  case T_RATIO: case T_KEYWORD: case T_SYMBOL:
+    rt_print_to(b, v, false); return;
+  default: rt_print_to(b, v, true); return;
+  }
 }
 
 static void print_str_readably(Buf *b, Str *s) {
@@ -338,6 +349,16 @@ void rt_print_to(Buf *b, V v, bool r) {
   case T_EMPTY: case T_CONS: case T_LAZY: case T_VSEQ: case T_RSEQ: print_seq(b, v, r, "(", ")"); return;
   case T_VECTOR: print_seq(b, v, r, "[", "]"); return;
   case T_ARRAY: buf_puts(b, "#object[\"[Ljava.lang.Object;\"]"); return;
+  case T_SBUF: {
+    SBuf *sb = (SBuf *)v;
+    if (!r) { buf_put(b, sb->data, (size_t)sb->len); return; }
+    snprintf(tmp, sizeof tmp, "#object[java.lang.StringBuilder %p ", (void *)v);
+    buf_puts(b, tmp);
+    Str *s = (Str *)rt_str_from(sb->data, sb->len);
+    print_str_readably(b, s);
+    buf_putc(b, ']');
+    return;
+  }
   case T_POINTER: {
     char tmp[64];
     snprintf(tmp, sizeof tmp, "#object[cclojure.c.Pointer %p]", ((Pointer *)v)->p);
@@ -620,6 +641,76 @@ V rt_format_n(int n, V *a) {
   }
   return buf_to_str(&b);
 }
+
+/* -------------------------------------------------------- StringBuilder */
+
+static SBuf *as_sb(V v) {
+  if (rt_type(v) != T_SBUF) rt_error("java.lang.ClassCastException", "expected a StringBuilder");
+  return (SBuf *)v;
+}
+
+static void sb_put(SBuf *sb, const char *p, int64_t n) {
+  if (sb->len + n > sb->cap) {
+    int64_t cap = sb->cap * 2 > sb->len + n ? sb->cap * 2 : sb->len + n + 16;
+    char *d = rt_alloc((size_t)cap);
+    if (sb->len) memcpy(d, sb->data, (size_t)sb->len);
+    sb->data = d;
+    sb->cap = cap;
+  }
+  memcpy(sb->data + sb->len, p, (size_t)n);
+  sb->len += n;
+  for (int64_t i = 0; i < n; i++) if ((p[i] & 0xC0) != 0x80) sb->ncp++;
+}
+
+V rt_sb_new(V init) {
+  SBuf *sb = NEW(SBuf, T_SBUF);
+  int64_t cap = rt_type(init) == T_LONG ? rt_to_i64(init) : 16;
+  if (cap < 0) rt_error("java.lang.NegativeArraySizeException", "%lld", (long long)cap);
+  sb->cap = cap > 16 ? cap : 16;
+  sb->data = rt_alloc((size_t)sb->cap);
+  if (rt_type(init) == T_STRING) sb_put(sb, ((Str *)init)->data, ((Str *)init)->len);
+  else if (init != NIL && rt_type(init) != T_LONG) rt_sb_append((V)sb, init);
+  return (V)sb;
+}
+
+V rt_sb_append(V v, V x) {
+  SBuf *sb = as_sb(v);
+  switch (rt_type(x)) {
+  case T_NIL: sb_put(sb, "null", 4); break;
+  case T_STRING: sb_put(sb, ((Str *)x)->data, ((Str *)x)->len); break;
+  default: {
+    Buf b = {0};
+    to_string(&b, x);
+    sb_put(sb, b.data ? b.data : "", (int64_t)b.len);
+    free(b.data);
+  }
+  }
+  return v;
+}
+
+V rt_sb_length(V v) { return FIX(as_sb(v)->ncp); }
+
+/* .setLength: cut to n characters, or pad with U+0000 to n */
+V rt_sb_set_length(V v, V nv) {
+  SBuf *sb = as_sb(v);
+  int64_t n = rt_to_i64(nv);
+  if (n < 0) rt_error("java.lang.StringIndexOutOfBoundsException", "length %lld", (long long)n);
+  if (n >= sb->ncp) {
+    while (sb->ncp < n) sb_put(sb, "", 1);
+  } else {
+    int64_t i = 0, c = 0;
+    while (i < sb->len && c < n) {
+      i++;
+      while (i < sb->len && (sb->data[i] & 0xC0) == 0x80) i++;
+      c++;
+    }
+    sb->len = i;
+    sb->ncp = n;
+  }
+  return NIL;
+}
+
+V rt_sb_p(V x) { return BOOL(rt_type(x) == T_SBUF); }
 
 /* ----------------------------------------------------- string functions */
 

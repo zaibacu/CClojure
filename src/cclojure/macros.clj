@@ -223,7 +223,8 @@
    "IPersistentSet" 'set? "Set" 'set? "PersistentHashSet" 'set?
    "ISeq" 'seq? "IPersistentList" 'list? "Sequential" 'sequential?
    "IFn" 'ifn? "Fn" 'fn? "Atom" 'atom? "Ratio" 'ratio?
-   "Collection" 'coll? "IPersistentCollection" 'coll?})
+   "Collection" 'coll? "IPersistentCollection" 'coll?
+   "StringBuilder" 'string-builder?*})
 
 (defn expand-instance? [[_ cls x]]
   (let [simple (last (clojure.string/split (name cls) #"\."))]

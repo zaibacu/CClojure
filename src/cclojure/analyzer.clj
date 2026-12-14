@@ -360,16 +360,109 @@
     {:op :def :id (:id info) :cname (:cname info) :lib-ns (:lib-ns info) :user-ns (:user-ns info)
      :sym sym :init init-node}))
 
-(defn- define-macro! [[_ name & more]]
-  (let [more (if (string? (first more)) (rest more) more)
+;; ------------------------------------------------- compile-time evaluation
+;;
+;; A macro runs on the JVM at compile time, and may call functions of the
+;; program (its own namespace's, those of the namespaces it requires). Each
+;; program namespace has a JVM namespace of the same name, made when it is
+;; read (cclojure.compiler/reading-ns), its aliases set up. The definitions
+;; of a namespace (def, defn, declare, ...) are noted as they are analyzed,
+;; and evaluated there only when a macro that can see them is defined or
+;; expanded: most programs never evaluate anything. A definition that
+;; cannot run on the JVM (C interop, say) is skipped; it matters only if a
+;; macro calls it, and the macro's error then names it.
+
+(declare parse-ns-form toplevel-requires)
+
+(def ^:private mirrored-heads '#{def defn defn- defonce declare defmulti defmethod})
+
+(defn mirror-note!
+  "Notes a top-level form of the program namespace being analyzed, to be
+  evaluated on the JVM if a macro needs it."
+  [form]
+  (when (and (user-mode?) (seq? form) (symbol? (first form)))
+    (let [head (first form)
+          core? (or (nil? (namespace head)) (= "clojure.core" (namespace head)))]
+      (cond
+        (and core? (mirrored-heads (symbol (name head))))
+        (swap! *state* update :mirror-pending (fnil conj []) {:ns (cur-ns) :form form})
+        (= 'ns head)
+        (swap! *state* update :mirror-pending (fnil conj []) {:ns (cur-ns) :refers (:requires (parse-ns-form form))})
+        (#{'require 'use} head)
+        (swap! *state* update :mirror-pending (fnil conj []) {:ns (cur-ns) :refers (toplevel-requires form)})))))
+
+(defn- ns-closure
+  "Program namespace `ns` and those it requires, transitively."
+  [ns]
+  (let [reqs (:ns-requires @*state*)]
+    (loop [todo [ns] seen #{}]
+      (if-let [[n & more] (seq todo)]
+        (if (seen n) (recur more seen) (recur (into (vec more) (get reqs n)) (conj seen n)))
+        seen))))
+
+(def ^:private null-writer
+  (proxy [java.io.Writer] [] (write ([_]) ([_ _ _])) (flush []) (close [])))
+
+(defn- mirror-refer! [n {:keys [lib refer]}]
+  (when-let [from (find-ns lib)]
+    (doseq [[s v] (if (= :all refer) (ns-publics from) (map (fn [s] [s (get (ns-publics from) s)]) refer))
+            :when v]
+      (try (.refer n s v) (catch Throwable _ nil)))))
+
+(defn mirror-flush!
+  "Evaluates on the JVM the noted definitions of `ns` and of the namespaces
+  it requires, in order."
+  [ns]
+  (when (seq (:mirror-pending @*state*))
+    (let [scope (ns-closure ns)
+          {now true later false} (group-by #(contains? scope (:ns %)) (:mirror-pending @*state*))]
+      (swap! *state* assoc :mirror-pending (vec later))
+      (doseq [{:keys [ns form refers]} now
+              :let [n (create-ns (symbol ns))]]
+        (if refers
+          (doseq [r refers] (mirror-refer! n r))
+          (binding [*ns* n *out* null-writer *err* null-writer
+                    *in* (clojure.lang.LineNumberingPushbackReader. (java.io.StringReader. ""))]
+            (try (eval form)
+                 (catch Throwable t
+                   (swap! *state* update-in [:mirror-failed ns]
+                          (fnil conj []) [(second form) (.getMessage (or (.getCause t) t))])))))))))
+
+(defn- mirror-failures
+  "What could not be evaluated at compile time in `ns` and its requires, for
+  an error message."
+  [ns]
+  (let [fs (for [n (sort (ns-closure ns)) [sym msg] (get-in @*state* [:mirror-failed n])]
+             (str n "/" sym ": " msg))]
+    (when (seq fs)
+      (str "\n  could not evaluate at compile time:\n    "
+           (str/join "\n    " (take 5 fs))
+           (when (> (count fs) 5) (str "\n    ... and " (- (count fs) 5) " more"))))))
+
+(defn- define-macro! [[_ name & more :as form]]
+  (let [ns (cur-ns)
+        _ (mirror-flush! ns)
+        more (if (string? (first more)) (rest more) more)
         more (if (map? (first more)) (rest more) more)
         arities (if (vector? (first more)) [more] more)
         fn-form (list* 'fn (map (fn [[params & body]] (list* (into '[&form &env] params) body)) arities))
-        f (binding [*ns* (the-ns 'cclojure.macro-host)]
-            (try (eval fn-form)
-                 (catch Exception e
-                   (error (str "Could not compile macro " name ": " (.getMessage (or (.getCause e) e)))))))]
-    (swap! *state* assoc-in [:ns-macros (cur-ns) (symbol (clojure.core/name name))] f)
+        msg #(.getMessage (or (.getCause ^Throwable %) %))
+        ;; in the program namespace's JVM twin, where its functions are; a
+        ;; macro written for older versions may lean on cclojure.macro-host's
+        ;; str/set/walk aliases instead
+        f (or (try (binding [*ns* (create-ns (symbol ns)) *err* null-writer]
+                     (let [^clojure.lang.Var v (eval (list 'def (symbol (clojure.core/name name)) fn-form))]
+                       (.setMacro v)
+                       @v))
+                   (catch Throwable e
+                     (swap! *state* assoc ::macro-error (msg e))
+                     nil))
+              (binding [*ns* (the-ns 'cclojure.macro-host)]
+                (try (eval fn-form)
+                     (catch Exception _
+                       (error (str "Could not compile macro " name ": " (::macro-error @*state*)
+                                   (mirror-failures ns)))))))]
+    (swap! *state* assoc-in [:ns-macros ns (symbol (clojure.core/name name))] f)
     (const nil)))
 
 (defn- lib-specs
@@ -414,6 +507,8 @@
          r)))
 
 (defn- add-requires! [requires]
+  (when (user-mode?)
+    (swap! *state* update-in [:ns-requires (cur-ns)] (fnil into #{}) (map (comp str :lib) requires)))
   (doseq [{:keys [lib as refer]} requires]
     (when as (swap! *state* assoc-in [:aliases as] lib))
     (cond
@@ -427,15 +522,18 @@
     (enter-ns! name)
     (add-requires! requires)))
 
-(defn user-macro [sym]
+(defn user-macro
+  "[ns f] of the program macro `sym` names, or nil."
+  [sym]
   (when (user-mode?)
-    (let [macros (:ns-macros @*state*)]
+    (let [macros (:ns-macros @*state*)
+          at (fn [ns nm] (when-let [f (get-in macros [ns nm])] [ns f]))]
       (if (namespace sym)
-        (get-in macros [(normalize-ns (namespace sym)) (symbol (name sym))])
-        (or (get-in macros [(cur-ns) sym])
+        (at (normalize-ns (namespace sym)) (symbol (name sym)))
+        (or (at (cur-ns) sym)
             (when-let [full (get-in @*state* [:refers sym])]
-              (get-in macros [(namespace full) (symbol (name full))]))
-            (some #(get-in macros [% sym]) (:refer-all @*state*)))))))
+              (at (namespace full) (symbol (name full))))
+            (some #(at % sym) (:refer-all @*state*)))))))
 
 (defn- shadowed-by-global? [sym]
   (and (nil? (namespace sym))
@@ -446,8 +544,8 @@
   "Returns an expander (fn [form] ...) if `sym` names a macro, else nil."
   [sym env]
   (when (and (symbol? sym) (not (get-in env [:locals sym])) (not (shadowed-by-global? sym)))
-    (if-let [f (user-macro sym)]
-      (fn [form] (apply f form nil (rest form)))
+    (if-let [[ns f] (user-macro sym)]
+      (fn [form] (mirror-flush! ns) (apply f form nil (rest form)))
       (if-let [f (m/own-macro sym)]
         f
         (when-let [f (m/host-macro sym)]
@@ -687,6 +785,9 @@
       ;; a fresh object for (locking ...)
       (and (#{"Object" "java.lang.Object"} (str cls)) (empty? args))
       {:op :prim-call :c "rt_atom(NIL)" :args []}
+      (#{"StringBuilder" "java.lang.StringBuilder"} (str cls))
+      (do (when (> (count args) 1) (error "StringBuilder takes at most one argument"))
+          (prim-call 'string-builder* (get p/prims 'string-builder*) args))
       (#{"Thread" "java.lang.Thread"} (str cls))
       (do (when-not (= 1 (count args)) (error "Thread takes one argument: the function to run"))
           (prim-call 'thread-new* (get p/prims 'thread-new*) args))
@@ -694,8 +795,13 @@
          "StringReader" "java.io.StringReader" "java.io.FileReader" "FileReader"} (str cls))
       (or (first args) (const nil))
       (or (some #{full} (vals p/exception-classes)) (re-find #"(Exception|Error)$" full))
-      {:op :prim-call :c (str "rt_make_exception(\"" full "\", %1)")
-       :args [(or (first args) (const nil))]}
+      (case (count args)
+        (0 1) {:op :prim-call :c (str "rt_make_exception(\"" full "\", %1)")
+               :args [(or (first args) (const nil))]}
+        ;; (Ex. message cause)
+        2 {:op :prim-call :c "rt_make_exception3(%1, %2, %3)"
+           :args [(const full) (first args) (second args)]}
+        (error (str "Unsupported constructor arguments for " cls)))
       :else (error (str "Unsupported Java constructor: " cls)))))
 
 (defn- var-key
