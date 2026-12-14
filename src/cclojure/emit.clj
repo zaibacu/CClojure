@@ -1,0 +1,440 @@
+(ns cclojure.emit
+  "Generates C from the analyzer's AST.
+
+  Expressions are lowered to A-normal form: every intermediate value goes into
+  its own C variable, which keeps Clojure's left-to-right evaluation order.
+  `emit-to` compiles a node for a destination: [:return], [:assign var] or
+  [:discard]. That lets `if`, `let`, `loop` and `recur` become plain C
+  statements and gotos."
+  (:refer-clojure :exclude [ident? deliver])
+  (:require [clojure.string :as str]))
+
+(def ^:dynamic *ctx* nil)   ; atom, see new-ctx
+(def ^:dynamic *sb* nil)    ; StringBuilder of the C function being written
+(def ^:dynamic *indent* "  ")
+
+(defn new-ctx []
+  (atom {:consts [] :const-index {} :fn-defs [] :fn-decls []
+         :prim-wrappers {} :wrapper-defs [] :tmp 0}))
+
+(defn- line [& parts]
+  (.append ^StringBuilder *sb* ^String *indent*)
+  (doseq [p parts] (.append ^StringBuilder *sb* (str p)))
+  (.append ^StringBuilder *sb* "\n"))
+
+(defmacro ^:private indented [& body]
+  `(binding [*indent* (str *indent* "  ")] ~@body))
+
+(defn- tmp [prefix]
+  (str prefix "_t" (:tmp (swap! *ctx* update :tmp inc))))
+
+;; --------------------------------------------------------------- C text
+
+(defn c-string
+  "A C string literal holding the UTF-8 bytes of s."
+  [^String s]
+  (let [sb (StringBuilder. "\"")]
+    (doseq [b (.getBytes s "UTF-8")]
+      (let [c (bit-and b 0xff)]
+        (cond
+          (= c 34) (.append sb "\\\"")
+          (= c 92) (.append sb "\\\\")
+          (= c 10) (.append sb "\\n")
+          (= c 9) (.append sb "\\t")
+          (= c 13) (.append sb "\\r")
+          (= c 63) (.append sb "\\?")          ; avoid trigraphs
+          (and (>= c 32) (< c 127)) (.append sb (char c))
+          :else (.append sb (format "\\%03o" c)))))
+    (.append sb "\"")
+    (str sb)))
+
+(defn- byte-len [^String s] (count (.getBytes s "UTF-8")))
+
+(def ^:private fix-max (dec (bit-shift-left 1 62)))
+(def ^:private fix-min (- (bit-shift-left 1 62)))
+
+(defn- c-int64 [n]
+  (if (= n Long/MIN_VALUE) "INT64_MIN" (str "INT64_C(" n ")")))
+
+(defn- c-double [^double d]
+  (cond (Double/isNaN d) "NAN"
+        (Double/isInfinite d) (if (pos? d) "INFINITY" "(-INFINITY)")
+        :else (Double/toHexString d)))
+
+;; ------------------------------------------------------------ constants
+
+(defn- add-const!
+  "Stores a C initializer expression in a constant slot; returns K[i]."
+  [key init]
+  (or (when key (get-in @*ctx* [:const-index key]))
+      (let [i (count (:consts @*ctx*))
+            ref (str "K[" i "]")]
+        (swap! *ctx* #(cond-> (update % :consts conj init)
+                        key (assoc-in [:const-index key] ref)))
+        ref)))
+
+(declare const-expr)
+
+(defn- array-arg [exprs]
+  (if (empty? exprs) "0, NULL" (str (count exprs) ", (V[]){" (str/join ", " exprs) "}")))
+
+(defn const-expr [v]
+  (cond
+    (nil? v) "NIL"
+    (true? v) "TRUE_V"
+    (false? v) "FALSE_V"
+    (or (instance? Long v) (instance? Integer v) (instance? Short v) (instance? Byte v)
+        (and (or (instance? clojure.lang.BigInt v) (instance? java.math.BigInteger v))
+             (<= Long/MIN_VALUE v Long/MAX_VALUE)))
+    (let [n (long v)]
+      (if (<= fix-min n fix-max)
+        (str "FIX(" (c-int64 n) ")")
+        (add-const! [:long n] (str "rt_from_i64(" (c-int64 n) ")"))))
+    (or (instance? Double v) (instance? Float v))
+    (add-const! [:double (Double/doubleToLongBits (double v))] (str "rt_from_double(" (c-double (double v)) ")"))
+    (ratio? v)
+    (add-const! [:ratio v] (str "rt_div(" (const-expr (numerator v)) ", " (const-expr (denominator v)) ")"))
+    (or (instance? clojure.lang.BigInt v) (instance? java.math.BigInteger v) (decimal? v))
+    (throw (ex-info (str "Unsupported number literal (out of 64-bit range or BigDecimal): " v) {}))
+    (string? v)
+    (add-const! [:string v] (str "rt_str_perm(" (c-string v) ", " (byte-len v) ")"))
+    (keyword? v)
+    (add-const! [:keyword v] (str "rt_keyword(" (if (namespace v) (c-string (namespace v)) "NULL")
+                                  ", " (c-string (name v)) ")"))
+    (symbol? v)
+    (add-const! [:symbol v] (str "rt_symbol(" (if (namespace v) (c-string (namespace v)) "NULL")
+                                 ", " (c-string (name v)) ")"))
+    (char? v)
+    (if (< (int v) 128)
+      (str "rt_char(" (int v) ")")
+      (add-const! [:char v] (str "rt_char(" (int v) ")")))
+    (instance? java.util.regex.Pattern v)
+    (add-const! [:regex (str v)] (str "rt_re_pattern(" (const-expr (str v)) ")"))
+    (and (seq? v) (empty? v)) "EMPTY_V"
+    (seq? v) (add-const! nil (str "rt_list_n(" (array-arg (map const-expr v)) ")"))
+    (vector? v) (add-const! nil (str "rt_vector_n(" (array-arg (map const-expr v)) ")"))
+    (map? v) (add-const! nil (str "rt_hash_map_n(" (array-arg (map const-expr (mapcat identity v))) ")"))
+    (set? v) (add-const! nil (str "rt_hash_set_n(" (array-arg (map const-expr v)) ")"))
+    :else (throw (ex-info (str "Cannot emit constant: " (pr-str v)) {}))))
+
+;; ----------------------------------------------------------- primitives
+
+(defn- ident? [s] (re-matches #"[A-Za-z_][A-Za-z0-9_]*" s))
+
+(defn- apply-template [c args]
+  (if (ident? c)
+    (str c "(" (str/join ", " args) ")")
+    (reduce (fn [s [i a]] (str/replace s (str "%" (inc i)) a))
+            c
+            (reverse (map-indexed vector args)))))
+
+(defn- prim-wrapper
+  "Name of a static function object wrapping primitive `sym` (created once)."
+  [sym {:keys [arities varargs fold]}]
+  (or (get-in @*ctx* [:prim-wrappers sym])
+      (let [n (count (:prim-wrappers @*ctx*))
+            fname (str "pw_" n)
+            oname (str "pv_" n)
+            sb (StringBuilder.)]
+        (binding [*sb* sb *indent* ""]
+          (line "static V " fname "(V self, int argc, V *argv) {")
+          (indented
+           (line "(void)argv;")
+           (line "switch (argc) {")
+           (doseq [[n c] (sort-by key arities)]
+             (line "case " n ": {"
+                   (apply str (map #(str " V a" % " = argv[" % "];") (range n)))
+                   (apply str (map #(str " argv[" % "] = NIL;") (range n)))
+                   " return " (apply-template c (map #(str "a" %) (range n))) "; }"))
+           (line "}")
+           (when (or varargs fold)
+             ;; argv may be the shared rt_argbuf, which user code run by the
+             ;; primitive (e.g. realizing a lazy seq) would overwrite
+             (line "V *args = __builtin_alloca(sizeof(V) * (argc ? argc : 1));")
+             (line "for (int i = 0; i < argc; i++) { args[i] = argv[i]; argv[i] = NIL; }"))
+           (cond
+             varargs (line "return " varargs "(argc, args);")
+             fold (do (line "if (argc > 2) { V acc = " fold "(args[0], args[1]);")
+                      (line "  for (int i = 2; i < argc; i++) acc = " fold "(acc, args[i]);")
+                      (line "  return acc; }")
+                      (line "rt_arity_error(self, argc);"))
+             :else (line "rt_arity_error(self, argc);")))
+          (line "}")
+          (line "static Fn " oname " = {{T_FN, 0}, " fname ", " (c-string (str (if (namespace sym) sym (str "clojure.core/" sym)))) ", 0};"))
+        (let [ref (str "((V)&" oname ")")]
+          (swap! *ctx* #(-> % (assoc-in [:prim-wrappers sym] ref) (update :wrapper-defs conj (str sb))))
+          ref))))
+
+;; --------------------------------------------------------------- emitter
+
+(declare emit-expr emit-to emit-fn-create)
+
+(defn- global-ref [id] (str "G[" id "]"))
+
+(defn- deliver [dest expr]
+  (case (first dest)
+    :return (line "return " expr ";")
+    :assign (line (second dest) " = " expr ";")
+    :discard (when-not (re-matches #"[A-Za-z_][A-Za-z0-9_\[\]]*|NIL|TRUE_V|FALSE_V|EMPTY_V|FIX\(.*\)" expr)
+               (line "(void)" expr ";"))))
+
+(defn- call-expr
+  "C expression for a call node whose arguments are already atoms."
+  [node]
+  (case (:op node)
+    :prim-call
+    (let [args (mapv emit-expr (:args node))]
+      (cond
+        (:fold node) (reduce (fn [acc a] (str (:fold node) "(" acc ", " a ")")) args)
+        (:varargs node) (str (:varargs node) "(" (array-arg args) ")")
+        :else (apply-template (:c node) args)))
+    :invoke
+    (let [f (emit-expr (:fn node))
+          args (mapv emit-expr (:args node))]
+      (if (<= (count args) 64)
+        (do (doseq [[i a] (map-indexed vector args)]
+              (line "rt_argbuf[" i "] = " a ";"))
+            (str "rt_call(" f ", " (count args) ", " (if (seq args) "rt_argbuf" "NULL") ")"))
+        (str "rt_call(" f ", " (array-arg args) ")")))))
+
+(defn emit-expr
+  "Emits the statements computing `node`; returns a C expression for its value
+  that is cheap and side-effect free (a variable or a constant)."
+  [node]
+  (case (:op node)
+    :const (const-expr (:val node))
+    :local (:cname node)
+    :global (global-ref (:id node))
+    :prim-val (prim-wrapper (:sym node) (:spec node))
+    (:prim-call :invoke)
+    (let [e (call-expr node) t (tmp "v")]
+      (line "V " t " = " e ";")
+      t)
+    :throw
+    (let [e (emit-expr (:expr node))]
+      (line "rt_throw(" e ");")
+      "NIL")
+    :fn (emit-fn-create node)
+    (let [t (tmp "r")]
+      (line "V " t " = NIL;")
+      (emit-to node [:assign t])
+      t)))
+
+(defn- emit-try [node dest]
+  (let [res (tmp "try")
+        h (tmp "h")
+        fin (:finally node)
+        pending (tmp "pend")
+        has-pending (tmp "haspend")
+        dispatch (fn []
+                   (let [ex (tmp "ex")]
+                     (line "V " ex " = rt_exc;")
+                     (doseq [[i {:keys [class cname body]}] (map-indexed vector (:catches node))]
+                       (line (if (zero? i) "" "} else ") "if (rt_exc_matches(" ex ", " (c-string class) ")) {")
+                       (indented
+                        (line "V " cname " = " ex ";")
+                        (emit-to body [:assign res])))
+                     (if (seq (:catches node))
+                       (line "} else {")
+                       (line "{"))
+                     (indented
+                      (if fin
+                        (do (line has-pending " = 1;") (line pending " = " ex ";"))
+                        (line "rt_throw(" ex ");")))
+                     (line "}")))]
+    (line "volatile V " res " = NIL;")
+    (when fin
+      (line "volatile V " pending " = NIL;")
+      (line "volatile int " has-pending " = 0;"))
+    (line "{")
+    (indented
+     (line "rt_handler " h ";")
+     (line "rt_push_handler(&" h ");")
+     (line "if (!RT_SETJMP(" h ".jb)) {")
+     (indented
+      (emit-to (:body node) [:assign res])
+      (line "rt_pop_handler(&" h ");"))
+     (line "} else {")
+     (indented
+      (if fin
+        (let [h2 (tmp "h")]
+          (line "rt_handler " h2 ";")
+          (line "rt_push_handler(&" h2 ");")
+          (line "if (!RT_SETJMP(" h2 ".jb)) {")
+          (indented (dispatch) (line "rt_pop_handler(&" h2 ");"))
+          (line "} else {")
+          (indented (line has-pending " = 1;") (line pending " = rt_exc;"))
+          (line "}"))
+        (dispatch)))
+     (line "}"))
+    (line "}")
+    (when fin
+      (emit-to fin [:discard])
+      (line "if (" has-pending ") rt_throw(" pending ");"))
+    (deliver dest res)))
+
+(defn emit-to [node dest]
+  (case (:op node)
+    :if
+    (let [c (emit-expr (:test node))]
+      (line "if (TRUTHY(" c ")) {")
+      (indented (emit-to (:then node) dest))
+      (line "} else {")
+      (indented (emit-to (:else node) dest))
+      (line "}"))
+
+    :do
+    (do (doseq [s (:statements node)] (emit-to s [:discard]))
+        (emit-to (:ret node) dest))
+
+    :let
+    (do (doseq [[cname init] (:bindings node)]
+          (line "V " cname " = " (emit-expr init) ";"))
+        (emit-to (:body node) dest))
+
+    :loop
+    (do (doseq [[cname init] (:bindings node)]
+          (line "V " cname " = " (emit-expr init) ";"))
+        (line (:label node) ": ;")
+        (emit-to (:body node) dest))
+
+    :recur
+    (let [vals (mapv emit-expr (:args node))
+          tmps (mapv (fn [v] (let [t (tmp "rc")] (line "V " t " = " v ";") t)) vals)]
+      (doseq [[target t] (map vector (:targets node) tmps)]
+        (line target " = " t ";"))
+      (line "goto " (:label node) ";"))
+
+    :letfn
+    (let [created (mapv (fn [[cname fnode]]
+                          (let [free (:order @(:free fnode))]
+                            (line "V " cname " = rt_make_fn(" (:id fnode) ", " (c-string (:name fnode)) ", " (count free) ");")
+                            [cname fnode free]))
+                        (:bindings node))]
+      (doseq [[cname fnode free] created]
+        (swap! *ctx* update :pending-fns (fnil conj []) fnode)
+        (doseq [[i v] (map-indexed vector free)]
+          (line "FN_FREE(" cname ", " i ") = " v ";")))
+      (emit-to (:body node) dest))
+
+    :def
+    (do (when (:init node)
+          (line (global-ref (:id node)) " = " (emit-expr (:init node)) ";"))
+        (deliver dest "NIL"))
+
+    :throw
+    (line "rt_throw(" (emit-expr (:expr node)) ");")
+
+    :set-global
+    (let [v (emit-expr (:val node))]
+      (line (global-ref (:id node)) " = " v ";")
+      (deliver dest v))
+
+    :try (emit-try node dest)
+
+    (:prim-call :invoke)
+    (deliver dest (call-expr node))
+
+    (deliver dest (emit-expr node))))
+
+;; ------------------------------------------------------------ functions
+
+(defn- emit-fn-body [node]
+  (let [sb (StringBuilder.)
+        free (:order @(:free node))]
+    (binding [*sb* sb *indent* ""]
+      (line "static V " (:id node) "(V self, int argc, V *argv) {")
+      (indented
+       (line "(void)self; (void)argv;")
+       (doseq [[i v] (map-indexed vector free)]
+         (line "V " v " = FN_FREE(self, " i ");"))
+       (when (:self node)
+         (line "V " (:self node) " = self;"))
+       (let [arities (sort-by (fn [a] [(if (:rest a) 1 0) (count (:params a))]) (:arities node))]
+         (doseq [{:keys [params rest label body]} arities]
+           (line (if rest
+                   (str "if (argc >= " (count params) ") {")
+                   (str "if (argc == " (count params) ") {")))
+           (indented
+            (doseq [[i p] (map-indexed vector params)]
+              (line "V " p " = argv[" i "];"))
+            (when rest
+              (line "V " rest " = rt_list_from_array(argc - " (count params) ", argv + " (count params) ");"))
+            ;; drop the caller's references so lazy seq heads are not retained
+            (line "for (int i_ = 0; i_ < argc; i_++) argv[i_] = NIL;")
+            (line label ": ;")
+            (emit-to body [:return]))
+           (line "}")))
+       (line "rt_arity_error(self, argc);"))
+      (line "}"))
+    (swap! *ctx* #(-> %
+                      (update :fn-decls conj (str "static V " (:id node) "(V self, int argc, V *argv);"))
+                      (update :fn-defs conj (str sb))))))
+
+(defn- flush-pending-fns []
+  (loop []
+    (when-let [fns (seq (:pending-fns @*ctx*))]
+      (swap! *ctx* assoc :pending-fns [])
+      (doseq [f fns] (emit-fn-body f))
+      (recur))))
+
+(defn emit-fn-create [node]
+  (let [free (:order @(:free node))
+        t (tmp "fn")]
+    (swap! *ctx* update :pending-fns (fnil conj []) node)
+    (line "V " t " = rt_make_fn(" (:id node) ", " (c-string (:name node)) ", " (count free) ");")
+    (doseq [[i v] (map-indexed vector free)]
+      (line "FN_FREE(" t ", " i ") = " v ";"))
+    t))
+
+;; --------------------------------------------------------------- program
+
+(defn emit-program
+  "items: seq of analyzed top-level nodes, in execution order.
+  n-globals: size of the global table. main-id: global id of -main or nil."
+  [items n-globals main-id]
+  (binding [*ctx* (new-ctx)]
+    (let [tops (vec (map-indexed
+                     (fn [i node]
+                       (let [sb (StringBuilder.)
+                             name (str "top_" i)]
+                         (binding [*sb* sb *indent* ""]
+                           (line "static void " name "(void) {")
+                           (indented (emit-to node [:discard]))
+                           (line "}"))
+                         (flush-pending-fns)
+                         [name (str sb)]))
+                     items))
+          {:keys [consts fn-decls fn-defs wrapper-defs]} @*ctx*
+          out (StringBuilder.)]
+      (binding [*sb* out *indent* ""]
+        (line "/* Generated by cclojure. */")
+        (line "#include \"cclj.h\"")
+        (line "#include <math.h>")
+        (line "")
+        (line "static V K[" (max 1 (count consts)) "];")
+        (line "static V G[" (max 1 n-globals) "];")
+        (line "")
+        (doseq [d fn-decls] (line d))
+        (line "")
+        (doseq [w wrapper-defs] (.append out w))
+        (line "")
+        (doseq [d fn-defs] (.append out d) (line ""))
+        (doseq [[_ body] tops] (.append out body))
+        (line "")
+        (line "static void init_constants(void) {")
+        (indented (doseq [[i c] (map-indexed vector consts)] (line "K[" i "] = " c ";")))
+        (line "}")
+        (line "")
+        (line "static void program(void) {")
+        (indented
+         (line "rt_gc_add_root(K, sizeof K);")
+         (line "rt_gc_add_root(G, sizeof G);")
+         (line "init_constants();")
+         (doseq [[name _] tops] (line name "();"))
+         (when main-id
+           (line "rt_apply_n(2, (V[]){G[" main-id "], rt_command_line_args});")))
+        (line "}")
+        (line "")
+        (line "int main(int argc, char **argv) { return rt_main(argc, argv, program); }"))
+      (str out))))

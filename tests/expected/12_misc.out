@@ -1,0 +1,17 @@
+(1 2 3) (2 3) (1 3)
+true {1 :a}
+{:a [2 3 {:b 4}]}
+{:a 1, :b {:c 2}}
+java.lang.Long java.lang.String clojure.lang.Keyword java.lang.Double nil
+true true true false true true true true
+true false true true true true
+true true
+-1 1 0 -1
+0 true 10
+true true
+:later-value
+1
+(a b c) [x y] sym :kw (1 2 3) ()
+[1 2] {:a 1} #{1} {:z 1, :a 2}
+:with space :ns/kw kw a
+81

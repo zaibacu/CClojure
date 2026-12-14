@@ -1,0 +1,7 @@
+.cpcache/
+.nrepl-port
+*.o
+*.a
+# build outputs of example programs
+examples/*
+!examples/*.clj

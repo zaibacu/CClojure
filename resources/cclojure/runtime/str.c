@@ -1,0 +1,1003 @@
+/* str.c - strings, symbols, keywords, chars, regex, printing and IO. */
+#include "cclj.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <math.h>
+
+/* ---------------------------------------------------------------- Buf */
+
+void buf_put(Buf *b, const char *s, size_t n) {
+  if (b->len + n + 1 > b->cap) {
+    size_t nc = b->cap ? b->cap * 2 : 64;
+    while (nc < b->len + n + 1) nc *= 2;
+    b->data = realloc(b->data, nc);
+    b->cap = nc;
+  }
+  memcpy(b->data + b->len, s, n);
+  b->len += n;
+  b->data[b->len] = 0;
+}
+void buf_puts(Buf *b, const char *s) { buf_put(b, s, strlen(s)); }
+void buf_putc(Buf *b, char c) { buf_put(b, &c, 1); }
+static V buf_to_str(Buf *b) {
+  V s = rt_str_from(b->data ? b->data : "", (int64_t)b->len);
+  free(b->data);
+  b->data = NULL; b->len = b->cap = 0;
+  return s;
+}
+
+/* ------------------------------------------------------------ strings */
+
+static Str *str_alloc(int64_t len, bool perm) {
+  size_t sz = sizeof(Str) + (size_t)len + 1;
+  Str *s = perm ? rt_alloc_perm(sz) : rt_alloc(sz);
+  s->h.tag = T_STRING; s->len = len; s->ncp = -1;
+  return s;
+}
+V rt_str_from(const char *p, int64_t len) {
+  Str *s = str_alloc(len, false);
+  memcpy(s->data, p, (size_t)len);
+  return (V)s;
+}
+V rt_str_cstr(const char *p) { return rt_str_from(p, (int64_t)strlen(p)); }
+V rt_str_perm(const char *p, int64_t len) {
+  Str *s = str_alloc(len, true);
+  memcpy(s->data, p, (size_t)len);
+  return (V)s;
+}
+static Str *as_str(V v, const char *op) {
+  if (rt_type(v) != T_STRING) {
+    Buf b = {0};
+    rt_print_to(&b, v, true);
+    rt_error("java.lang.ClassCastException", "%s: expected a string, got %s", op, b.data ? b.data : "nil");
+  }
+  return (Str *)v;
+}
+const char *rt_cstr(V s) { return as_str(s, "string op")->data; }
+
+/* ----------------------------------------------------- symbols/keywords */
+
+typedef struct { V *items; size_t cap, n; } Intern;
+static Intern kw_tab, sym_tab;
+
+static uint32_t hstr(const char *s) {
+  uint32_t h = 2166136261u;
+  while (*s) { h ^= (uint8_t)*s++; h *= 16777619u; }
+  return h;
+}
+static bool named_is(V v, const char *ns, const char *name) {
+  Named *n = (Named *)v;
+  if ((ns == NULL) != (n->ns == NIL)) return false;
+  if (ns && strcmp(((Str *)n->ns)->data, ns)) return false;
+  return !strcmp(((Str *)n->name)->data, name);
+}
+static V intern(Intern *t, uint32_t tag, const char *ns, const char *name) {
+  if ((t->n + 1) * 2 > t->cap) {
+    size_t oc = t->cap;
+    V *old = t->items;
+    t->cap = oc ? oc * 2 : 256;
+    t->items = calloc(t->cap, sizeof(V));
+    for (size_t i = 0; i < oc; i++) {
+      if (!old[i]) continue;
+      Named *n = (Named *)old[i];
+      uint32_t h = hstr(((Str *)n->name)->data) ^ (n->ns ? hstr(((Str *)n->ns)->data) * 31 : 0);
+      size_t j = h & (t->cap - 1);
+      while (t->items[j]) j = (j + 1) & (t->cap - 1);
+      t->items[j] = old[i];
+    }
+    free(old);
+  }
+  uint32_t h = hstr(name) ^ (ns ? hstr(ns) * 31 : 0);
+  size_t j = h & (t->cap - 1);
+  while (t->items[j]) {
+    if (named_is(t->items[j], ns, name)) return t->items[j];
+    j = (j + 1) & (t->cap - 1);
+  }
+  Named *n = rt_alloc_perm(sizeof(Named));
+  n->h.tag = tag;
+  n->ns = ns ? rt_str_perm(ns, (int64_t)strlen(ns)) : NIL;
+  n->name = rt_str_perm(name, (int64_t)strlen(name));
+  t->items[j] = (V)n;
+  t->n++;
+  return (V)n;
+}
+V rt_keyword(const char *ns, const char *name) { return intern(&kw_tab, T_KEYWORD, ns, name); }
+V rt_symbol(const char *ns, const char *name) { return intern(&sym_tab, T_SYMBOL, ns, name); }
+
+static V make_named(V a, V b, bool kw) {
+  const char *ns = b ? (a ? rt_cstr(a) : NULL) : NULL;
+  const char *name;
+  if (b) name = rt_cstr(b);
+  else {
+    int t = rt_type(a);
+    if (t == T_KEYWORD || t == T_SYMBOL) {
+      Named *n = (Named *)a;
+      return kw ? rt_keyword(n->ns ? rt_cstr(n->ns) : NULL, rt_cstr(n->name))
+                : rt_symbol(n->ns ? rt_cstr(n->ns) : NULL, rt_cstr(n->name));
+    }
+    if (t == T_NIL) return NIL;
+    const char *full = rt_cstr(a);
+    const char *slash = strchr(full, '/');
+    if (slash && slash != full && slash[1]) {
+      char *nsb = strndup(full, (size_t)(slash - full));
+      V r = kw ? rt_keyword(nsb, slash + 1) : rt_symbol(nsb, slash + 1);
+      free(nsb);
+      return r;
+    }
+    name = full;
+  }
+  return kw ? rt_keyword(ns, name) : rt_symbol(ns, name);
+}
+V rt_keyword1(V a) { return make_named(a, NIL, true); }
+V rt_keyword2(V a, V b) { return make_named(a, b, true); }
+V rt_symbol1(V a) { return make_named(a, NIL, false); }
+V rt_symbol2(V a, V b) { return make_named(a, b, false); }
+V rt_name(V a) {
+  int t = rt_type(a);
+  if (t == T_STRING) return a;
+  if (t == T_KEYWORD || t == T_SYMBOL) return ((Named *)a)->name;
+  rt_error("java.lang.ClassCastException", "name: not a named thing");
+}
+V rt_namespace(V a) {
+  int t = rt_type(a);
+  if (t == T_KEYWORD || t == T_SYMBOL) return ((Named *)a)->ns;
+  rt_error("java.lang.ClassCastException", "namespace: not a named thing");
+}
+static int64_t gensym_counter = 1000;
+V rt_gensym1(V prefix) {
+  char tmp[256];
+  snprintf(tmp, sizeof tmp, "%s%lld", prefix ? rt_cstr(prefix) : "G__", (long long)gensym_counter++);
+  return rt_symbol(NULL, tmp);
+}
+V rt_gensym0(void) { return rt_gensym1(NIL); }
+
+/* --------------------------------------------------------------- chars */
+
+static Char ascii_chars[128];
+V rt_char(uint32_t cp) {
+  if (cp < 128) {
+    Char *c = &ascii_chars[cp];
+    c->h.tag = T_CHAR; c->cp = cp;
+    return (V)c;
+  }
+  Char *c = NEW(Char, T_CHAR);
+  c->cp = cp;
+  return (V)c;
+}
+static void put_utf8(Buf *b, uint32_t cp) {
+  char t[4];
+  if (cp < 0x80) { buf_putc(b, (char)cp); return; }
+  if (cp < 0x800) { t[0] = (char)(0xC0 | (cp >> 6)); t[1] = (char)(0x80 | (cp & 0x3F)); buf_put(b, t, 2); return; }
+  if (cp < 0x10000) {
+    t[0] = (char)(0xE0 | (cp >> 12)); t[1] = (char)(0x80 | ((cp >> 6) & 0x3F)); t[2] = (char)(0x80 | (cp & 0x3F));
+    buf_put(b, t, 3);
+    return;
+  }
+  t[0] = (char)(0xF0 | (cp >> 18)); t[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+  t[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); t[3] = (char)(0x80 | (cp & 0x3F));
+  buf_put(b, t, 4);
+}
+V rt_to_char(V v) {
+  if (rt_type(v) == T_CHAR) return v;
+  return rt_char((uint32_t)rt_to_i64(v));
+}
+V rt_char_code(V v) { return FIX(((Char *)rt_to_char(v))->cp); }
+V rt_char_is(V which, V c) {
+  if (rt_type(c) != T_CHAR) rt_error("java.lang.ClassCastException", "expected a character");
+  uint32_t cp = ((Char *)c)->cp;
+  bool r = false;
+  switch (FIXVAL(which)) {
+  case 0: r = cp < 128 && isdigit((int)cp); break;
+  case 1: r = cp < 128 ? isalpha((int)cp) : cp > 0xBF; break;
+  case 2: r = cp < 128 && (isspace((int)cp) || (cp >= 0x1C && cp <= 0x1F)); break;
+  case 3: r = cp < 128 ? isupper((int)cp) : false; break;
+  case 4: r = cp < 128 ? islower((int)cp) : false; break;
+  case 5: r = cp < 128 ? isalnum((int)cp) : cp > 0xBF; break;
+  }
+  return BOOL(r);
+}
+
+/* ------------------------------------------------------------ printing */
+
+/* Java's Double.toString; `tagged` selects Clojure's ##Inf / ##NaN printing */
+static void print_double_x(Buf *b, double d, bool tagged) {
+  if (isnan(d)) { buf_puts(b, tagged ? "##NaN" : "NaN"); return; }
+  if (isinf(d)) { buf_puts(b, d > 0 ? (tagged ? "##Inf" : "Infinity") : (tagged ? "##-Inf" : "-Infinity")); return; }
+  if (d == 0) { buf_puts(b, signbit(d) ? "-0.0" : "0.0"); return; }
+  /* shortest representation that round-trips */
+  char tmp[64];
+  int prec;
+  for (prec = 1; prec <= 17; prec++) {
+    snprintf(tmp, sizeof tmp, "%.*e", prec - 1, d);
+    if (strtod(tmp, NULL) == d) break;
+  }
+  /* tmp = [-]D.DDDDe[+-]XX ; extract digits and exponent */
+  char digits[32];
+  int nd = 0, exp10;
+  const char *p = tmp;
+  bool neg = false;
+  if (*p == '-') { neg = true; p++; }
+  for (; *p && *p != 'e'; p++) if (isdigit((unsigned char)*p)) digits[nd++] = *p;
+  exp10 = atoi(p + 1);
+  while (nd > 1 && digits[nd - 1] == '0') nd--;
+  digits[nd] = 0;
+  if (neg) buf_putc(b, '-');
+  double ad = fabs(d);
+  if (ad >= 1e-3 && ad < 1e7) {
+    if (exp10 >= 0) {
+      for (int i = 0; i <= exp10; i++) buf_putc(b, i < nd ? digits[i] : '0');
+      buf_putc(b, '.');
+      if (nd > exp10 + 1) buf_put(b, digits + exp10 + 1, (size_t)(nd - exp10 - 1));
+      else buf_putc(b, '0');
+    } else {
+      buf_puts(b, "0.");
+      for (int i = 0; i < -exp10 - 1; i++) buf_putc(b, '0');
+      buf_put(b, digits, (size_t)nd);
+    }
+  } else {
+    buf_putc(b, digits[0]);
+    buf_putc(b, '.');
+    if (nd > 1) buf_put(b, digits + 1, (size_t)(nd - 1));
+    else buf_putc(b, '0');
+    char e[16];
+    snprintf(e, sizeof e, "E%d", exp10);
+    buf_puts(b, e);
+  }
+}
+
+static void print_double(Buf *b, double d) { print_double_x(b, d, true); }
+
+/* str / format %s use toString, which differs from printing only for doubles */
+static void to_string(Buf *b, V v) {
+  if (rt_type(v) == T_DOUBLE) print_double_x(b, ((Double *)v)->d, false);
+  else rt_print_to(b, v, false);
+}
+
+static void print_str_readably(Buf *b, Str *s) {
+  buf_putc(b, '"');
+  for (int64_t i = 0; i < s->len; i++) {
+    char c = s->data[i];
+    switch (c) {
+    case '"': buf_puts(b, "\\\""); break;
+    case '\\': buf_puts(b, "\\\\"); break;
+    case '\n': buf_puts(b, "\\n"); break;
+    case '\t': buf_puts(b, "\\t"); break;
+    case '\r': buf_puts(b, "\\r"); break;
+    case '\b': buf_puts(b, "\\b"); break;
+    case '\f': buf_puts(b, "\\f"); break;
+    default: buf_putc(b, c);
+    }
+  }
+  buf_putc(b, '"');
+}
+
+static void print_named(Buf *b, V v) {
+  Named *n = (Named *)v;
+  if (v->tag == T_KEYWORD) buf_putc(b, ':');
+  if (n->ns) { buf_put(b, ((Str *)n->ns)->data, (size_t)((Str *)n->ns)->len); buf_putc(b, '/'); }
+  buf_put(b, ((Str *)n->name)->data, (size_t)((Str *)n->name)->len);
+}
+
+static void print_seq(Buf *b, V s, bool r, const char *open, const char *close) {
+  buf_puts(b, open);
+  bool first = true;
+  for (s = rt_seq(s); s; s = rt_next(s)) {
+    if (!first) buf_putc(b, ' ');
+    first = false;
+    rt_print_to(b, rt_first(s), r);
+  }
+  buf_puts(b, close);
+}
+
+void rt_print_to(Buf *b, V v, bool r) {
+  char tmp[64];
+  switch (rt_type(v)) {
+  case T_NIL: buf_puts(b, "nil"); return;
+  case T_TRUE: buf_puts(b, "true"); return;
+  case T_FALSE: buf_puts(b, "false"); return;
+  case T_LONG: snprintf(tmp, sizeof tmp, "%lld", (long long)rt_to_i64(v)); buf_puts(b, tmp); return;
+  case T_DOUBLE: print_double(b, ((Double *)v)->d); return;
+  case T_RATIO:
+    snprintf(tmp, sizeof tmp, "%lld/%lld", (long long)((Ratio *)v)->num, (long long)((Ratio *)v)->den);
+    buf_puts(b, tmp);
+    return;
+  case T_CHAR: {
+    uint32_t cp = ((Char *)v)->cp;
+    if (!r) { put_utf8(b, cp); return; }
+    switch (cp) {
+    case '\n': buf_puts(b, "\\newline"); return;
+    case ' ': buf_puts(b, "\\space"); return;
+    case '\t': buf_puts(b, "\\tab"); return;
+    case '\r': buf_puts(b, "\\return"); return;
+    case '\b': buf_puts(b, "\\backspace"); return;
+    case '\f': buf_puts(b, "\\formfeed"); return;
+    }
+    buf_putc(b, '\\');
+    put_utf8(b, cp);
+    return;
+  }
+  case T_STRING:
+    if (r) print_str_readably(b, (Str *)v);
+    else buf_put(b, ((Str *)v)->data, (size_t)((Str *)v)->len);
+    return;
+  case T_KEYWORD: case T_SYMBOL: print_named(b, v); return;
+  case T_EMPTY: case T_CONS: case T_LAZY: case T_VSEQ: case T_RSEQ: print_seq(b, v, r, "(", ")"); return;
+  case T_VECTOR: print_seq(b, v, r, "[", "]"); return;
+  case T_ARRAY: buf_puts(b, "#object[\"[Ljava.lang.Object;\"]"); return;
+  case T_SET: print_seq(b, v, r, "#{", "}"); return;
+  case T_AMAP: case T_HMAP: {
+    buf_putc(b, '{');
+    bool first = true;
+    for (V s = rt_seq(v); s; s = rt_next(s)) {
+      if (!first) buf_puts(b, ", ");
+      first = false;
+      V e = rt_first(s);
+      rt_print_to(b, rt_key(e), r);
+      buf_putc(b, ' ');
+      rt_print_to(b, rt_val(e), r);
+    }
+    buf_putc(b, '}');
+    return;
+  }
+  case T_FN:
+    buf_puts(b, "#object[");
+    buf_puts(b, ((Fn *)v)->name ? ((Fn *)v)->name : "fn");
+    buf_puts(b, "]");
+    return;
+  case T_ATOM: case T_VOLATILE:
+    buf_puts(b, v->tag == T_ATOM ? "#object[clojure.lang.Atom {:status :ready, :val " : "#object[clojure.lang.Volatile {:status :ready, :val ");
+    rt_print_to(b, ((Atom *)v)->val, true);
+    buf_puts(b, "}]");
+    return;
+  case T_DELAY:
+    if (((Lazy *)v)->realized) {
+      buf_puts(b, "#object[clojure.lang.Delay {:status :ready, :val ");
+      rt_print_to(b, ((Lazy *)v)->val, true);
+      buf_puts(b, "}]");
+    } else buf_puts(b, "#object[clojure.lang.Delay {:status :pending, :val nil}]");
+    return;
+  case T_REDUCED:
+    buf_puts(b, "#object[clojure.lang.Reduced {:status :ready, :val ");
+    rt_print_to(b, ((Reduced *)v)->val, true);
+    buf_puts(b, "}]");
+    return;
+  case T_REGEX:
+    buf_puts(b, "#\"");
+    buf_put(b, ((Str *)((Regex *)v)->src)->data, (size_t)((Str *)((Regex *)v)->src)->len);
+    buf_putc(b, '"');
+    return;
+  case T_EXC: {
+    Exc *e = (Exc *)v;
+    buf_puts(b, "#error {:cause ");
+    rt_print_to(b, e->msg, true);
+    if (e->data) { buf_puts(b, ", :data "); rt_print_to(b, e->data, true); }
+    buf_puts(b, ", :via [{:type ");
+    buf_puts(b, e->cls);
+    buf_puts(b, "}]}");
+    return;
+  }
+  }
+  buf_puts(b, "#<unknown>");
+}
+
+/* ----------------------------------------------------------------- output */
+
+#define MAX_OUT 64
+static Buf out_stack[MAX_OUT];
+int rt_out_depth = 0;
+
+static void out_write(const char *s, size_t n) {
+  if (rt_out_depth > 0) buf_put(&out_stack[rt_out_depth - 1], s, n);
+  else fwrite(s, 1, n, stdout);
+}
+void rt_flush_all(void) { fflush(stdout); }
+
+V rt_push_out(void) {
+  if (rt_out_depth == MAX_OUT) rt_error("java.lang.IllegalStateException", "with-out-str nested too deeply");
+  Buf *b = &out_stack[rt_out_depth++];
+  b->len = 0;
+  if (b->data) b->data[0] = 0;
+  return NIL;
+}
+V rt_pop_out(void) {
+  if (!rt_out_depth) return rt_str_from("", 0);
+  Buf *b = &out_stack[--rt_out_depth];
+  V s = rt_str_from(b->data ? b->data : "", (int64_t)b->len);
+  b->len = 0;
+  return s;
+}
+
+static void print_args(Buf *b, int n, V *a, bool r) {
+  for (int i = 0; i < n; i++) {
+    if (i) buf_putc(b, ' ');
+    rt_print_to(b, a[i], r);
+  }
+}
+static V emit_args(int n, V *a, bool r, bool nl) {
+  Buf b = {0};
+  print_args(&b, n, a, r);
+  if (nl) buf_putc(&b, '\n');
+  if (b.len) out_write(b.data, b.len);
+  free(b.data);
+  return NIL;
+}
+V rt_println_n(int n, V *a) { return emit_args(n, a, false, true); }
+V rt_print_n(int n, V *a) { return emit_args(n, a, false, false); }
+V rt_prn_n(int n, V *a) { return emit_args(n, a, true, true); }
+V rt_pr_n(int n, V *a) { return emit_args(n, a, true, false); }
+V rt_newline(void) { out_write("\n", 1); return NIL; }
+V rt_flush(void) { if (!rt_out_depth) fflush(stdout); return NIL; }
+V rt_print_err_n(int n, V *a) {
+  fflush(stdout);
+  Buf b = {0};
+  print_args(&b, n, a, false);
+  buf_putc(&b, '\n');
+  fwrite(b.data, 1, b.len, stderr);
+  free(b.data);
+  return NIL;
+}
+static V args_str(int n, V *a, bool r, bool nl) {
+  Buf b = {0};
+  print_args(&b, n, a, r);
+  if (nl) buf_putc(&b, '\n');
+  return buf_to_str(&b);
+}
+V rt_pr_str_n(int n, V *a) { return args_str(n, a, true, false); }
+V rt_prn_str_n(int n, V *a) { return args_str(n, a, true, true); }
+V rt_print_str_n(int n, V *a) { return args_str(n, a, false, false); }
+V rt_println_str_n(int n, V *a) { return args_str(n, a, false, true); }
+
+V rt_str_n(int n, V *a) {
+  if (n == 1 && rt_type(a[0]) == T_STRING) return a[0];
+  Buf b = {0};
+  for (int i = 0; i < n; i++)
+    if (a[i] != NIL) to_string(&b, a[i]);
+  return buf_to_str(&b);
+}
+
+V rt_read_line(void) {
+  fflush(stdout);
+  char *line = NULL;
+  size_t cap = 0;
+  ssize_t n = getline(&line, &cap, stdin);
+  if (n < 0) { free(line); return NIL; }
+  if (n && line[n - 1] == '\n') n--;
+  if (n && line[n - 1] == '\r') n--;
+  V s = rt_str_from(line, n);
+  free(line);
+  return s;
+}
+V rt_slurp(V path) {
+  FILE *f = fopen(rt_cstr(path), "rb");
+  if (!f) rt_error("java.io.FileNotFoundException", "%s (No such file or directory)", rt_cstr(path));
+  Buf b = {0};
+  char tmp[8192];
+  size_t n;
+  while ((n = fread(tmp, 1, sizeof tmp, f)) > 0) buf_put(&b, tmp, n);
+  fclose(f);
+  return buf_to_str(&b);
+}
+static V spit_mode(V path, V content, const char *mode) {
+  FILE *f = fopen(rt_cstr(path), mode);
+  if (!f) rt_error("java.io.FileNotFoundException", "%s (cannot open)", rt_cstr(path));
+  Buf b = {0};
+  rt_print_to(&b, content, false);
+  fwrite(b.data, 1, b.len, f);
+  free(b.data);
+  fclose(f);
+  return NIL;
+}
+V rt_spit(V path, V content) { return spit_mode(path, content, "wb"); }
+V rt_spit_append(V path, V content) { return spit_mode(path, content, "ab"); }
+
+/* -------------------------------------------------------------- format */
+
+static void group_digits(Buf *b, const char *num) {
+  const char *p = num;
+  if (*p == '-' || *p == '+') buf_putc(b, *p++);
+  const char *dot = strchr(p, '.');
+  size_t intlen = dot ? (size_t)(dot - p) : strlen(p);
+  for (size_t i = 0; i < intlen; i++) {
+    buf_putc(b, p[i]);
+    if ((intlen - i - 1) % 3 == 0 && i + 1 < intlen) buf_putc(b, ',');
+  }
+  if (dot) buf_puts(b, dot);
+}
+
+V rt_format_n(int n, V *a) {
+  if (n < 1) rt_error("clojure.lang.ArityException", "Wrong number of args (0) passed to: clojure.core/format");
+  const char *f = rt_cstr(a[0]);
+  Buf b = {0};
+  int ai = 1;
+  for (const char *p = f; *p; p++) {
+    if (*p != '%') { buf_putc(&b, *p); continue; }
+    p++;
+    char flags[8] = {0};
+    int nf = 0;
+    while (*p && strchr("-+ 0,#(", *p) && nf < 7) flags[nf++] = *p++;
+    int width = -1, prec = -1;
+    if (isdigit((unsigned char)*p)) { width = 0; while (isdigit((unsigned char)*p)) width = width * 10 + (*p++ - '0'); }
+    if (*p == '.') { p++; prec = 0; while (isdigit((unsigned char)*p)) prec = prec * 10 + (*p++ - '0'); }
+    char conv = *p;
+    if (!conv) break;
+    if (conv == '%') { buf_putc(&b, '%'); continue; }
+    if (conv == 'n') { buf_putc(&b, '\n'); continue; }
+    if (ai >= n) rt_error("java.util.MissingFormatArgumentException", "Format specifier '%%%c'", conv);
+    V arg = a[ai++];
+    bool comma = strchr(flags, ',') != NULL;
+    char cflags[8] = {0};
+    int ncf = 0;
+    for (int i = 0; i < nf; i++) if (flags[i] != ',' && flags[i] != '(') cflags[ncf++] = flags[i];
+    char spec[48], out[512];
+    Buf piece = {0};
+    switch (conv) {
+    case 'd': {
+      if (rt_type(arg) != T_LONG) rt_error("java.util.IllegalFormatConversionException", "d != %s", rt_cstr(((Named *)rt_type_of(arg))->name));
+      snprintf(out, sizeof out, "%lld", (long long)rt_to_i64(arg));
+      if (comma) { group_digits(&piece, out); } else buf_puts(&piece, out);
+      if (strchr(cflags, '+') && rt_to_i64(arg) >= 0) { Buf t = {0}; buf_putc(&t, '+'); buf_puts(&t, piece.data); free(piece.data); piece = t; }
+      break;
+    }
+    case 'f': case 'e': case 'g': case 'E': case 'G': {
+      if (rt_type(arg) == T_LONG) rt_error("java.util.IllegalFormatConversionException", "%c != java.lang.Long", conv);
+      snprintf(spec, sizeof spec, "%%%s.%d%c", strchr(cflags, '+') ? "+" : "", prec < 0 ? 6 : prec, conv);
+      snprintf(out, sizeof out, spec, rt_to_double(arg));
+      if (comma) group_digits(&piece, out); else buf_puts(&piece, out);
+      break;
+    }
+    case 'x': case 'X': case 'o':
+      snprintf(spec, sizeof spec, "%%ll%c", conv);
+      snprintf(out, sizeof out, spec, (long long)rt_to_i64(arg));
+      buf_puts(&piece, out);
+      break;
+    case 'c':
+      put_utf8(&piece, ((Char *)rt_to_char(arg))->cp);
+      break;
+    case 'b': case 'B':
+      buf_puts(&piece, arg == NIL || arg == FALSE_V ? "false" : "true");
+      break;
+    case 's': case 'S':
+      if (arg == NIL) buf_puts(&piece, "null");
+      else to_string(&piece, arg);
+      if (prec >= 0 && piece.len > (size_t)prec) { piece.len = (size_t)prec; piece.data[prec] = 0; }
+      if (conv == 'S') for (size_t i = 0; i < piece.len; i++) piece.data[i] = (char)toupper((unsigned char)piece.data[i]);
+      break;
+    default:
+      rt_error("java.util.UnknownFormatConversionException", "Conversion = '%c'", conv);
+    }
+    const char *body = piece.data ? piece.data : "";
+    int len = (int)strlen(body);
+    if (width > len) {
+      bool left = strchr(cflags, '-') != NULL;
+      bool zero = strchr(cflags, '0') != NULL && !left && strchr("dfeEgGxXo", conv);
+      if (left) { buf_puts(&b, body); for (int i = len; i < width; i++) buf_putc(&b, ' '); }
+      else if (zero) {
+        const char *q = body;
+        if (*q == '-' || *q == '+') buf_putc(&b, *q++);
+        for (int i = len; i < width; i++) buf_putc(&b, '0');
+        buf_puts(&b, q);
+      } else { for (int i = len; i < width; i++) buf_putc(&b, ' '); buf_puts(&b, body); }
+    } else buf_puts(&b, body);
+    free(piece.data);
+  }
+  return buf_to_str(&b);
+}
+
+/* ----------------------------------------------------- string functions */
+
+static int64_t byte_offset(Str *s, int64_t cp_index) {
+  if (s->ncp == s->len || s->ncp < 0) {
+    rt_count_c((V)s);
+    if (s->ncp == s->len) return cp_index;
+  }
+  int64_t i = 0, c = 0;
+  while (i < s->len && c < cp_index) {
+    i++;
+    while (i < s->len && (s->data[i] & 0xC0) == 0x80) i++;
+    c++;
+  }
+  return i;
+}
+static int64_t cp_index_of(Str *s, int64_t byte_off) {
+  int64_t c = 0;
+  for (int64_t i = 0; i < byte_off; i++) if ((s->data[i] & 0xC0) != 0x80) c++;
+  return c;
+}
+
+V rt_subs3(V sv, V start, V end) {
+  Str *s = as_str(sv, "subs");
+  int64_t n = rt_count_c(sv), a = rt_to_i64(start), e = rt_to_i64(end);
+  if (a < 0 || e > n || a > e)
+    rt_error("java.lang.StringIndexOutOfBoundsException", "begin %lld, end %lld, length %lld", (long long)a, (long long)e, (long long)n);
+  int64_t ba = byte_offset(s, a), be = byte_offset(s, e);
+  return rt_str_from(s->data + ba, be - ba);
+}
+V rt_subs2(V s, V start) { return rt_subs3(s, start, rt_count(s)); }
+
+static V map_bytes(V sv, int (*f)(int)) {
+  Str *s = as_str(sv, "case");
+  Str *r = (Str *)rt_str_from(s->data, s->len);
+  for (int64_t i = 0; i < r->len; i++)
+    if (!(r->data[i] & 0x80)) r->data[i] = (char)f((unsigned char)r->data[i]);
+  return (V)r;
+}
+V rt_str_upper(V s) { return map_bytes(s, toupper); }
+V rt_str_lower(V s) { return map_bytes(s, tolower); }
+V rt_str_capitalize(V sv) {
+  Str *s = as_str(sv, "capitalize");
+  if (s->len == 0) return sv;
+  Str *r = (Str *)rt_str_lower(sv);
+  if (!(r->data[0] & 0x80)) r->data[0] = (char)toupper((unsigned char)r->data[0]);
+  return (V)r;
+}
+static bool ws(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' || (c >= 0x1c && c <= 0x1f); }
+V rt_str_trim(V sv) {
+  Str *s = as_str(sv, "trim");
+  int64_t a = 0, e = s->len;
+  while (a < e && ws(s->data[a])) a++;
+  while (e > a && ws(s->data[e - 1])) e--;
+  return rt_str_from(s->data + a, e - a);
+}
+V rt_str_triml(V sv) {
+  Str *s = as_str(sv, "triml");
+  int64_t a = 0;
+  while (a < s->len && ws(s->data[a])) a++;
+  return rt_str_from(s->data + a, s->len - a);
+}
+V rt_str_trimr(V sv) {
+  Str *s = as_str(sv, "trimr");
+  int64_t e = s->len;
+  while (e > 0 && ws(s->data[e - 1])) e--;
+  return rt_str_from(s->data, e);
+}
+V rt_str_trim_newline(V sv) {
+  Str *s = as_str(sv, "trim-newline");
+  int64_t e = s->len;
+  while (e > 0 && (s->data[e - 1] == '\n' || s->data[e - 1] == '\r')) e--;
+  return rt_str_from(s->data, e);
+}
+V rt_str_blank_p(V sv) {
+  if (sv == NIL) return TRUE_V;
+  Str *s = as_str(sv, "blank?");
+  for (int64_t i = 0; i < s->len; i++) if (!ws(s->data[i])) return FALSE_V;
+  return TRUE_V;
+}
+V rt_str_starts_with(V sv, V pv) {
+  Str *s = as_str(sv, "starts-with?"), *p = as_str(pv, "starts-with?");
+  return BOOL(p->len <= s->len && !memcmp(s->data, p->data, (size_t)p->len));
+}
+V rt_str_ends_with(V sv, V pv) {
+  Str *s = as_str(sv, "ends-with?"), *p = as_str(pv, "ends-with?");
+  return BOOL(p->len <= s->len && !memcmp(s->data + s->len - p->len, p->data, (size_t)p->len));
+}
+static int64_t find_bytes(Str *s, Str *p, int64_t from) {
+  if (p->len == 0) return from <= s->len ? from : -1;
+  for (int64_t i = from; i + p->len <= s->len; i++)
+    if (!memcmp(s->data + i, p->data, (size_t)p->len)) return i;
+  return -1;
+}
+V rt_str_includes(V sv, V pv) {
+  Str *p = rt_type(pv) == T_CHAR ? (Str *)rt_str_n(1, &pv) : as_str(pv, "includes?");
+  return BOOL(find_bytes(as_str(sv, "includes?"), p, 0) >= 0);
+}
+V rt_str_index_of3(V sv, V pv, V from) {
+  Str *s = as_str(sv, "index-of");
+  Str *p = rt_type(pv) == T_CHAR ? (Str *)rt_str_n(1, &pv) : as_str(pv, "index-of");
+  int64_t i = find_bytes(s, p, byte_offset(s, rt_to_i64(from)));
+  return i < 0 ? NIL : FIX(cp_index_of(s, i));
+}
+V rt_str_index_of2(V s, V p) { return rt_str_index_of3(s, p, FIX(0)); }
+V rt_str_last_index_of(V sv, V pv) {
+  Str *s = as_str(sv, "last-index-of");
+  Str *p = rt_type(pv) == T_CHAR ? (Str *)rt_str_n(1, &pv) : as_str(pv, "last-index-of");
+  for (int64_t i = s->len - p->len; i >= 0; i--)
+    if (!memcmp(s->data + i, p->data, (size_t)p->len)) return FIX(cp_index_of(s, i));
+  return NIL;
+}
+V rt_str_join2(V sep, V coll) {
+  Buf b = {0};
+  bool first = true;
+  for (V s = rt_seq(coll); s; s = rt_next(s)) {
+    if (!first && sep) rt_print_to(&b, sep, false);
+    first = false;
+    V x = rt_first(s);
+    if (x) rt_print_to(&b, x, false);
+  }
+  return buf_to_str(&b);
+}
+V rt_str_join1(V coll) { return rt_str_join2(NIL, coll); }
+V rt_str_reverse(V sv) {
+  Str *s = as_str(sv, "reverse");
+  Str *r = (Str *)rt_str_from(s->data, s->len);
+  int64_t j = s->len;
+  for (int64_t i = 0; i < s->len;) {
+    int64_t k = i + 1;
+    while (k < s->len && (s->data[k] & 0xC0) == 0x80) k++;
+    j -= (k - i);
+    memcpy(r->data + j, s->data + i, (size_t)(k - i));
+    i = k;
+  }
+  return (V)r;
+}
+V rt_str_escape(V sv, V cmap) {
+  V s = rt_seq(sv);
+  Buf b = {0};
+  for (; s; s = rt_next(s)) {
+    V c = rt_first(s);
+    V args[1] = {c};
+    V r = rt_call(cmap, 1, args);
+    rt_print_to(&b, r ? r : c, false);
+  }
+  return buf_to_str(&b);
+}
+
+/* --------------------------------------------------------------- regex */
+
+/* Translate the common subset of java.util.regex syntax to POSIX ERE. */
+static void translate_class_escape(Buf *o, char c, bool in_bracket) {
+  const char *body = NULL;
+  bool neg = false;
+  switch (c) {
+  case 'd': body = "0-9"; break;
+  case 'D': body = "0-9"; neg = true; break;
+  case 's': body = "[:space:]"; break;
+  case 'S': body = "[:space:]"; neg = true; break;
+  case 'w': body = "[:alnum:]_"; break;
+  case 'W': body = "[:alnum:]_"; neg = true; break;
+  }
+  if (in_bracket) { buf_puts(o, body); return; }
+  buf_puts(o, neg ? "[^" : "[");
+  buf_puts(o, body);
+  buf_putc(o, ']');
+}
+static int translate_regex(const char *src, Buf *o, bool *cap_map, int max_groups) {
+  int ere_groups = 0;
+  for (const char *p = src; *p; p++) {
+    char c = *p;
+    if (c == '\\' && p[1]) {
+      char e = *++p;
+      if (strchr("dDsSwW", e)) translate_class_escape(o, e, false);
+      else if (e == 'n') buf_putc(o, '\n');
+      else if (e == 't') buf_putc(o, '\t');
+      else if (e == 'r') buf_putc(o, '\r');
+      else if (isalnum((unsigned char)e)) buf_putc(o, e);
+      else { buf_putc(o, '\\'); buf_putc(o, e); }
+      continue;
+    }
+    if (c == '[') {
+      buf_putc(o, '[');
+      p++;
+      if (*p == '^') { buf_putc(o, '^'); p++; }
+      Buf inner = {0};
+      bool has_bracket = false, has_dash_end = false;
+      for (; *p && *p != ']'; p++) {
+        if (*p == '\\' && p[1]) {
+          char e = *++p;
+          if (strchr("dsw", e)) translate_class_escape(&inner, e, true);
+          else if (e == ']') has_bracket = true;
+          else if (e == '-') has_dash_end = true;
+          else if (e == 'n') buf_putc(&inner, '\n');
+          else if (e == 't') buf_putc(&inner, '\t');
+          else buf_putc(&inner, e);
+        } else if (*p == '[' && p[1] == ':') {
+          const char *q = strstr(p, ":]");
+          if (q) { buf_put(&inner, p, (size_t)(q + 2 - p)); p = q + 1; }
+        } else buf_putc(&inner, *p);
+      }
+      if (has_bracket) buf_putc(o, ']');
+      if (inner.data) buf_puts(o, inner.data);
+      if (has_dash_end) buf_putc(o, '-');
+      buf_putc(o, ']');
+      free(inner.data);
+      if (!*p) break;
+      continue;
+    }
+    if (c == '(') {
+      bool capturing = true;
+      if (p[1] == '?' && p[2] == ':') { p += 2; capturing = false; }
+      if (ere_groups < max_groups) cap_map[ere_groups] = capturing;
+      ere_groups++;
+      buf_putc(o, '(');
+      continue;
+    }
+    if ((c == '?' || c == '+') && p > src && (p[-1] == '*' || p[-1] == '+' || p[-1] == '?' || p[-1] == '}') && !(p - 1 > src && p[-2] == '\\'))
+      continue; /* lazy / possessive quantifier: drop (POSIX has none) */
+    buf_putc(o, c);
+  }
+  return ere_groups;
+}
+
+#define MAX_GROUPS 32
+typedef struct { Regex r; bool cap[MAX_GROUPS]; int ere_groups; } RegexX;
+
+static V compile_regex(V src, bool anchored) {
+  RegexX *x = rt_alloc_perm(sizeof(RegexX));
+  x->r.h.tag = T_REGEX;
+  x->r.src = rt_str_perm(rt_cstr(src), ((Str *)src)->len);
+  Buf o = {0};
+  if (anchored) buf_puts(&o, "^(");
+  int g = translate_regex(rt_cstr(src), &o, anchored ? x->cap + 1 : x->cap, MAX_GROUPS - 1);
+  if (anchored) { buf_puts(&o, ")$"); x->cap[0] = false; g++; }
+  x->ere_groups = g;
+  int ng = 0;
+  for (int i = 0; i < g && i < MAX_GROUPS; i++) ng += x->cap[i];
+  x->r.ngroups = ng;
+  int rc = regcomp(&x->r.re, o.data ? o.data : "", REG_EXTENDED);
+  if (rc) {
+    char err[256];
+    regerror(rc, &x->r.re, err, sizeof err);
+    rt_error("java.util.regex.PatternSyntaxException", "%s near index 0 in %s", err, rt_cstr(src));
+  }
+  free(o.data);
+  return (V)x;
+}
+V rt_re_pattern(V s) { return rt_type(s) == T_REGEX ? s : compile_regex(s, false); }
+
+static RegexX *as_regex(V re) {
+  if (rt_type(re) != T_REGEX) rt_error("java.lang.ClassCastException", "expected a regex pattern");
+  return (RegexX *)re;
+}
+
+/* run one match at byte offset `from`; fills m (ERE groups) */
+static bool re_exec(RegexX *x, Str *s, int64_t from, regmatch_t *m) {
+  int flags = from > 0 ? REG_NOTBOL : 0;
+  if (regexec(&x->r.re, s->data + from, MAX_GROUPS + 1, m, flags)) return false;
+  for (int i = 0; i <= MAX_GROUPS; i++)
+    if (m[i].rm_so >= 0) { m[i].rm_so += from; m[i].rm_eo += from; }
+  return true;
+}
+static V match_result(RegexX *x, Str *s, regmatch_t *m) {
+  V whole = rt_str_from(s->data + m[0].rm_so, m[0].rm_eo - m[0].rm_so);
+  if (x->r.ngroups == 0) return whole;
+  V items[MAX_GROUPS + 1];
+  int n = 0;
+  items[n++] = whole;
+  for (int g = 0; g < x->ere_groups && g < MAX_GROUPS; g++) {
+    if (!x->cap[g]) continue;
+    regmatch_t *mm = &m[g + 1];
+    items[n++] = mm->rm_so < 0 ? NIL : rt_str_from(s->data + mm->rm_so, mm->rm_eo - mm->rm_so);
+  }
+  return rt_vec_from_array(n, items);
+}
+V rt_re_find(V re, V sv) {
+  RegexX *x = as_regex(re);
+  Str *s = as_str(sv, "re-find");
+  regmatch_t m[MAX_GROUPS + 1];
+  if (!re_exec(x, s, 0, m)) return NIL;
+  return match_result(x, s, m);
+}
+V rt_re_matches(V re, V sv) {
+  RegexX *x = as_regex(re);
+  Str *s = as_str(sv, "re-matches");
+  V anchored = compile_regex(x->r.src, true);
+  RegexX *ax = (RegexX *)anchored;
+  regmatch_t m[MAX_GROUPS + 1];
+  if (!re_exec(ax, s, 0, m) || m[0].rm_so != 0 || m[0].rm_eo != s->len) { regfree(&ax->r.re); return NIL; }
+  V r = match_result(ax, s, m);
+  regfree(&ax->r.re);
+  return r;
+}
+V rt_re_seq(V re, V sv) {
+  RegexX *x = as_regex(re);
+  Str *s = as_str(sv, "re-seq");
+  V out = rt_vec_from_array(0, NULL);
+  int64_t from = 0;
+  regmatch_t m[MAX_GROUPS + 1];
+  while (from <= s->len && re_exec(x, s, from, m)) {
+    out = rt_conj(out, match_result(x, s, m));
+    from = m[0].rm_eo > m[0].rm_so ? m[0].rm_eo : m[0].rm_eo + 1;
+  }
+  return rt_seq(out);
+}
+
+V rt_str_split3(V sv, V sep, V limitv) {
+  Str *s = as_str(sv, "split");
+  int64_t limit = limitv ? rt_to_i64(limitv) : 0;
+  V out = rt_vec_from_array(0, NULL);
+  int64_t start = 0, pos = 0;
+  if (rt_type(sep) == T_REGEX) {
+    RegexX *x = as_regex(sep);
+    regmatch_t m[MAX_GROUPS + 1];
+    while (pos <= s->len && (limit <= 0 || rt_count_c(out) < limit - 1) && re_exec(x, s, pos, m)) {
+      if (m[0].rm_eo == m[0].rm_so) {
+        /* zero-width match: split between characters, never at 0 */
+        if (m[0].rm_so == 0 || m[0].rm_so >= s->len) { pos = m[0].rm_so + 1; if (pos > s->len) break; continue; }
+      }
+      if (!(m[0].rm_so == 0 && m[0].rm_eo == 0))
+        out = rt_conj(out, rt_str_from(s->data + start, m[0].rm_so - start));
+      start = m[0].rm_eo;
+      pos = m[0].rm_eo > m[0].rm_so ? m[0].rm_eo : m[0].rm_eo + 1;
+    }
+  } else {
+    Str *p = as_str(sep, "split");
+    int64_t i;
+    while ((limit <= 0 || rt_count_c(out) < limit - 1) && p->len && (i = find_bytes(s, p, pos)) >= 0) {
+      out = rt_conj(out, rt_str_from(s->data + start, i - start));
+      start = pos = i + p->len;
+    }
+  }
+  out = rt_conj(out, rt_str_from(s->data + start, s->len - start));
+  if (limit == 0) {
+    int64_t n = rt_count_c(out);
+    while (n > 1 && ((Str *)rt_nth2(out, FIX(n - 1)))->len == 0) { out = rt_pop(out); n--; }
+    if (s->len == 0) return rt_vec_from_array(1, (V[]){sv});
+  }
+  return out;
+}
+V rt_str_split2(V s, V sep) { return rt_str_split3(s, sep, NIL); }
+V rt_str_split_lines(V sv) {
+  V parts = rt_str_split2(sv, rt_str_cstr("\n"));
+  V out = rt_vec_from_array(0, NULL);
+  for (V s = rt_seq(parts); s; s = rt_next(s)) {
+    Str *p = (Str *)rt_first(s);
+    int64_t n = p->len;
+    if (n && p->data[n - 1] == '\r') n--;
+    out = rt_conj(out, rt_str_from(p->data, n));
+  }
+  return out;
+}
+
+static void append_replacement(Buf *b, V repl, Str *s, regmatch_t *m, RegexX *x) {
+  if (rt_type(repl) == T_STRING) {
+    Str *r = (Str *)repl;
+    for (int64_t i = 0; i < r->len; i++) {
+      if (r->data[i] == '\\' && i + 1 < r->len) { buf_putc(b, r->data[++i]); continue; }
+      if (r->data[i] == '$' && i + 1 < r->len && isdigit((unsigned char)r->data[i + 1])) {
+        int g = r->data[++i] - '0';
+        int ere = 0;
+        if (g > 0) {
+          int seen = 0;
+          for (ere = 0; ere < x->ere_groups; ere++) if (x->cap[ere] && ++seen == g) break;
+          ere++;
+        }
+        regmatch_t *mm = &m[ere];
+        if (mm->rm_so >= 0) buf_put(b, s->data + mm->rm_so, (size_t)(mm->rm_eo - mm->rm_so));
+        continue;
+      }
+      buf_putc(b, r->data[i]);
+    }
+  } else {
+    V mr = match_result(x, s, m);
+    V r = rt_call(repl, 1, &mr);
+    rt_print_to(b, r, false);
+  }
+}
+
+static V replace_impl(V sv, V match, V repl, bool all) {
+  Str *s = as_str(sv, "replace");
+  Buf b = {0};
+  if (rt_type(match) == T_REGEX) {
+    RegexX *x = as_regex(match);
+    regmatch_t m[MAX_GROUPS + 1];
+    int64_t pos = 0, copied = 0;
+    while (pos <= s->len && re_exec(x, s, pos, m)) {
+      buf_put(&b, s->data + copied, (size_t)(m[0].rm_so - copied));
+      append_replacement(&b, repl, s, m, x);
+      copied = m[0].rm_eo;
+      if (m[0].rm_eo == m[0].rm_so) {
+        if (m[0].rm_eo < s->len) buf_putc(&b, s->data[m[0].rm_eo]);
+        copied = m[0].rm_eo + 1;
+        pos = m[0].rm_eo + 1;
+      } else pos = m[0].rm_eo;
+      if (!all) break;
+    }
+    if (copied < s->len) buf_put(&b, s->data + copied, (size_t)(s->len - copied));
+    return buf_to_str(&b);
+  }
+  V ms = rt_type(match) == T_CHAR ? rt_str_n(1, &match) : match;
+  V rs = rt_type(repl) == T_CHAR ? rt_str_n(1, &repl) : repl;
+  Str *p = as_str(ms, "replace"), *r = as_str(rs, "replace");
+  int64_t pos = 0, i;
+  while (p->len && (i = find_bytes(s, p, pos)) >= 0) {
+    buf_put(&b, s->data + pos, (size_t)(i - pos));
+    buf_put(&b, r->data, (size_t)r->len);
+    pos = i + p->len;
+    if (!all) break;
+  }
+  buf_put(&b, s->data + pos, (size_t)(s->len - pos));
+  return buf_to_str(&b);
+}
+V rt_str_replace(V s, V m, V r) { return replace_impl(s, m, r, true); }
+V rt_str_replace_first(V s, V m, V r) { return replace_impl(s, m, r, false); }

@@ -1,0 +1,8 @@
+output: [42 10 -100 -14]
+env: ([x 6] [y 42] [z -14])
+error: undefined variable q
+error: expected op = but got {:type :num, :value 4}
+[{:type :let} {:type :ident, :value a} {:type :num, :value 1} {:type :op, :value =} {:type :num, :value 3}]
+([alice 70] [bob 0] [carol 80])
+[[insufficient funds {:account bob, :amount 500}]]
+carol: 80, alice: 70, bob: 0

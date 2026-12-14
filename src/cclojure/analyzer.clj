@@ -1,0 +1,468 @@
+(ns cclojure.analyzer
+  "Turns (macroexpanded) Clojure forms into an AST of maps keyed by :op.
+
+  Every local gets a unique C name. Each fn node records, in its :free atom,
+  the outer locals it closes over (closure conversion), so the emitter can
+  copy them into the function object when it is created."
+  (:require [cclojure.macros :as m]
+            [cclojure.prims :as p]
+            [clojure.string :as str]))
+
+(def ^:dynamic *state*
+  "atom: {:core-globals {sym info} :user-globals {sym info} :next-global n
+          :macros {sym fn} :aliases {sym ns-sym} :refers {sym full-sym}
+          :ns sym :mode :core|:user :counter n}"
+  nil)
+
+(def ^:dynamic *refs* "atom: set of global ids referenced by the current top-level form" nil)
+
+(def ^:dynamic *form* "innermost form being analyzed, for error messages" nil)
+
+(defn new-state []
+  (atom {:core-globals {} :user-globals {} :next-global 0 :macros {}
+         :aliases {} :refers {} :ns 'user :mode :core :counter 0}))
+
+(defn error [msg & [data]]
+  (throw (ex-info msg (merge {:cclojure/error true
+                              :form *form*
+                              :line (:line (meta *form*))}
+                             data))))
+
+;; ----------------------------------------------------------------- names
+
+(def ^:private char-map
+  {\- "_" \? "_Q" \! "_B" \* "_S" \> "_G" \< "_L" \= "_E" \+ "_P" \/ "_D"
+   \. "_" \' "_q" \& "_A" \% "_pc" \# "_H" \$ "_Dl" \_ "_"})
+
+(defn mangle [s]
+  (let [s (apply str (map (fn [c]
+                            (cond (or (Character/isLetterOrDigit c)) (if (< (int c) 128) (str c) "X")
+                                  :else (get char-map c "X")))
+                          (str s)))]
+    (if (or (empty? s) (Character/isDigit (first s))) (str "_" s) s)))
+
+(defn uniq [base]
+  (let [n (:counter (swap! *state* update :counter inc))]
+    (str (mangle base) "_" n)))
+
+;; -------------------------------------------------------------- globals
+
+(defn- user-mode? [] (= :user (:mode @*state*)))
+
+(defn- define-global! [sym]
+  (let [k (if (user-mode?) :user-globals :core-globals)]
+    (or (get-in @*state* [k sym])
+        (let [id (:next-global @*state*)
+              info {:id id :sym sym
+                    :name (if (user-mode?) (str (:ns @*state*) "/" sym)
+                              (if (namespace sym) (str sym) (str "clojure.core/" sym)))}]
+          (swap! *state* #(-> % (assoc-in [k sym] info) (update :next-global inc)))
+          info))))
+
+(defn- global-node [info]
+  (when *refs* (swap! *refs* conj (:id info)))
+  {:op :global :id (:id info) :sym (:sym info)})
+
+(defn- core-lookup [sym]
+  (if-let [info (get-in @*state* [:core-globals sym])]
+    (global-node info)
+    (if-let [spec (get p/prims sym)]
+      {:op :prim-val :sym sym :spec spec}
+      (when (contains? p/static-fields sym)
+        {:op :const :val (get p/static-fields sym)}))))
+
+(defn- normalize-ns [ns-str]
+  (let [s (get (:aliases @*state*) (symbol ns-str) (symbol ns-str))
+        s (str s)]
+    (cond (str/starts-with? s "java.lang.") (subs s 10)
+          (= s "clojure.lang.Numbers") "Math"
+          :else s)))
+
+(defn- resolve-qualified [sym]
+  (let [ns (normalize-ns (namespace sym))
+        nm (symbol (name sym))]
+    (cond
+      (= ns "clojure.core") (core-lookup nm)
+      (or (= ns (str (:ns @*state*))) (= ns "user"))
+      (if-let [info (get-in @*state* [:user-globals nm])]
+        (global-node info)
+        (core-lookup nm))
+      :else (core-lookup (symbol ns (name sym))))))
+
+(defn- local-node [sym info env]
+  (let [d (:depth info) cd (:depth env)]
+    (when (< d cd)
+      (doseq [i (range d cd)]
+        (swap! (nth (:scopes env) i)
+               (fn [s] (if ((:set s) (:cname info))
+                         s
+                         (-> s (update :order conj (:cname info)) (update :set conj (:cname info))))))))
+    {:op :local :cname (:cname info) :sym sym}))
+
+(defn resolve-symbol [sym env]
+  (or (when-not (namespace sym)
+        (when-let [info (get-in env [:locals sym])]
+          (local-node sym info env)))
+      (if (namespace sym)
+        (resolve-qualified sym)
+        (or (when (user-mode?)
+              (when-let [info (get-in @*state* [:user-globals sym])]
+                (global-node info)))
+            (when-let [full (get-in @*state* [:refers sym])]
+              (resolve-qualified full))
+            (core-lookup sym)))
+      (error (str "Unable to resolve symbol: " sym " in this context"))))
+
+;; ------------------------------------------------------------------ AST
+
+(defn const [v] {:op :const :val v})
+
+(declare analyze)
+
+(defn- non-tail [env] (assoc env :loop nil))
+
+(defn- analyze-body [forms env]
+  (let [forms (seq forms)]
+    (cond
+      (nil? forms) (const nil)
+      (nil? (next forms)) (analyze (first forms) env)
+      :else {:op :do
+             :statements (mapv #(analyze % (non-tail env)) (butlast forms))
+             :ret (analyze (last forms) env)})))
+
+(defn- bind-local [env sym]
+  (when (or (not (symbol? sym)) (namespace sym))
+    (error (str "Can't let qualified name or non-symbol: " sym)))
+  (let [cname (uniq sym)]
+    [(assoc-in env [:locals sym] {:cname cname :depth (:depth env)}) cname]))
+
+(defn- analyze-let [[_ bindings & body] env]
+  (when-not (and (vector? bindings) (even? (count bindings)))
+    (error "let* requires an even number of forms in binding vector"))
+  (loop [pairs (partition 2 bindings) env env out []]
+    (if-let [[[sym init] & more] (seq pairs)]
+      (let [init-node (analyze init (non-tail env))
+            [env' cname] (bind-local env sym)]
+        (recur more env' (conj out [cname init-node])))
+      {:op :let :bindings out :body (analyze-body body env)})))
+
+(defn- analyze-loop [[_ bindings & body] env]
+  (when-not (and (vector? bindings) (even? (count bindings)))
+    (error "loop* requires an even number of forms in binding vector"))
+  (loop [pairs (partition 2 bindings) env env out []]
+    (if-let [[[sym init] & more] (seq pairs)]
+      (let [init-node (analyze init (non-tail env))
+            [env' cname] (bind-local env sym)]
+        (recur more env' (conj out [cname init-node])))
+      (let [label (uniq "loop")]
+        {:op :loop :label label :bindings out
+         :body (analyze-body body (assoc env :loop {:label label :targets (mapv first out)}))}))))
+
+(defn- analyze-recur [[_ & args] env]
+  (let [{:keys [label targets] :as target} (:loop env)]
+    (when-not target (error "Can only recur from tail position"))
+    (when-not (= (count args) (count targets))
+      (error (str "Mismatched argument count to recur, expected: " (count targets)
+                  " args, got: " (count args))))
+    {:op :recur :label label :targets targets
+     :args (mapv #(analyze % (non-tail env)) args)}))
+
+(defn- analyze-fn [[_ & more :as form] env def-name]
+  (let [[nm arities] (if (symbol? (first more)) [(first more) (rest more)] [nil more])
+        arities (if (vector? (first arities)) [arities] arities)
+        depth (inc (:depth env))
+        scope (atom {:order [] :set #{}})
+        self-cname (when nm (uniq nm))
+        base-env (cond-> (assoc env :depth depth :scopes (conj (:scopes env) scope) :loop nil)
+                   nm (assoc-in [:locals nm] {:cname self-cname :depth depth}))
+        id (uniq (str "fn_" (or nm def-name "anon")))
+        arity-nodes
+        (mapv (fn [arity]
+                (when-not (and (seq? arity) (vector? (first arity)))
+                  (error (str "Invalid fn arity: " (pr-str arity))))
+                (let [[params & body] arity
+                      [fixed rest-part] (split-with #(not= '& %) params)
+                      rest-sym (second rest-part)
+                      _ (when (and (seq rest-part) (or (nil? rest-sym) (> (count rest-part) 2)))
+                          (error (str "Invalid variadic parameter list: " (pr-str params))))
+                      [env fixed-c] (reduce (fn [[e cs] s] (let [[e' c] (bind-local e s)] [e' (conj cs c)]))
+                                            [base-env []] fixed)
+                      [env rest-c] (if rest-sym (bind-local env rest-sym) [env nil])
+                      label (uniq "arity")
+                      targets (cond-> fixed-c rest-c (conj rest-c))]
+                  {:params fixed-c :rest rest-c :label label
+                   :body (analyze-body body (assoc env :loop {:label label :targets targets}))}))
+              arities)
+        variadic (filter :rest arity-nodes)
+        fixed-counts (map (comp count :params) (remove :rest arity-nodes))]
+    (when (> (count variadic) 1) (error "Can't have more than 1 variadic overload"))
+    (when (not= (count fixed-counts) (count (distinct fixed-counts)))
+      (error "Can't have 2 overloads with same arity"))
+    (when (and (seq variadic) (seq fixed-counts)
+               (> (apply max fixed-counts) (count (:params (first variadic)))))
+      (error "Can't have fixed arity function with more params than variadic function"))
+    {:op :fn :id id
+     :name (str (if (user-mode?) (:ns @*state*) "clojure.core") "/" (or def-name nm "fn"))
+     :self self-cname :arities arity-nodes :free scope}))
+
+(defn- analyze-letfn [[_ bindings & body] env]
+  (let [pairs (partition 2 bindings)
+        [env' cnames] (reduce (fn [[e cs] [s _]] (let [[e' c] (bind-local e s)] [e' (conj cs c)]))
+                              [env []] pairs)
+        fns (mapv (fn [[s f] c]
+                    (let [n (analyze f (non-tail env'))]
+                      (when-not (= :fn (:op n)) (error "letfn bindings must be functions"))
+                      [c n]))
+                  pairs cnames)]
+    {:op :letfn :bindings fns :body (analyze-body body env')}))
+
+(defn- class-name [sym]
+  (let [s (str sym)
+        simple (last (str/split s #"\."))]
+    (get p/exception-classes simple s)))
+
+(defn- analyze-try [[_ & forms] env]
+  (let [catch? #(and (seq? %) (= 'catch (first %)))
+        finally? #(and (seq? %) (= 'finally (first %)))
+        body (take-while #(not (or (catch? %) (finally? %))) forms)
+        tail (drop (count body) forms)
+        catches (filter catch? tail)
+        fin (first (filter finally? tail))
+        env (non-tail env)]
+    {:op :try
+     :body (analyze-body body env)
+     :catches (mapv (fn [[_ cls sym & cbody]]
+                      (let [[env' cname] (bind-local env sym)]
+                        {:class (class-name cls) :cname cname :body (analyze-body cbody env')}))
+                    catches)
+     :finally (when fin (analyze-body (rest fin) env))}))
+
+(defn- prim-call [sym spec args]
+  (let [n (count args)
+        {:keys [arities varargs fold]} spec]
+    (cond
+      (contains? arities n) {:op :prim-call :c (get arities n) :args args}
+      (and fold (> n 2)) {:op :prim-call :fold fold :args args}
+      varargs {:op :prim-call :varargs varargs :args args}
+      :else (error (str "Wrong number of args (" n ") passed to: " sym)))))
+
+(defn- analyze-def [[_ sym & more] env]
+  (when-not (symbol? sym) (error "First argument to def must be a Symbol"))
+  (let [sym (if (user-mode?) (symbol (name sym)) sym)
+        info (define-global! sym)
+        init (if (and (string? (first more)) (next more)) (second more) (first more))
+        init-node (when (seq more)
+                    (let [form init]
+                      (if (and (seq? form) (#{'fn* 'fn 'clojure.core/fn} (first form)))
+                        (analyze-fn (if (= 'fn* (first form)) form (m/expand-fn form))
+                                    (assoc (non-tail env) :loop nil)
+                                    (name sym))
+                        (analyze form (non-tail env)))))]
+    (when *refs* (swap! *refs* disj (:id info)))
+    {:op :def :id (:id info) :sym sym :init init-node}))
+
+(defn- define-macro! [[_ name & more]]
+  (let [more (if (string? (first more)) (rest more) more)
+        more (if (map? (first more)) (rest more) more)
+        arities (if (vector? (first more)) [more] more)
+        fn-form (list* 'fn (map (fn [[params & body]] (list* (into '[&form &env] params) body)) arities))
+        f (binding [*ns* (the-ns 'cclojure.macro-host)]
+            (try (eval fn-form)
+                 (catch Exception e
+                   (error (str "Could not compile macro " name ": " (.getMessage (or (.getCause e) e)))))))]
+    (swap! *state* assoc-in [:macros (symbol (clojure.core/name name))] f)
+    (const nil)))
+
+(defn- handle-ns! [[_ ns-name & clauses]]
+  (swap! *state* assoc :ns ns-name)
+  (doseq [c clauses :when (and (seq? c) (= :require (first c)))
+          spec (rest c)]
+    (let [[lib & opts] (if (sequential? spec) spec [spec])
+          {:keys [as refer]} (apply hash-map opts)]
+      (when as (swap! *state* assoc-in [:aliases as] lib))
+      (when (sequential? refer)
+        (doseq [r refer] (swap! *state* assoc-in [:refers r] (symbol (str lib) (str r)))))))
+  (const nil))
+
+(defn user-macro [sym]
+  (when (user-mode?)
+    (let [s (if (and (namespace sym) (#{(str (:ns @*state*)) "user"} (namespace sym)))
+              (symbol (name sym))
+              sym)]
+      (when-not (namespace s) (get-in @*state* [:macros s])))))
+
+(defn- shadowed-by-global? [sym]
+  (and (nil? (namespace sym))
+       (or (and (user-mode?) (get-in @*state* [:user-globals sym]))
+           (get-in @*state* [:core-globals sym]))))
+
+(defn macro-fn
+  "Returns an expander (fn [form] ...) if `sym` names a macro, else nil."
+  [sym env]
+  (when (and (symbol? sym) (not (get-in env [:locals sym])) (not (shadowed-by-global? sym)))
+    (if-let [f (user-macro sym)]
+      (fn [form] (apply f form nil (rest form)))
+      (if-let [f (m/own-macro sym)]
+        f
+        (when-let [f (m/host-macro sym)]
+          (fn [form] (apply f form nil (rest form))))))))
+
+(def special-forms
+  '#{def if do let* loop* recur fn* letfn* quote throw try var new set! ns in-ns
+     require import refer-clojure defmacro exception-instance? monitor-enter monitor-exit})
+
+(defn- analyze-interop [[op & args :as form] env]
+  (let [nm (name op)]
+    (cond
+      ;; (.method obj args)
+      (and (str/starts-with? nm ".") (> (count nm) 1) (not= nm ".."))
+      (if-let [target (get p/methods (symbol nm))]
+        (analyze (with-meta (list* (if (namespace target) target (symbol "clojure.core" (name target))) args)
+                   (meta form))
+                 env)
+        (error (str "Unsupported Java interop method: " nm)))
+      ;; (Class. args)
+      (and (str/ends-with? nm ".") (> (count nm) 1))
+      (analyze (with-meta (list* 'new (symbol (subs nm 0 (dec (count nm)))) args) (meta form)) env))))
+
+(defn- analyze-new [[_ cls & args] env]
+  (let [full (class-name cls)
+        args (mapv #(analyze % (non-tail env)) args)]
+    (cond
+      (= full "clojure.lang.ExceptionInfo")
+      (prim-call 'ex-info (get p/prims 'ex-info) args)
+      (#{"BufferedReader" "java.io.BufferedReader" "InputStreamReader" "java.io.InputStreamReader"
+         "StringReader" "java.io.StringReader" "java.io.FileReader" "FileReader"} (str cls))
+      (or (first args) (const nil))
+      (or (some #{full} (vals p/exception-classes)) (re-find #"(Exception|Error)$" full))
+      {:op :prim-call :c (str "rt_make_exception(\"" full "\", %1)")
+       :args [(or (first args) (const nil))]}
+      :else (error (str "Unsupported Java constructor: " cls)))))
+
+(defn- analyze-set! [[_ target value] env]
+  (let [node (when (symbol? target)
+               (try (resolve-symbol target env) (catch clojure.lang.ExceptionInfo _ nil)))]
+    (cond
+      (= :global (:op node))
+      {:op :set-global :id (:id node) :val (analyze value (non-tail env))}
+      ;; host settings such as *warn-on-reflection*
+      (and (symbol? target) (str/starts-with? (name target) "*"))
+      (const nil)
+      :else (error (str "Can't set! " target)))))
+
+(defn analyze-seq [form env]
+  (let [op (first form)]
+    (cond
+      (and (symbol? op) (special-forms op) (not (get-in env [:locals op])))
+      (case op
+        quote (const (second form))
+        if (do (when-not (<= 3 (count form) 4) (error "Wrong number of args to if"))
+               {:op :if
+                :test (analyze (nth form 1) (non-tail env))
+                :then (analyze (nth form 2) env)
+                :else (analyze (nth form 3 nil) env)})
+        do (analyze-body (rest form) env)
+        let* (analyze-let form env)
+        loop* (analyze-loop form env)
+        recur (analyze-recur form env)
+        fn* (analyze-fn form env nil)
+        letfn* (analyze-letfn form env)
+        def (analyze-def form env)
+        throw {:op :throw :expr (analyze (second form) (non-tail env))}
+        try (analyze-try form env)
+        var (resolve-symbol (second form) env)
+        new (analyze-new form env)
+        set! (analyze-set! form env)
+        ns (handle-ns! form)
+        (in-ns require import refer-clojure monitor-enter monitor-exit) (const nil)
+        defmacro (define-macro! form)
+        exception-instance?
+        {:op :prim-call :c (str "BOOL(rt_exc_matches(%1, \"" (nth form 2) "\"))")
+         :args [(analyze (second form) (non-tail env))]})
+
+      (and (symbol? op) (macro-fn op env))
+      (let [expanded (try ((macro-fn op env) form)
+                          (catch clojure.lang.ExceptionInfo e (throw e))
+                          (catch Exception e
+                            (error (str "Error expanding macro " op ": " (.getMessage e)))))]
+        (binding [*form* (if (instance? clojure.lang.IObj expanded)
+                           (vary-meta expanded #(merge (meta form) %))
+                           expanded)]
+          (analyze expanded env)))
+
+      (and (symbol? op) (not (get-in env [:locals op]))
+           (or (str/starts-with? (name op) ".") (str/ends-with? (name op) "."))
+           (> (count (name op)) 1))
+      (analyze-interop form env)
+
+      :else
+      (let [fnode (analyze op (non-tail env))
+            args (mapv #(analyze % (non-tail env)) (rest form))]
+        (if (= :prim-val (:op fnode))
+          (prim-call (:sym fnode) (:spec fnode) args)
+          {:op :invoke :fn fnode :args args})))))
+
+(defn- all-const? [nodes] (every? #(= :const (:op %)) nodes))
+
+(defn analyze [form env]
+  (binding [*form* (if (and (seq? form) (meta form)) form *form*)]
+    (cond
+      (symbol? form)
+      (case (symbol (name form))
+        *command-line-args* {:op :prim-call :c "rt_command_line()" :args []}
+        *in* (const :cclojure/stdin)
+        (resolve-symbol form env))
+
+      (seq? form)
+      (if (empty? form) (const ()) (analyze-seq form env))
+
+      (vector? form)
+      (let [items (mapv #(analyze % (non-tail env)) form)]
+        (if (all-const? items)
+          (const (mapv :val items))
+          {:op :prim-call :varargs "rt_vector_n" :args items}))
+
+      (map? form)
+      (let [items (mapv #(analyze % (non-tail env)) (mapcat identity form))]
+        (if (all-const? items)
+          (const (apply array-map (map :val items)))
+          {:op :prim-call :varargs "rt_hash_map_n" :args items}))
+
+      (set? form)
+      (let [items (mapv #(analyze % (non-tail env)) form)]
+        (if (all-const? items)
+          (const (set (map :val items)))
+          {:op :prim-call :varargs "rt_hash_set_n" :args items}))
+
+      (or (nil? form) (boolean? form) (number? form) (string? form) (keyword? form)
+          (char? form) (instance? java.util.regex.Pattern form))
+      (const form)
+
+      :else (error (str "Unsupported literal: " (pr-str form) " (" (type form) ")")))))
+
+;; ------------------------------------------------------------ top level
+
+(def empty-env {:locals {} :depth 0 :scopes [] :loop nil})
+
+(defn- expand-head [form]
+  (loop [form form]
+    (if (and (seq? form) (symbol? (first form)) (not (special-forms (first form))))
+      (if-let [f (macro-fn (first form) empty-env)]
+        (recur (binding [*form* form] (f form)))
+        form)
+      form)))
+
+(defn analyze-toplevel
+  "Analyzes one top-level form; returns a seq of
+  {:node ast :defines id-or-nil :refs #{ids} :mode kw}."
+  [form]
+  (let [form (binding [*form* form] (expand-head form))]
+    (if (and (seq? form) (= 'do (first form)))
+      (doall (mapcat analyze-toplevel (rest form)))
+      (binding [*refs* (atom #{})
+                *form* form]
+        (let [node (analyze form empty-env)]
+          [{:node node
+            :defines (when (= :def (:op node)) (:id node))
+            :refs @*refs*
+            :mode (:mode @*state*)}])))))

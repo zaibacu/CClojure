@@ -1,0 +1,13 @@
+level 0
+level 1
+level 2
+level 1
+level 0
+level 0 after throw
+5
+:mocked
+:real
+>> nested 1
+> plain
+level 3
+x=42

@@ -1,0 +1,1021 @@
+/* coll.c - sequences, lists, vectors, maps, sets, lazy seqs, atoms. */
+#include "cclj.h"
+#include <stdlib.h>
+#include <string.h>
+
+static void bad_type(const char *op, V v) __attribute__((noreturn));
+static void bad_type(const char *op, V v) {
+  V t = rt_type_of(v);
+  rt_error("java.lang.IllegalArgumentException", "%s not supported on type: %s", op,
+           t ? rt_cstr(((Named *)t)->name) : "nil");
+}
+
+/* ------------------------------------------------------------- vectors */
+
+static VBuf *vbuf_new(int64_t cap) {
+  if (cap < 4) cap = 4;
+  VBuf *b = rt_alloc(sizeof(VBuf) + sizeof(V) * (size_t)cap);
+  b->h.tag = T_VBUF; b->cap = cap; b->fill = 0;
+  return b;
+}
+static V vec_make(VBuf *b, int64_t n) {
+  Vector *v = NEW(Vector, T_VECTOR);
+  v->buf = b; v->count = n;
+  return (V)v;
+}
+V rt_vec_from_array(int64_t n, V *items) {
+  VBuf *b = vbuf_new(n);
+  if (n) memcpy(b->items, items, sizeof(V) * (size_t)n);
+  b->fill = n;
+  return vec_make(b, n);
+}
+static V empty_vector(void) { return vec_make(vbuf_new(4), 0); }
+
+/* Vectors share an append-only buffer: conj appends in place when this
+ * vector owns the tail of the buffer, so building vectors is amortised O(1)
+ * while older versions stay valid (they only see their first `count` items). */
+static V vec_conj(V vv, V x) {
+  Vector *v = (Vector *)vv;
+  VBuf *b = v->buf;
+  if (v->count == b->fill && b->fill < b->cap) {
+    b->items[b->fill++] = x;
+    return vec_make(b, v->count + 1);
+  }
+  VBuf *nb = vbuf_new(v->count < 4 ? 8 : v->count * 2);
+  memcpy(nb->items, b->items, sizeof(V) * (size_t)v->count);
+  nb->items[v->count] = x;
+  nb->fill = v->count + 1;
+  return vec_make(nb, v->count + 1);
+}
+static V vec_assoc(V vv, int64_t i, V x) {
+  Vector *v = (Vector *)vv;
+  if (i == v->count) return vec_conj(vv, x);
+  if (i < 0 || i > v->count) rt_error("java.lang.IndexOutOfBoundsException", "Index %lld out of bounds for length %lld", (long long)i, (long long)v->count);
+  VBuf *nb = vbuf_new(v->count);
+  memcpy(nb->items, v->buf->items, sizeof(V) * (size_t)v->count);
+  nb->items[i] = x;
+  nb->fill = v->count;
+  return vec_make(nb, v->count);
+}
+static V vseq_make(V vec, int64_t i, int tag) {
+  VSeq *s = NEW(VSeq, (uint32_t)tag);
+  s->vec = vec; s->i = i;
+  return (V)s;
+}
+
+/* -------------------------------------------------------------- lists */
+
+static V list_cons(V x, V rest, int64_t count) {
+  Cons *c = NEW(Cons, T_CONS);
+  c->first = x; c->rest = rest; c->count = count;
+  return (V)c;
+}
+
+V rt_list_n(int n, V *a) {
+  V l = EMPTY_V;
+  for (int i = n - 1; i >= 0; i--) l = list_cons(a[i], l, n - i);
+  return l;
+}
+
+static bool is_seq_type(V c) {
+  int t = rt_type(c);
+  return t == T_CONS || t == T_EMPTY || t == T_LAZY || t == T_VSEQ || t == T_RSEQ;
+}
+
+V rt_cons(V x, V coll) {
+  if (coll == NIL) return list_cons(x, EMPTY_V, 1);
+  if (is_seq_type(coll)) return list_cons(x, coll, -1);
+  V s = rt_seq(coll);
+  return list_cons(x, s ? s : EMPTY_V, -1);
+}
+
+/* ---------------------------------------------------------------- lazy */
+
+V rt_make_lazy(V fn) {
+  Lazy *l = NEW(Lazy, T_LAZY);
+  l->fn = fn;
+  return (V)l;
+}
+static V lazy_sval(V lv) {
+  Lazy *l = (Lazy *)lv;
+  if (!l->realized) {
+    V v = rt_call(l->fn, 0, NULL);
+    v = rt_seq(v);
+    l->val = v; l->fn = NIL; l->realized = 1;
+  }
+  return l->val;
+}
+V rt_make_delay(V fn) {
+  Lazy *l = NEW(Lazy, T_DELAY);
+  l->fn = fn;
+  return (V)l;
+}
+V rt_force(V d) {
+  if (rt_type(d) != T_DELAY) return d;
+  Lazy *l = (Lazy *)d;
+  if (!l->realized) {
+    V v = rt_call(l->fn, 0, NULL);
+    l->val = v; l->fn = NIL; l->realized = 1;
+  }
+  return l->val;
+}
+V rt_realized_p(V d) {
+  int t = rt_type(d);
+  if (t == T_LAZY || t == T_DELAY) return BOOL(((Lazy *)d)->realized);
+  return TRUE_V;
+}
+
+/* ----------------------------------------------------------------- maps */
+
+#define AMAP_MAX 8
+static Obj hsub_marker = {T_NIL, 0xC0DE};
+#define HSUB ((V)&hsub_marker)
+
+static inline bool keq(V a, V b) { return a == b || rt_equiv(a, b); }
+
+static AMap *amap_new(int64_t n) {
+  AMap *m = rt_alloc(sizeof(AMap) + sizeof(V) * 2 * (size_t)n);
+  m->h.tag = T_AMAP; m->count = n;
+  return m;
+}
+static int64_t amap_index(AMap *m, V k) {
+  for (int64_t i = 0; i < m->count; i++) if (m->kvs[2 * i] == k) return i;
+  for (int64_t i = 0; i < m->count; i++) if (keq(m->kvs[2 * i], k)) return i;
+  return -1;
+}
+
+static HNode *hnode_new(uint32_t n) {
+  HNode *nd = rt_alloc(sizeof(HNode) + sizeof(V) * 2 * n);
+  nd->h.tag = T_HNODE; nd->n = n;
+  return nd;
+}
+static HColl *hcoll_new(uint32_t h, uint32_t n) {
+  HColl *c = rt_alloc(sizeof(HColl) + sizeof(V) * 2 * n);
+  c->h.tag = T_HCOLL; c->hash = h; c->n = n;
+  return c;
+}
+
+static V node_assoc(V node, int shift, uint32_t h, V k, V v, int *added);
+
+static V make_pair_node(int shift, V k1, V v1, uint32_t h1, V k2, V v2, uint32_t h2) {
+  if (h1 == h2 || shift >= 35) {
+    HColl *c = hcoll_new(h1, 2);
+    c->kvs[0] = k1; c->kvs[1] = v1; c->kvs[2] = k2; c->kvs[3] = v2;
+    return (V)c;
+  }
+  int added;
+  V n = (V)hnode_new(0);
+  n = node_assoc(n, shift, h1, k1, v1, &added);
+  return node_assoc(n, shift, h2, k2, v2, &added);
+}
+
+static V node_assoc(V node, int shift, uint32_t h, V k, V v, int *added) {
+  if (node->tag == T_HCOLL) {
+    HColl *c = (HColl *)node;
+    if (c->hash == h) {
+      for (uint32_t i = 0; i < c->n; i++)
+        if (keq(c->kvs[2 * i], k)) {
+          if (c->kvs[2 * i + 1] == v) return node;
+          HColl *nc = hcoll_new(h, c->n);
+          memcpy(nc->kvs, c->kvs, sizeof(V) * 2 * c->n);
+          nc->kvs[2 * i + 1] = v;
+          return (V)nc;
+        }
+      HColl *nc = hcoll_new(h, c->n + 1);
+      memcpy(nc->kvs, c->kvs, sizeof(V) * 2 * c->n);
+      nc->kvs[2 * c->n] = k; nc->kvs[2 * c->n + 1] = v;
+      *added = 1;
+      return (V)nc;
+    }
+    /* different hash: push the collision node one level down */
+    HNode *wrap = hnode_new(1);
+    wrap->bitmap = 1u << ((c->hash >> shift) & 31);
+    wrap->slots[0] = HSUB; wrap->slots[1] = node;
+    return node_assoc((V)wrap, shift, h, k, v, added);
+  }
+  HNode *nd = (HNode *)node;
+  uint32_t bit = 1u << ((h >> shift) & 31);
+  uint32_t idx = (uint32_t)__builtin_popcount(nd->bitmap & (bit - 1));
+  if (!(nd->bitmap & bit)) {
+    HNode *nn = hnode_new(nd->n + 1);
+    nn->bitmap = nd->bitmap | bit;
+    memcpy(nn->slots, nd->slots, sizeof(V) * 2 * idx);
+    nn->slots[2 * idx] = k; nn->slots[2 * idx + 1] = v;
+    memcpy(nn->slots + 2 * idx + 2, nd->slots + 2 * idx, sizeof(V) * 2 * (nd->n - idx));
+    *added = 1;
+    return (V)nn;
+  }
+  V ek = nd->slots[2 * idx], ev = nd->slots[2 * idx + 1];
+  V repl;
+  if (ek == HSUB) {
+    V child = node_assoc(ev, shift + 5, h, k, v, added);
+    if (child == ev) return node;
+    repl = child;
+  } else if (keq(ek, k)) {
+    if (ev == v) return node;
+    HNode *nn = hnode_new(nd->n);
+    nn->bitmap = nd->bitmap;
+    memcpy(nn->slots, nd->slots, sizeof(V) * 2 * nd->n);
+    nn->slots[2 * idx + 1] = v;
+    return (V)nn;
+  } else {
+    *added = 1;
+    repl = make_pair_node(shift + 5, ek, ev, rt_hash32(ek), k, v, h);
+  }
+  HNode *nn = hnode_new(nd->n);
+  nn->bitmap = nd->bitmap;
+  memcpy(nn->slots, nd->slots, sizeof(V) * 2 * nd->n);
+  nn->slots[2 * idx] = HSUB; nn->slots[2 * idx + 1] = repl;
+  return (V)nn;
+}
+
+static bool node_get(V node, int shift, uint32_t h, V k, V *out) {
+  for (;;) {
+    if (node->tag == T_HCOLL) {
+      HColl *c = (HColl *)node;
+      if (c->hash != h) return false;
+      for (uint32_t i = 0; i < c->n; i++)
+        if (keq(c->kvs[2 * i], k)) { *out = c->kvs[2 * i + 1]; return true; }
+      return false;
+    }
+    HNode *nd = (HNode *)node;
+    uint32_t bit = 1u << ((h >> shift) & 31);
+    if (!(nd->bitmap & bit)) return false;
+    uint32_t idx = (uint32_t)__builtin_popcount(nd->bitmap & (bit - 1));
+    V ek = nd->slots[2 * idx];
+    if (ek == HSUB) { node = nd->slots[2 * idx + 1]; shift += 5; continue; }
+    if (keq(ek, k)) { *out = nd->slots[2 * idx + 1]; return true; }
+    return false;
+  }
+}
+
+/* returns NIL when the node becomes empty */
+static V node_dissoc(V node, int shift, uint32_t h, V k, int *removed) {
+  if (node->tag == T_HCOLL) {
+    HColl *c = (HColl *)node;
+    if (c->hash != h) return node;
+    for (uint32_t i = 0; i < c->n; i++)
+      if (keq(c->kvs[2 * i], k)) {
+        *removed = 1;
+        if (c->n == 1) return NIL;
+        HColl *nc = hcoll_new(h, c->n - 1);
+        memcpy(nc->kvs, c->kvs, sizeof(V) * 2 * i);
+        memcpy(nc->kvs + 2 * i, c->kvs + 2 * i + 2, sizeof(V) * 2 * (c->n - i - 1));
+        return (V)nc;
+      }
+    return node;
+  }
+  HNode *nd = (HNode *)node;
+  uint32_t bit = 1u << ((h >> shift) & 31);
+  if (!(nd->bitmap & bit)) return node;
+  uint32_t idx = (uint32_t)__builtin_popcount(nd->bitmap & (bit - 1));
+  V ek = nd->slots[2 * idx];
+  if (ek == HSUB) {
+    V child = nd->slots[2 * idx + 1];
+    V nc = node_dissoc(child, shift + 5, h, k, removed);
+    if (nc == child) return node;
+    if (nc != NIL) {
+      HNode *nn = hnode_new(nd->n);
+      nn->bitmap = nd->bitmap;
+      memcpy(nn->slots, nd->slots, sizeof(V) * 2 * nd->n);
+      nn->slots[2 * idx + 1] = nc;
+      return (V)nn;
+    }
+  } else if (!keq(ek, k)) {
+    return node;
+  } else {
+    *removed = 1;
+  }
+  if (nd->n == 1) return NIL;
+  HNode *nn = hnode_new(nd->n - 1);
+  nn->bitmap = nd->bitmap & ~bit;
+  memcpy(nn->slots, nd->slots, sizeof(V) * 2 * idx);
+  memcpy(nn->slots + 2 * idx, nd->slots + 2 * idx + 2, sizeof(V) * 2 * (nd->n - idx - 1));
+  return (V)nn;
+}
+
+typedef void (*kv_fn)(void *ctx, V k, V v);
+static void node_each(V node, kv_fn f, void *ctx) {
+  if (node->tag == T_HCOLL) {
+    HColl *c = (HColl *)node;
+    for (uint32_t i = 0; i < c->n; i++) f(ctx, c->kvs[2 * i], c->kvs[2 * i + 1]);
+    return;
+  }
+  HNode *nd = (HNode *)node;
+  for (uint32_t i = 0; i < nd->n; i++) {
+    if (nd->slots[2 * i] == HSUB) node_each(nd->slots[2 * i + 1], f, ctx);
+    else f(ctx, nd->slots[2 * i], nd->slots[2 * i + 1]);
+  }
+}
+static void map_each(V m, kv_fn f, void *ctx) {
+  if (m->tag == T_AMAP) {
+    AMap *a = (AMap *)m;
+    for (int64_t i = 0; i < a->count; i++) f(ctx, a->kvs[2 * i], a->kvs[2 * i + 1]);
+    return;
+  }
+  HMap *hm = (HMap *)m;
+  if (hm->has_nil) f(ctx, NIL, hm->nil_val);
+  if (hm->root) node_each(hm->root, f, ctx);
+}
+
+static HMap *hmap_copy(HMap *m) {
+  HMap *n = NEW(HMap, T_HMAP);
+  *n = *m;
+  return n;
+}
+static V hmap_assoc(V mv, V k, V v) {
+  HMap *m = (HMap *)mv;
+  if (k == NIL) {
+    if (m->has_nil && m->nil_val == v) return mv;
+    HMap *n = hmap_copy(m);
+    if (!n->has_nil) n->count++;
+    n->has_nil = true; n->nil_val = v;
+    return (V)n;
+  }
+  int added = 0;
+  V root = m->root ? m->root : (V)hnode_new(0);
+  V nr = node_assoc(root, 0, rt_hash32(k), k, v, &added);
+  if (nr == m->root) return mv;
+  HMap *n = hmap_copy(m);
+  n->root = nr; n->count += added;
+  return (V)n;
+}
+
+static V map_get(V m, V k, V nf) {
+  if (m->tag == T_AMAP) {
+    int64_t i = amap_index((AMap *)m, k);
+    return i < 0 ? nf : ((AMap *)m)->kvs[2 * i + 1];
+  }
+  HMap *hm = (HMap *)m;
+  if (k == NIL) return hm->has_nil ? hm->nil_val : nf;
+  V out;
+  if (hm->root && node_get(hm->root, 0, rt_hash32(k), k, &out)) return out;
+  return nf;
+}
+static bool map_has(V m, V k) {
+  static Obj sentinel = {T_FALSE, 2};
+  return map_get(m, k, (V)&sentinel) != (V)&sentinel;
+}
+
+static V map_assoc(V m, V k, V v) {
+  if (m->tag == T_AMAP) {
+    AMap *a = (AMap *)m;
+    int64_t i = amap_index(a, k);
+    if (i >= 0) {
+      if (a->kvs[2 * i + 1] == v) return m;
+      AMap *n = amap_new(a->count);
+      memcpy(n->kvs, a->kvs, sizeof(V) * 2 * (size_t)a->count);
+      n->kvs[2 * i + 1] = v;
+      return (V)n;
+    }
+    if (a->count < AMAP_MAX) {
+      AMap *n = amap_new(a->count + 1);
+      memcpy(n->kvs, a->kvs, sizeof(V) * 2 * (size_t)a->count);
+      n->kvs[2 * a->count] = k; n->kvs[2 * a->count + 1] = v;
+      return (V)n;
+    }
+    V h = (V)NEW(HMap, T_HMAP);
+    for (int64_t j = 0; j < a->count; j++) h = hmap_assoc(h, a->kvs[2 * j], a->kvs[2 * j + 1]);
+    return hmap_assoc(h, k, v);
+  }
+  return hmap_assoc(m, k, v);
+}
+
+static V map_dissoc(V m, V k) {
+  if (m->tag == T_AMAP) {
+    AMap *a = (AMap *)m;
+    int64_t i = amap_index(a, k);
+    if (i < 0) return m;
+    AMap *n = amap_new(a->count - 1);
+    memcpy(n->kvs, a->kvs, sizeof(V) * 2 * (size_t)i);
+    memcpy(n->kvs + 2 * i, a->kvs + 2 * i + 2, sizeof(V) * 2 * (size_t)(a->count - i - 1));
+    return (V)n;
+  }
+  HMap *hm = (HMap *)m;
+  if (k == NIL) {
+    if (!hm->has_nil) return m;
+    HMap *n = hmap_copy(hm);
+    n->has_nil = false; n->nil_val = NIL; n->count--;
+    return (V)n;
+  }
+  if (!hm->root) return m;
+  int removed = 0;
+  V nr = node_dissoc(hm->root, 0, rt_hash32(k), k, &removed);
+  if (!removed) return m;
+  HMap *n = hmap_copy(hm);
+  n->root = nr; n->count--;
+  return (V)n;
+}
+
+static V empty_map(void) { return (V)amap_new(0); }
+static int64_t map_count(V m) { return m->tag == T_AMAP ? ((AMap *)m)->count : ((HMap *)m)->count; }
+
+V rt_map_entry(V k, V v) { V kv[2] = {k, v}; return rt_vec_from_array(2, kv); }
+
+typedef struct { V *items; int64_t i; } Collect;
+static void collect_entry(void *ctx, V k, V v) { Collect *c = ctx; c->items[c->i++] = rt_map_entry(k, v); }
+static void collect_key(void *ctx, V k, V v) { (void)v; Collect *c = ctx; c->items[c->i++] = k; }
+static void collect_val(void *ctx, V k, V v) { (void)k; Collect *c = ctx; c->items[c->i++] = v; }
+
+static V map_seq_with(V m, kv_fn f) {
+  int64_t n = map_count(m);
+  if (!n) return NIL;
+  Array *arr = rt_alloc(sizeof(Array) + sizeof(V) * (size_t)n);
+  arr->h.tag = T_ARRAY; arr->n = n;
+  Collect c = {arr->items, 0};
+  map_each(m, f, &c);
+  return vseq_make(rt_vec_from_array(n, arr->items), 0, T_VSEQ);
+}
+
+/* ----------------------------------------------------------------- sets */
+
+static V set_make(V map) {
+  Set *s = NEW(Set, T_SET);
+  s->map = map;
+  return (V)s;
+}
+static V set_conj(V s, V x) {
+  V m = ((Set *)s)->map;
+  if (map_has(m, x)) return s;
+  return set_make(map_assoc(m, x, x));
+}
+
+V rt_hash_map_n(int n, V *a) {
+  if (n & 1) rt_error("java.lang.IllegalArgumentException", "No value supplied for key: %s", "?");
+  V m = empty_map();
+  for (int i = 0; i < n; i += 2) m = map_assoc(m, a[i], a[i + 1]);
+  return m;
+}
+V rt_hash_set_n(int n, V *a) {
+  V s = set_make(empty_map());
+  for (int i = 0; i < n; i++) s = set_conj(s, a[i]);
+  return s;
+}
+V rt_set(V c) {
+  if (rt_type(c) == T_SET) return c;
+  V s = set_make(empty_map());
+  for (V q = rt_seq(c); q; q = rt_next(q)) s = set_conj(s, rt_first(q));
+  return s;
+}
+
+/* ------------------------------------------------------------ seq ops */
+
+static V string_seq(V s) {
+  Str *st = (Str *)s;
+  if (st->len == 0) return NIL;
+  V v = empty_vector();
+  const unsigned char *p = (const unsigned char *)st->data, *e = p + st->len;
+  while (p < e) {
+    uint32_t cp = *p++;
+    if (cp >= 0xC0) {
+      int extra = cp >= 0xF0 ? 3 : cp >= 0xE0 ? 2 : 1;
+      cp &= (0x3F >> extra);
+      while (extra-- && p < e) cp = (cp << 6) | (*p++ & 0x3F);
+    }
+    v = vec_conj(v, rt_char(cp));
+  }
+  return vseq_make(v, 0, T_VSEQ);
+}
+
+V rt_seq(V c) {
+  switch (rt_type(c)) {
+  case T_NIL: case T_EMPTY: return NIL;
+  case T_CONS: case T_VSEQ: case T_RSEQ: return c;
+  case T_LAZY: return lazy_sval(c);
+  case T_VECTOR: return ((Vector *)c)->count ? vseq_make(c, 0, T_VSEQ) : NIL;
+  case T_AMAP: case T_HMAP: return map_seq_with(c, collect_entry);
+  case T_SET: return map_seq_with(((Set *)c)->map, collect_key);
+  case T_STRING: return string_seq(c);
+  case T_ARRAY: {
+    Array *a = (Array *)c;
+    return a->n ? vseq_make(rt_vec_from_array(a->n, a->items), 0, T_VSEQ) : NIL;
+  }
+  }
+  V t = rt_type_of(c);
+  rt_error("java.lang.IllegalArgumentException", "Don't know how to create ISeq from: %s",
+           rt_cstr(((Named *)t)->name));
+}
+
+V rt_first(V c) {
+  switch (rt_type(c)) {
+  case T_NIL: case T_EMPTY: return NIL;
+  case T_CONS: return ((Cons *)c)->first;
+  case T_VSEQ: return ((Vector *)((VSeq *)c)->vec)->buf->items[((VSeq *)c)->i];
+  case T_RSEQ: return ((Vector *)((VSeq *)c)->vec)->buf->items[((VSeq *)c)->i];
+  case T_VECTOR: return ((Vector *)c)->count ? ((Vector *)c)->buf->items[0] : NIL;
+  }
+  V s = rt_seq(c);
+  return s ? rt_first(s) : NIL;
+}
+
+V rt_rest(V c) {
+  switch (rt_type(c)) {
+  case T_NIL: case T_EMPTY: return EMPTY_V;
+  case T_CONS: { V r = ((Cons *)c)->rest; return r ? r : EMPTY_V; }
+  case T_VSEQ: {
+    VSeq *s = (VSeq *)c;
+    return s->i + 1 < ((Vector *)s->vec)->count ? vseq_make(s->vec, s->i + 1, T_VSEQ) : EMPTY_V;
+  }
+  case T_RSEQ: {
+    VSeq *s = (VSeq *)c;
+    return s->i > 0 ? vseq_make(s->vec, s->i - 1, T_RSEQ) : EMPTY_V;
+  }
+  }
+  V s = rt_seq(c);
+  return s ? rt_rest(s) : EMPTY_V;
+}
+
+V rt_next(V c) {
+  switch (rt_type(c)) {
+  case T_CONS: return rt_seq(((Cons *)c)->rest);
+  case T_VSEQ: {
+    VSeq *s = (VSeq *)c;
+    return s->i + 1 < ((Vector *)s->vec)->count ? vseq_make(s->vec, s->i + 1, T_VSEQ) : NIL;
+  }
+  }
+  return rt_seq(rt_rest(c));
+}
+V rt_second(V c) { return rt_first(rt_next(c)); }
+
+int64_t rt_count_c(V c) {
+  switch (rt_type(c)) {
+  case T_NIL: case T_EMPTY: return 0;
+  case T_VECTOR: return ((Vector *)c)->count;
+  case T_AMAP: case T_HMAP: return map_count(c);
+  case T_SET: return map_count(((Set *)c)->map);
+  case T_STRING: {
+    Str *s = (Str *)c;
+    if (s->ncp < 0) {
+      int64_t n = 0;
+      for (int64_t i = 0; i < s->len; i++) if ((s->data[i] & 0xC0) != 0x80) n++;
+      s->ncp = n;
+    }
+    return s->ncp;
+  }
+  case T_VSEQ: return ((Vector *)((VSeq *)c)->vec)->count - ((VSeq *)c)->i;
+  case T_RSEQ: return ((VSeq *)c)->i + 1;
+  case T_ARRAY: return ((Array *)c)->n;
+  case T_CONS: if (((Cons *)c)->count > 0) return ((Cons *)c)->count; break;
+  case T_LAZY: case T_FN: break;
+  default: bad_type("count", c);
+  }
+  int64_t n = 0;
+  for (V s = rt_seq(c); s; s = rt_next(s)) {
+    if (rt_type(s) == T_CONS && ((Cons *)s)->count > 0) return n + ((Cons *)s)->count;
+    if (rt_type(s) == T_VSEQ) return n + rt_count_c(s);
+    n++;
+  }
+  return n;
+}
+V rt_count(V c) { return FIX(rt_count_c(c)); }
+
+static V nth_impl(V c, V iv, V nf, bool has_nf) {
+  int64_t i = rt_to_i64(iv);
+  switch (rt_type(c)) {
+  case T_NIL: return has_nf ? nf : NIL;
+  case T_VECTOR: {
+    Vector *v = (Vector *)c;
+    if (i >= 0 && i < v->count) return v->buf->items[i];
+    break;
+  }
+  case T_ARRAY: {
+    Array *a = (Array *)c;
+    if (i >= 0 && i < a->n) return a->items[i];
+    break;
+  }
+  case T_STRING: {
+    if (i >= 0 && i < rt_count_c(c)) {
+      Str *s = (Str *)c;
+      if (s->ncp == s->len) return rt_char((unsigned char)s->data[i]);
+      return rt_first(rt_subs3(c, FIX(i), FIX(i + 1)));
+    }
+    break;
+  }
+  case T_AMAP: case T_HMAP: case T_SET: bad_type("nth", c);
+  default: {
+    if (i >= 0) {
+      V s = rt_seq(c);
+      for (int64_t k = 0; s && k < i; k++) s = rt_next(s);
+      if (s) return rt_first(s);
+    }
+  }
+  }
+  if (has_nf) return nf;
+  rt_error("java.lang.IndexOutOfBoundsException", "Index %lld out of bounds", (long long)i);
+}
+V rt_nth2(V c, V i) { return nth_impl(c, i, NIL, false); }
+V rt_nth3(V c, V i, V nf) { return nth_impl(c, i, nf, true); }
+
+V rt_empty_p(V c) {
+  switch (rt_type(c)) {
+  case T_VECTOR: case T_AMAP: case T_HMAP: case T_SET: case T_STRING: return BOOL(rt_count_c(c) == 0);
+  }
+  return BOOL(rt_seq(c) == NIL);
+}
+V rt_not_empty(V c) { return TRUTHY(rt_empty_p(c)) ? NIL : c; }
+
+V rt_conj1(V c) { return c == NIL ? rt_vec_from_array(0, NULL) : c; }
+V rt_conj(V c, V x) {
+  switch (rt_type(c)) {
+  case T_NIL: return list_cons(x, EMPTY_V, 1);
+  case T_VECTOR: return vec_conj(c, x);
+  case T_EMPTY: return list_cons(x, EMPTY_V, 1);
+  case T_CONS: {
+    int64_t n = ((Cons *)c)->count;
+    return list_cons(x, c, n > 0 ? n + 1 : -1);
+  }
+  case T_LAZY: case T_VSEQ: case T_RSEQ: return list_cons(x, c, -1);
+  case T_SET: return set_conj(c, x);
+  case T_AMAP: case T_HMAP: {
+    if (x == NIL) return c;
+    if (rt_type(x) == T_VECTOR) {
+      Vector *e = (Vector *)x;
+      if (e->count != 2) rt_error("java.lang.IllegalArgumentException", "Vector arg to map conj must be a pair");
+      return map_assoc(c, e->buf->items[0], e->buf->items[1]);
+    }
+    for (V s = rt_seq(x); s; s = rt_next(s)) {
+      V e = rt_first(s);
+      c = map_assoc(c, rt_key(e), rt_val(e));
+    }
+    return c;
+  }
+  }
+  bad_type("conj", c);
+}
+V rt_conj_n(int n, V *a) {
+  if (n == 0) return rt_vec_from_array(0, NULL);
+  V c = a[0];
+  if (n == 1) return rt_conj1(c);
+  for (int i = 1; i < n; i++) c = rt_conj(c, a[i]);
+  return c;
+}
+
+V rt_vector_n(int n, V *a) { return rt_vec_from_array(n, a); }
+V rt_vec(V c) {
+  if (rt_type(c) == T_VECTOR) return c;
+  V v = empty_vector();
+  for (V s = rt_seq(c); s; s = rt_next(s)) v = vec_conj(v, rt_first(s));
+  return v;
+}
+
+V rt_get3(V m, V k, V nf) {
+  switch (rt_type(m)) {
+  case T_AMAP: case T_HMAP: return map_get(m, k, nf);
+  case T_SET: {
+    V mm = ((Set *)m)->map;
+    if (mm->tag == T_AMAP) {
+      int64_t i = amap_index((AMap *)mm, k);
+      return i < 0 ? nf : ((AMap *)mm)->kvs[2 * i];
+    }
+    return map_get(mm, k, nf);
+  }
+  case T_VECTOR: {
+    if (rt_type(k) != T_LONG) return nf;
+    int64_t i = rt_to_i64(k);
+    Vector *v = (Vector *)m;
+    return (i >= 0 && i < v->count) ? v->buf->items[i] : nf;
+  }
+  case T_STRING: {
+    if (rt_type(k) != T_LONG) return nf;
+    int64_t i = rt_to_i64(k);
+    return (i >= 0 && i < rt_count_c(m)) ? rt_nth2(m, k) : nf;
+  }
+  case T_ARRAY: {
+    if (rt_type(k) != T_LONG) return nf;
+    int64_t i = rt_to_i64(k);
+    return (i >= 0 && i < ((Array *)m)->n) ? ((Array *)m)->items[i] : nf;
+  }
+  }
+  return nf;
+}
+V rt_get2(V m, V k) { return rt_get3(m, k, NIL); }
+
+V rt_assoc(V m, V k, V v) {
+  switch (rt_type(m)) {
+  case T_NIL: return map_assoc(empty_map(), k, v);
+  case T_AMAP: case T_HMAP: return map_assoc(m, k, v);
+  case T_VECTOR:
+    if (rt_type(k) != T_LONG) rt_error("java.lang.IllegalArgumentException", "Key must be integer");
+    return vec_assoc(m, rt_to_i64(k), v);
+  }
+  bad_type("assoc", m);
+}
+V rt_assoc_n(int n, V *a) {
+  if (n < 3 || !(n & 1)) rt_error("java.lang.IllegalArgumentException", "assoc expects even number of arguments after map/vector");
+  V m = a[0];
+  for (int i = 1; i < n; i += 2) m = rt_assoc(m, a[i], a[i + 1]);
+  return m;
+}
+V rt_dissoc(V m, V k) {
+  switch (rt_type(m)) {
+  case T_NIL: return NIL;
+  case T_AMAP: case T_HMAP: return map_dissoc(m, k);
+  }
+  bad_type("dissoc", m);
+}
+V rt_dissoc_n(int n, V *a) {
+  V m = a[0];
+  for (int i = 1; i < n; i++) m = rt_dissoc(m, a[i]);
+  return m;
+}
+V rt_disj(V s, V k) {
+  if (s == NIL) return NIL;
+  if (rt_type(s) != T_SET) bad_type("disj", s);
+  V m = ((Set *)s)->map;
+  V nm = map_dissoc(m, k);
+  return nm == m ? s : set_make(nm);
+}
+V rt_disj_n(int n, V *a) {
+  V s = a[0];
+  for (int i = 1; i < n; i++) s = rt_disj(s, a[i]);
+  return s;
+}
+V rt_contains_p(V m, V k) {
+  switch (rt_type(m)) {
+  case T_NIL: return FALSE_V;
+  case T_AMAP: case T_HMAP: return BOOL(map_has(m, k));
+  case T_SET: return BOOL(map_has(((Set *)m)->map, k));
+  case T_VECTOR: case T_STRING: case T_ARRAY: {
+    if (rt_type(k) != T_LONG) return FALSE_V;
+    int64_t i = rt_to_i64(k);
+    return BOOL(i >= 0 && i < rt_count_c(m));
+  }
+  }
+  rt_error("java.lang.IllegalArgumentException", "contains? not supported on type: %s",
+           rt_cstr(((Named *)rt_type_of(m))->name));
+}
+V rt_find(V m, V k) {
+  int t = rt_type(m);
+  if ((t == T_AMAP || t == T_HMAP) && map_has(m, k)) return rt_map_entry(k, map_get(m, k, NIL));
+  if (t == T_VECTOR && TRUTHY(rt_contains_p(m, k))) return rt_map_entry(k, rt_nth2(m, k));
+  return NIL;
+}
+V rt_keys(V m) {
+  if (m == NIL) return NIL;
+  int t = rt_type(m);
+  if (t == T_AMAP || t == T_HMAP) return map_seq_with(m, collect_key);
+  V r = NIL, *tail = &r;
+  for (V s = rt_seq(m); s; s = rt_next(s)) {
+    V c = list_cons(rt_key(rt_first(s)), EMPTY_V, -1);
+    *tail = c; tail = &((Cons *)c)->rest;
+  }
+  return r;
+}
+V rt_vals(V m) {
+  if (m == NIL) return NIL;
+  int t = rt_type(m);
+  if (t == T_AMAP || t == T_HMAP) return map_seq_with(m, collect_val);
+  V r = NIL, *tail = &r;
+  for (V s = rt_seq(m); s; s = rt_next(s)) {
+    V c = list_cons(rt_val(rt_first(s)), EMPTY_V, -1);
+    *tail = c; tail = &((Cons *)c)->rest;
+  }
+  return r;
+}
+V rt_key(V e) {
+  if (rt_type(e) != T_VECTOR || ((Vector *)e)->count != 2) bad_type("key", e);
+  return ((Vector *)e)->buf->items[0];
+}
+V rt_val(V e) {
+  if (rt_type(e) != T_VECTOR || ((Vector *)e)->count != 2) bad_type("val", e);
+  return ((Vector *)e)->buf->items[1];
+}
+
+V rt_peek(V c) {
+  switch (rt_type(c)) {
+  case T_NIL: return NIL;
+  case T_VECTOR: { Vector *v = (Vector *)c; return v->count ? v->buf->items[v->count - 1] : NIL; }
+  case T_EMPTY: return NIL;
+  case T_CONS: return ((Cons *)c)->first;
+  }
+  bad_type("peek", c);
+}
+V rt_pop(V c) {
+  switch (rt_type(c)) {
+  case T_NIL: return NIL;
+  case T_VECTOR: {
+    Vector *v = (Vector *)c;
+    if (!v->count) rt_error("java.lang.IllegalStateException", "Can't pop empty vector");
+    return vec_make(v->buf, v->count - 1);
+  }
+  case T_EMPTY: rt_error("java.lang.IllegalStateException", "Can't pop empty list");
+  case T_CONS: { V r = ((Cons *)c)->rest; return r ? r : EMPTY_V; }
+  }
+  bad_type("pop", c);
+}
+V rt_subvec3(V v, V s, V e) {
+  if (rt_type(v) != T_VECTOR) bad_type("subvec", v);
+  int64_t a = rt_to_i64(s), b = rt_to_i64(e), n = ((Vector *)v)->count;
+  if (a < 0 || b > n || a > b) rt_error("java.lang.IndexOutOfBoundsException", "subvec %lld %lld out of bounds", (long long)a, (long long)b);
+  if (a == 0) return vec_make(((Vector *)v)->buf, b);
+  return rt_vec_from_array(b - a, ((Vector *)v)->buf->items + a);
+}
+V rt_subvec2(V v, V s) { return rt_subvec3(v, s, rt_count(v)); }
+
+V rt_empty(V c) {
+  switch (rt_type(c)) {
+  case T_VECTOR: return empty_vector();
+  case T_AMAP: case T_HMAP: return empty_map();
+  case T_SET: return set_make(empty_map());
+  case T_EMPTY: case T_CONS: case T_LAZY: case T_VSEQ: case T_RSEQ: return EMPTY_V;
+  }
+  return NIL;
+}
+V rt_rseq(V c) {
+  if (rt_type(c) != T_VECTOR) bad_type("rseq", c);
+  int64_t n = ((Vector *)c)->count;
+  return n ? vseq_make(c, n - 1, T_RSEQ) : NIL;
+}
+
+/* -------------------------------------------------------------- arrays */
+
+V rt_into_array(V c) {
+  int64_t n = rt_count_c(c);
+  Array *a = rt_alloc(sizeof(Array) + sizeof(V) * (size_t)n);
+  a->h.tag = T_ARRAY; a->n = n;
+  int64_t i = 0;
+  if (rt_type(c) == T_VECTOR) memcpy(a->items, ((Vector *)c)->buf->items, sizeof(V) * (size_t)n);
+  else for (V s = rt_seq(c); s && i < n; s = rt_next(s)) a->items[i++] = rt_first(s);
+  return (V)a;
+}
+V rt_object_array(V nv) {
+  int64_t n = rt_to_i64(nv);
+  Array *a = rt_alloc(sizeof(Array) + sizeof(V) * (size_t)n);
+  a->h.tag = T_ARRAY; a->n = n;
+  return (V)a;
+}
+static Array *as_array(V a) {
+  if (rt_type(a) != T_ARRAY) bad_type("array access", a);
+  return (Array *)a;
+}
+V rt_aget(V a, V i) {
+  Array *arr = as_array(a);
+  int64_t k = rt_to_i64(i);
+  if (k < 0 || k >= arr->n) rt_error("java.lang.ArrayIndexOutOfBoundsException", "Index %lld out of bounds for length %lld", (long long)k, (long long)arr->n);
+  return arr->items[k];
+}
+V rt_aset(V a, V i, V v) {
+  Array *arr = as_array(a);
+  int64_t k = rt_to_i64(i);
+  if (k < 0 || k >= arr->n) rt_error("java.lang.ArrayIndexOutOfBoundsException", "Index %lld out of bounds for length %lld", (long long)k, (long long)arr->n);
+  arr->items[k] = v;
+  return v;
+}
+V rt_alength(V a) { return FIX(as_array(a)->n); }
+
+/* ---------------------------------------------------------------- sort */
+
+static V sort_cmp;
+static void merge_sort(V *a, V *tmp, int64_t n) {
+  if (n < 2) return;
+  if (n <= 12) {
+    for (int64_t i = 1; i < n; i++) {
+      V x = a[i];
+      int64_t j = i - 1;
+      while (j >= 0 && rt_fn_compare(sort_cmp, a[j], x) > 0) { a[j + 1] = a[j]; j--; }
+      a[j + 1] = x;
+    }
+    return;
+  }
+  int64_t m = n / 2;
+  merge_sort(a, tmp, m);
+  merge_sort(a + m, tmp, n - m);
+  int64_t i = 0, j = m, k = 0;
+  while (i < m && j < n) tmp[k++] = rt_fn_compare(sort_cmp, a[j], a[i]) < 0 ? a[j++] : a[i++];
+  while (i < m) tmp[k++] = a[i++];
+  while (j < n) tmp[k++] = a[j++];
+  memcpy(a, tmp, sizeof(V) * (size_t)n);
+}
+V rt_sort2(V cmp, V c) {
+  Array *a = (Array *)rt_into_array(c);
+  if (a->n == 0) return EMPTY_V;
+  Array *t = (Array *)rt_object_array(FIX(a->n));
+  V saved = sort_cmp;
+  sort_cmp = cmp;
+  merge_sort(a->items, t->items, a->n);
+  sort_cmp = saved;
+  return rt_list_n((int)a->n, a->items);
+}
+V rt_sort1(V c) { return rt_sort2(NIL, c); }
+V rt_shuffle(V c) {
+  Array *a = (Array *)rt_into_array(c);
+  for (int64_t i = a->n - 1; i > 0; i--) {
+    int64_t j = (int64_t)(drand48() * (double)(i + 1));
+    V t = a->items[i]; a->items[i] = a->items[j]; a->items[j] = t;
+  }
+  return rt_vec_from_array(a->n, a->items);
+}
+
+/* -------------------------------------------------------------- reduce */
+
+V rt_reduced(V v) { Reduced *r = NEW(Reduced, T_REDUCED); r->val = v; return (V)r; }
+V rt_reduced_p(V v) { return BOOL(rt_type(v) == T_REDUCED); }
+V rt_unreduced(V v) { return rt_type(v) == T_REDUCED ? ((Reduced *)v)->val : v; }
+
+V rt_reduce3(V f, V acc, V coll) {
+  V args[2];
+  if (rt_type(coll) == T_VECTOR) {
+    Vector *v = (Vector *)coll;
+    for (int64_t i = 0; i < v->count; i++) {
+      args[0] = acc; args[1] = v->buf->items[i];
+      acc = rt_call(f, 2, args);
+      if (rt_type(acc) == T_REDUCED) return ((Reduced *)acc)->val;
+    }
+    return acc;
+  }
+  for (V s = rt_seq(coll); s; s = rt_next(s)) {
+    args[0] = acc; args[1] = rt_first(s);
+    acc = rt_call(f, 2, args);
+    if (rt_type(acc) == T_REDUCED) return ((Reduced *)acc)->val;
+  }
+  return acc;
+}
+
+V rt_reduce2(V f, V coll) {
+  V s = rt_seq(coll);
+  coll = NIL;
+  if (!s) return rt_call(f, 0, NULL);
+  V init = rt_first(s);
+  return rt_reduce3(f, init, rt_next(s));
+}
+
+V rt_reduce_kv(V f, V acc, V m) {
+  if (m == NIL) return acc;
+  if (rt_type(m) == T_VECTOR) {
+    Vector *v = (Vector *)m;
+    for (int64_t i = 0; i < v->count; i++) {
+      V args[3] = {acc, FIX(i), v->buf->items[i]};
+      acc = rt_call(f, 3, args);
+      if (rt_type(acc) == T_REDUCED) return ((Reduced *)acc)->val;
+    }
+    return acc;
+  }
+  for (V s = rt_seq(m); s; s = rt_next(s)) {
+    V e = rt_first(s);
+    V args[3] = {acc, rt_key(e), rt_val(e)};
+    acc = rt_call(f, 3, args);
+    if (rt_type(acc) == T_REDUCED) return ((Reduced *)acc)->val;
+  }
+  return acc;
+}
+
+/* --------------------------------------------------------------- atoms */
+
+V rt_atom(V v) { Atom *a = NEW(Atom, T_ATOM); a->val = v; return (V)a; }
+V rt_volatile(V v) { Atom *a = NEW(Atom, T_VOLATILE); a->val = v; return (V)a; }
+static Atom *as_atom(V a) {
+  int t = rt_type(a);
+  if (t != T_ATOM && t != T_VOLATILE) bad_type("atom operation", a);
+  return (Atom *)a;
+}
+static void validate(Atom *a, V v) {
+  if (a->validator && !TRUTHY(rt_call(a->validator, 1, &v)))
+    rt_error("java.lang.IllegalStateException", "Invalid reference state");
+}
+V rt_deref(V r) {
+  switch (rt_type(r)) {
+  case T_ATOM: case T_VOLATILE: return ((Atom *)r)->val;
+  case T_DELAY: return rt_force(r);
+  case T_REDUCED: return ((Reduced *)r)->val;
+  }
+  bad_type("deref", r);
+}
+V rt_reset(V a, V v) { Atom *at = as_atom(a); validate(at, v); at->val = v; return v; }
+V rt_vreset(V a, V v) { as_atom(a)->val = v; return v; }
+V rt_reset_vals(V a, V v) {
+  Atom *at = as_atom(a);
+  V old = at->val;
+  validate(at, v);
+  at->val = v;
+  return rt_map_entry(old, v);
+}
+static V swap_compute(int n, V *a) {
+  Atom *at = as_atom(a[0]);
+  V *args = rt_alloc(sizeof(V) * (size_t)(n - 1));
+  args[0] = at->val;
+  for (int i = 2; i < n; i++) args[i - 1] = a[i];
+  V nv = rt_call(a[1], n - 1, args);
+  validate(at, nv);
+  return nv;
+}
+V rt_swap_n(int n, V *a) {
+  if (n < 2) rt_error("clojure.lang.ArityException", "Wrong number of args (%d) passed to: clojure.core/swap!", n);
+  V nv = swap_compute(n, a);
+  ((Atom *)a[0])->val = nv;
+  return nv;
+}
+V rt_swap_vals_n(int n, V *a) {
+  if (n < 2) rt_error("clojure.lang.ArityException", "Wrong number of args (%d) passed to: clojure.core/swap-vals!", n);
+  V old = as_atom(a[0])->val;
+  V nv = swap_compute(n, a);
+  ((Atom *)a[0])->val = nv;
+  return rt_map_entry(old, nv);
+}
+V rt_cas(V a, V old, V nv) {
+  Atom *at = as_atom(a);
+  if (at->val != old) return FALSE_V;
+  validate(at, nv);
+  at->val = nv;
+  return TRUE_V;
+}
+V rt_set_validator(V a, V f) { as_atom(a)->validator = f; return NIL; }

@@ -1,0 +1,47 @@
+(ns collections)
+
+(def v [1 2 3])
+(def m {:a 1 :b 2})
+(def s #{1})
+(def l '(1 2 3))
+
+(println v m s l)
+(println (conj v 4) (conj l 0) (conj m [:c 3]) (conj s 1) (conj s 2))
+(println (assoc v 0 :x) (assoc m :a 10) (dissoc m :a) (disj #{1 2} 2))
+(println (get v 1) (get m :b) (get m :z :none) (:a m) (m :b) (v 2) (:x m 9))
+(println (count v) (count m) (count l) (count nil) (count []))
+(println (first v) (rest v) (next [1]) (rest []) (first nil) (second v) (last v))
+(println (nth v 0) (nth l 2) (nth v 10 :nf) (peek v) (pop v) (peek l) (pop l))
+(println (contains? m :a) (contains? v 5) (contains? #{:x} :x) (find m :b))
+(println (keys m) (vals m) (vec l) (set [1 1 2 2]) (into [] l) (into {} [[:x 1]]))
+(println (subvec [1 2 3 4 5] 1 3) (empty? []) (empty? [1]) (seq []) (seq "ab"))
+(println (= [1 2 3] '(1 2 3)) (= {:a 1} {:a 1}) (= #{1 2} #{2 1}) (= [1 [2]] [1 [2]]))
+(println (get-in {:a {:b {:c 42}}} [:a :b :c]) (assoc-in {} [:a :b] 1) (update-in {:a {:n 1}} [:a :n] inc))
+(println (update {:n 1} :n + 10) (merge {:a 1} {:b 2} {:a 3}) (merge-with + {:a 1} {:a 2 :b 3}))
+(println (select-keys {:a 1 :b 2 :c 3} [:a :c]) (zipmap [:x :y] [1 2]))
+(println (frequencies [:a :b :a :c :a]) (group-by even? [1 2 3 4 5]))
+
+;; bigger maps switch to a hash trie internally
+(def big (into {} (map (fn [i] [i (* i i)]) (range 1000))))
+(println (count big) (get big 999) (get big 500) (get big 1000))
+(def smaller (reduce dissoc big (range 0 1000 2)))
+(println (count smaller) (get smaller 3) (get smaller 4))
+(println (= big (into {} (map (fn [i] [i (* i i)]) (reverse (range 1000))))))
+(def bigset (set (range 500)))
+(println (count bigset) (contains? bigset 250) (contains? bigset 500))
+(println (sort (keys (into {} (map (fn [k] [(keyword (str "k" k)) k]) (range 12))))))
+
+;; vector growth & structural sharing
+(def a (vec (range 5)))
+(def b (conj a 5))
+(def c (conj a :other))
+(println a b c (pop b) (conj (pop b) :x) b)
+(println (reduce + (vec (range 100000))))
+
+;; nested & keyword keys
+(def people [{:name "Ann" :age 31} {:name "Bob" :age 25} {:name "Cid" :age 40}])
+(println (map :name people))
+(println (sort-by :age people))
+(println (sort-by :age > people))
+(println (apply max-key :age people))
+(println (reduce-kv (fn [acc k v] (+ acc v)) 0 {:a 1 :b 2 :c 3}))

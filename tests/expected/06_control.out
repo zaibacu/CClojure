@@ -1,0 +1,27 @@
+(:negative :zero :small :large)
+(:one :two-or-three :two-or-three :string :keyword :vector :default)
+:c :gt3
+:w :wn :in
+(1) :empty
+10 [false] :nil
+12 15
+10 2 nil
+20 (2 3)
+2
+0  1  2  
+[1 :a][1 :b][2 :b]
+012
+5
+[boom {:code 42}]
+finally ran
+:caught
+finally on success
+:ok
+IAE too big: 3
+cleanup
+outer caught inner
+:oob
+Assert failed: (= 1 2)
+:right
+[0 1 2 3 4 5]
+captured output

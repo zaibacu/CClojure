@@ -1,0 +1,4 @@
+#!/bin/sh
+# Run the cclojure compiler from a checkout, from any directory.
+here="$(cd "$(dirname "$0")/.." && pwd)"
+exec clojure -Sdeps "{:deps {cclojure/cclojure {:local/root \"$here\"}}}" -M -m cclojure.main "$@"

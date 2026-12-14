@@ -1,0 +1,320 @@
+(ns cclojure.macros
+  "Macro expansion. Core binding forms (fn, let, loop, destructuring) and
+  iteration macros are implemented here; a whitelist of simple clojure.core
+  macros is expanded with the host Clojure's own definitions."
+  (:refer-clojure :exclude [destructure]))
+
+(defn- core-sym [s] (symbol "clojure.core" (name s)))
+(defn- cc [s] (core-sym s))
+
+;; ------------------------------------------------------------ destructuring
+
+(declare destructure)
+
+(defn- destructure-vector [pattern init]
+  (let [g (gensym "vec__")
+        [items as] (let [i (.indexOf ^java.util.List (vec pattern) :as)]
+                     (if (neg? i)
+                       [pattern nil]
+                       [(concat (take i pattern) (drop (+ i 2) pattern)) (nth pattern (inc i))]))]
+    (loop [out (cond-> [g init] as (conj as g))
+           items (seq items)
+           n 0]
+      (cond
+        (nil? items) out
+        (= '& (first items))
+        (let [rest-pat (second items)]
+          (recur (into out (destructure rest-pat (list (cc 'nthnext) g n)))
+                 (nnext items)
+                 n))
+        :else
+        (recur (into out (destructure (first items) (list (cc 'nth) g n nil)))
+               (next items)
+               (inc n))))))
+
+(defn- destructure-map [pattern init]
+  (let [g (gensym "map__")
+        defaults (:or pattern)
+        as (:as pattern)
+        out (cond-> [g init
+                     g (list 'if (list (cc 'seq?) g)
+                             (list (cc 'apply) (cc 'hash-map) g)
+                             g)]
+              as (conj as g))
+        lookup (fn [sym key]
+                 (if (contains? defaults (symbol (name sym)))
+                   (list (cc 'get) g key (get defaults (symbol (name sym))))
+                   (list (cc 'get) g key)))
+        out (reduce
+             (fn [out [k v]]
+               (cond
+                 (#{:as :or} k) out
+                 (and (keyword? k) (#{"keys" "strs" "syms"} (name k)))
+                 (let [kns (namespace k)]
+                   (reduce (fn [out b]
+                             (let [bsym (symbol (name b))
+                                   bns (or (namespace b) kns)
+                                   key (case (name k)
+                                         "keys" (keyword bns (name b))
+                                         "strs" (name b)
+                                         "syms" (list 'quote (symbol bns (name b))))]
+                               (conj out bsym (lookup bsym key))))
+                           out v))
+                 :else
+                 (let [d (when (symbol? k) (get defaults k))]
+                   (into out (destructure k (if (and (symbol? k) (contains? defaults k))
+                                              (list (cc 'get) g v d)
+                                              (list (cc 'get) g v)))))))
+             out
+             pattern)]
+    out))
+
+(defn destructure
+  "Returns a flat vector of simple bindings for binding `pattern` to `init`."
+  [pattern init]
+  (cond
+    (symbol? pattern) [pattern init]
+    (vector? pattern) (destructure-vector pattern init)
+    (map? pattern) (destructure-map pattern init)
+    :else (throw (ex-info (str "Unsupported binding form: " (pr-str pattern)) {}))))
+
+(defn destructure-bindings [bindings]
+  (when-not (and (vector? bindings) (even? (count bindings)))
+    (throw (ex-info "let requires a vector with an even number of forms" {:form bindings})))
+  (vec (mapcat (fn [[p i]] (destructure p i)) (partition 2 bindings))))
+
+;; ---------------------------------------------------------------- fn / let
+
+(defn- simple-params? [params]
+  (every? #(or (and (symbol? %) (nil? (namespace %)))) params))
+
+(defn- expand-arity [[params & body]]
+  (when-not (vector? params)
+    (throw (ex-info (str "Parameter declaration " (pr-str params) " should be a vector") {})))
+  (let [body (if (and (map? (first body)) (next body)
+                      (or (:pre (first body)) (:post (first body))))
+               (let [{:keys [pre]} (first body)]
+                 (concat (map (fn [c] (list 'clojure.core/assert c)) pre) (rest body)))
+               body)]
+    (if (simple-params? params)
+      (cons params body)
+      (let [pairs (map (fn [p]
+                         (cond (= p '&) [p nil]
+                               (and (symbol? p) (nil? (namespace p))) [p nil]
+                               :else (let [g (gensym "p__")] [g p])))
+                       params)
+            new-params (mapv first pairs)
+            binds (vec (mapcat (fn [[g p]] (when p [p g])) pairs))]
+        (list new-params (list* (cc 'let) binds body))))))
+
+(defn expand-fn [[_ & more :as form]]
+  (let [[name more] (if (symbol? (first more)) [(first more) (rest more)] [nil more])
+        arities (if (vector? (first more)) [more] more)]
+    (with-meta
+      (list* 'fn* (concat (when name [name]) (map expand-arity arities)))
+      (meta form))))
+
+(defn expand-let [[_ bindings & body]]
+  (list* 'let* (destructure-bindings bindings) body))
+
+(defn expand-loop [[_ bindings & body]]
+  (let [pairs (partition 2 bindings)]
+    (if (every? (comp symbol? first) pairs)
+      (list* 'loop* bindings body)
+      (let [gs (map (fn [_] (gensym "loop__")) pairs)]
+        (list (cc 'let) (vec (mapcat (fn [g [_ init]] [g init]) gs pairs))
+              (list 'loop* (vec (mapcat (fn [g] [g g]) gs))
+                    (list* (cc 'let) (vec (mapcat (fn [g [p _]] [p g]) gs pairs)) body)))))))
+
+;; -------------------------------------------------------------- iteration
+
+(defn- parse-seq-bindings [bindings]
+  (loop [groups [] items (seq (partition 2 bindings))]
+    (if-not items
+      groups
+      (let [[k v] (first items)]
+        (if (keyword? k)
+          (recur (update-in groups [(dec (count groups)) :mods] conj [k v]) (next items))
+          (recur (conj groups {:bind k :coll v :mods []}) (next items)))))))
+
+(defn expand-doseq [[_ bindings & body]]
+  (letfn [(emit [groups]
+            (if (empty? groups)
+              (list* 'do body)
+              (let [{:keys [bind coll mods]} (first groups)
+                    s (gensym "seq__")
+                    step (list 'recur (list (cc 'next) s))
+                    inner (list 'do (emit (rest groups)) step)
+                    wrapped (reduce (fn [acc [k v]]
+                                      (case k
+                                        :let (list (cc 'let) v acc)
+                                        :when (list 'if v acc step)
+                                        :while (list 'if v acc nil)))
+                                    inner (reverse mods))]
+                (list (cc 'loop) [s (list (cc 'seq) coll)]
+                      (list 'if s
+                            (list (cc 'let) [bind (list (cc 'first) s)] wrapped)
+                            nil)))))]
+    (list 'do (emit (parse-seq-bindings bindings)) nil)))
+
+(defn expand-for [[_ bindings body]]
+  (letfn [(emit [groups]
+            (if (empty? groups)
+              (list (cc 'list) body)
+              (let [{:keys [bind coll mods]} (first groups)
+                    x (gensym "x__")
+                    [while-mods other-mods] [(filter (comp #{:while} first) mods)
+                                             (remove (comp #{:while} first) mods)]
+                    lets-before-while (take-while (comp #{:let} first) mods)
+                    inner (reduce (fn [acc [k v]]
+                                    (case k
+                                      :let (list (cc 'let) v acc)
+                                      :when (list 'if v acc ())))
+                                  (emit (rest groups)) (reverse other-mods))
+                    coll (if (seq while-mods)
+                           (list (cc 'take-while)
+                                 (list (cc 'fn) [x]
+                                       (list (cc 'let) (into [bind x] (mapcat second lets-before-while))
+                                             (cons (cc 'and) (map second while-mods))))
+                                 coll)
+                           coll)]
+                (list (cc 'mapcat) (list (cc 'fn) [bind] inner) coll))))]
+    (emit (parse-seq-bindings bindings))))
+
+(defn expand-dotimes [[_ [i n] & body]]
+  (let [g (gensym "n__")]
+    (list (cc 'let) [g (list (cc 'long) n)]
+          (list (cc 'loop) [i 0]
+                (list 'if (list (cc '<) i g)
+                      (list 'do (list* 'do body) (list 'recur (list (cc 'unchecked-inc) i)))
+                      nil)))))
+
+;; ------------------------------------------------------------------ misc
+
+(defn expand-case [[_ e & clauses]]
+  (let [g (gensym "case__")
+        pairs (partition 2 clauses)
+        default (when (odd? (count clauses)) (last clauses))
+        test-for (fn [t]
+                   (if (seq? t)
+                     (cons (cc 'or) (map (fn [x] (list (cc '=) g (list 'quote x))) t))
+                     (list (cc '=) g (list 'quote t))))]
+    (list (cc 'let) [g e]
+          (reduce (fn [else [t r]] (list 'if (test-for t) r else))
+                  (if (odd? (count clauses))
+                    default
+                    (list 'throw (list 'IllegalArgumentException.
+                                       (list (cc 'str) "No matching clause: " g))))
+                  (reverse pairs)))))
+
+(defn expand-assert [[_ x msg]]
+  (list 'if x nil
+        (list 'throw (list 'AssertionError.
+                           (if msg
+                             (list (cc 'str) "Assert failed: " msg "\n" (pr-str x))
+                             (str "Assert failed: " (pr-str x)))))))
+
+(def ^:private instance-preds
+  {"String" 'string? "CharSequence" 'string? "Long" 'integer? "Integer" 'integer?
+   "Number" 'number? "Double" 'double? "Float" 'double? "Character" 'char?
+   "Boolean" 'boolean? "Keyword" 'keyword? "Symbol" 'symbol?
+   "IPersistentMap" 'map? "PersistentArrayMap" 'map? "PersistentHashMap" 'map? "Map" 'map?
+   "IPersistentVector" 'vector? "PersistentVector" 'vector?
+   "IPersistentSet" 'set? "Set" 'set? "PersistentHashSet" 'set?
+   "ISeq" 'seq? "IPersistentList" 'list? "Sequential" 'sequential?
+   "IFn" 'ifn? "Fn" 'fn? "Atom" 'atom? "Ratio" 'ratio?
+   "Collection" 'coll? "IPersistentCollection" 'coll?})
+
+(defn expand-instance? [[_ cls x]]
+  (let [simple (last (clojure.string/split (name cls) #"\."))]
+    (if-let [p (instance-preds simple)]
+      (list (cc p) x)
+      (list (cc 'exception-instance?) x simple))))
+
+(defn expand-defmulti [[_ name & more]]
+  (let [more (if (string? (first more)) (rest more) more)
+        more (if (map? (first more)) (rest more) more)
+        [dispatch & opts] more
+        default (get (apply hash-map opts) :default :default)]
+    (list 'def name (list (cc 'make-multi) (list 'quote name) dispatch default))))
+
+(defn expand-defmethod [[_ name dv & fn-tail]]
+  (list (cc 'add-method) name dv (list* (cc 'fn) fn-tail)))
+
+(defn expand-defrecord [[_ name fields & _]]
+  (let [ctor (symbol (str "->" name))
+        mctor (symbol (str "map->" name))
+        m (gensym "m__")]
+    (list 'do
+          (list (cc 'defn) ctor fields
+                (into {} (map (fn [f] [(keyword (clojure.core/name f)) f]) fields)))
+          (list (cc 'defn) mctor [m] m))))
+
+(defn expand-binding
+  "Programs are single threaded, so a dynamic binding is a global assignment
+  undone in a finally block."
+  [[_ bindings & body]]
+  (let [pairs (partition 2 bindings)
+        news (map (fn [_] (gensym "new__")) pairs)
+        olds (map (fn [_] (gensym "old__")) pairs)]
+    (list (cc 'let) (vec (concat (mapcat (fn [n [_ v]] [n v]) news pairs)
+                                 (mapcat (fn [o [s _]] [o s]) olds pairs)))
+          (list* 'do (map (fn [n [s _]] (list 'set! s n)) news pairs))
+          (list 'try (list* 'do body)
+                (list* 'finally (map (fn [o [s _]] (list 'set! s o)) olds pairs))))))
+
+(def own-macros
+  {'fn expand-fn
+   'let expand-let
+   'loop expand-loop
+   'doseq expand-doseq
+   'for expand-for
+   'dotimes expand-dotimes
+   'case expand-case
+   'assert expand-assert
+   'instance? expand-instance?
+   'defmulti expand-defmulti
+   'defmethod expand-defmethod
+   'defrecord expand-defrecord
+   'lazy-seq (fn [[_ & body]] (list (cc 'lazy-seq*) (list* 'fn* [] body)))
+   'delay (fn [[_ & body]] (list (cc 'delay*) (list* 'fn* [] body)))
+   'lazy-cat (fn [[_ & colls]] (list* (cc 'concat) (map (fn [c] (list (cc 'lazy-seq) c)) colls)))
+   'with-out-str (fn [[_ & body]] (list 'do (list (cc 'push-out!)) (list* 'do body) (list (cc 'pop-out!))))
+   'time (fn [[_ expr]]
+           (let [s (gensym "start__") r (gensym "ret__")]
+             (list (cc 'let) [s (list (cc 'nano-time*)) r expr]
+                   (list (cc 'prn) (list (cc 'str) "Elapsed time: "
+                                         (list (cc '/) (list (cc 'double) (list (cc '-) (list (cc 'nano-time*)) s)) 1000000.0)
+                                         " msecs"))
+                   r)))
+   'defonce (fn [[_ name expr]] (list 'def name expr))
+   'vswap! (fn [[_ v f & args]] (list (cc 'vreset!) v (list* f (list (cc 'deref) v) args)))
+   'locking (fn [[_ _ & body]] (list* 'do body))
+   'binding expand-binding
+   'with-redefs expand-binding
+   'alter-var-root (fn [[_ v f & args]]
+                     (let [sym (if (and (seq? v) (= 'var (first v))) (second v) v)]
+                       (list 'set! sym (list* f sym args))))
+   'defprotocol (fn [form] (throw (ex-info "defprotocol is not supported" {})))
+   'deftype (fn [form] (throw (ex-info "deftype is not supported" {})))
+   'reify (fn [form] (throw (ex-info "reify is not supported" {})))
+   'future (fn [form] (throw (ex-info "future is not supported (no threads)" {})))
+   'with-open (fn [[_ bindings & body]] (list* (cc 'let) bindings body))
+   'eprintln (fn [[_ & args]] (list* (cc 'eprintln*) args))
+   '*command-line-args* nil})
+
+(def host-macros
+  "clojure.core macros whose expansions only use supported forms."
+  '#{when when-not if-not cond -> ->> and or as-> some-> some->> cond-> cond->>
+     comment doto when-let if-let when-some if-some when-first condp while
+     declare defn defn- letfn .. memfn})
+
+(defn own-macro [sym]
+  (when (or (nil? (namespace sym)) (= "clojure.core" (namespace sym)))
+    (get own-macros (symbol (name sym)))))
+
+(defn host-macro [sym]
+  (when (or (nil? (namespace sym)) (= "clojure.core" (namespace sym)))
+    (let [s (symbol (name sym))]
+      (when (host-macros s)
+        @(ns-resolve 'clojure.core s)))))
