@@ -49,19 +49,48 @@
 
 (defn- user-mode? [] (= :user (:mode @*state*)))
 
+(def lib-prefixes
+  "C name prefix of each library namespace (see lib-cname)."
+  {"clojure.core" "core" "clojure.string" "str" "clojure.set" "set"
+   "clojure.walk" "walk" "clojure.java.io" "io"})
+
+(def ^:private lib-char-names
+  {\- "_" \? "_p" \! "_bang" \* "_star" \> "_gt" \< "_lt" \= "_eq" \+ "_plus"
+   \/ "_div" \. "_dot" \' "_q" \& "_amp" \% "_pct" \# "_hash" \$ "_dollar" \_ "_u"})
+
+(defn lib-cname
+  "Stable C name of library global `sym` (clojure.core unless qualified),
+  e.g. every? -> clj_core_every_p. Library and programs are compiled
+  separately, so this must not depend on compilation state."
+  [sym]
+  (let [ns (or (namespace sym) "clojure.core")
+        prefix (or (lib-prefixes ns)
+                   (throw (ex-info (str "No C prefix for library namespace " ns) {})))]
+    (str "clj_" prefix "_"
+         (apply str (map (fn [c]
+                           (cond (and (< (int c) 128) (Character/isLetterOrDigit c)) (str c)
+                                 :else (get lib-char-names c (format "_x%02X" (int c)))))
+                         (name sym))))))
+
+(defn lib-ns-of [sym] (or (namespace sym) "clojure.core"))
+
 (defn- define-global! [sym]
-  (let [k (if (user-mode?) :user-globals :core-globals)]
+  (let [user? (user-mode?)
+        k (if user? :user-globals :core-globals)]
     (or (get-in @*state* [k sym])
         (let [id (:next-global @*state*)
+              n-user (count (:user-globals @*state*))
               info {:id id :sym sym
-                    :name (if (user-mode?) (str (:ns @*state*) "/" sym)
+                    :cname (if user? (str "G[" n-user "]") (lib-cname sym))
+                    :lib-ns (when-not user? (lib-ns-of sym))
+                    :name (if user? (str (:ns @*state*) "/" sym)
                               (if (namespace sym) (str sym) (str "clojure.core/" sym)))}]
           (swap! *state* #(-> % (assoc-in [k sym] info) (update :next-global inc)))
           info))))
 
 (defn- global-node [info]
   (when *refs* (swap! *refs* conj (:id info)))
-  {:op :global :id (:id info) :sym (:sym info)})
+  {:op :global :id (:id info) :cname (:cname info) :lib-ns (:lib-ns info) :sym (:sym info)})
 
 (defn- core-lookup [sym]
   (if-let [info (get-in @*state* [:core-globals sym])]
@@ -259,7 +288,7 @@
                                     (name sym))
                         (analyze form (non-tail env)))))]
     (when *refs* (swap! *refs* disj (:id info)))
-    {:op :def :id (:id info) :sym sym :init init-node}))
+    {:op :def :id (:id info) :cname (:cname info) :lib-ns (:lib-ns info) :sym sym :init init-node}))
 
 (defn- define-macro! [[_ name & more]]
   (let [more (if (string? (first more)) (rest more) more)
@@ -344,7 +373,8 @@
                (try (resolve-symbol target env) (catch clojure.lang.ExceptionInfo _ nil)))]
     (cond
       (= :global (:op node))
-      {:op :set-global :id (:id node) :val (analyze value (non-tail env))}
+      {:op :set-global :id (:id node) :cname (:cname node) :lib-ns (:lib-ns node)
+       :val (analyze value (non-tail env))}
       ;; host settings such as *warn-on-reflection*
       (and (symbol? target) (str/starts-with? (name target) "*"))
       (const nil)

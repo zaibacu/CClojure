@@ -41,39 +41,54 @@
 (defn- analyze-all [forms]
   (reduce (fn [acc f] (into acc (a/analyze-toplevel f))) [] forms))
 
-(defn- reachable-ids
-  "Global ids reachable from the user program through prelude definitions."
-  [prelude-items user-items]
-  (let [by-id (group-by :defines (filter :defines prelude-items))
-        roots (into #{} (mapcat :refs) (concat user-items (remove :defines prelude-items)))]
-    (loop [seen #{} todo (vec roots)]
-      (if-let [id (peek todo)]
-        (let [todo (pop todo)]
-          (if (seen id)
-            (recur seen todo)
-            (recur (conj seen id) (into todo (mapcat :refs (get by-id id))))))
-        seen))))
+(defn- analyze-prelude []
+  (analyze-all @prelude-forms))
 
 (defn compile-string
-  "Compiles Clojure source text into C source text."
+  "Compiles Clojure source text into the C source of a program. Library
+  functions are not included: the program includes the headers of the
+  library namespaces it uses and links against libcclj.a."
   [src]
   (binding [a/*state* (a/new-state)]
-    (let [prelude-items (analyze-all @prelude-forms)
-          _ (swap! a/*state* assoc :mode :user :ns 'user)
-          user-items (analyze-all (read-forms src 'user))
-          live (reachable-ids prelude-items user-items)
-          kept (filter #(or (nil? (:defines %)) (live (:defines %))) prelude-items)
-          main-id (get-in @a/*state* [:user-globals '-main :id])]
-      (e/emit-program (map :node (concat kept user-items))
-                      (:next-global @a/*state*)
-                      main-id))))
+    (analyze-prelude)
+    (swap! a/*state* assoc :mode :user :ns 'user)
+    (let [user-items (analyze-all (read-forms src 'user))
+          main (get-in @a/*state* [:user-globals '-main :cname])]
+      (e/emit-program (map :node user-items)
+                      (count (:user-globals @a/*state*))
+                      main))))
+
+(defn compile-library
+  "Compiles the prelude into one C module per namespace.
+  Returns {file-name text}: <ns>.c and <ns>.h for each namespace."
+  []
+  (binding [a/*state* (a/new-state)]
+    (let [items (analyze-prelude)
+          globals (vals (:core-globals @a/*state*))
+          clashes (for [[c gs] (group-by :cname globals) :when (> (count gs) 1)] [c (map :sym gs)])
+          _ (when (seq clashes)
+              (throw (ex-info (str "Library C names clash: " (pr-str clashes)) {})))
+          by-ns (group-by #(or (:lib-ns (:node %)) "clojure.core") items)]
+      (into {}
+            (mapcat (fn [[ns ns-items]]
+                      (let [{:keys [c h]} (e/emit-library-unit ns (map :node ns-items))
+                            base (str/replace ns "." "_")]
+                        [[(str base ".c") c] [(str base ".h") h]])))
+            by-ns))))
 
 ;; ---------------------------------------------------------------- building
 
 (def runtime-files ["cclj.h" "gc.c" "core.c" "coll.c" "str.c"])
 
-(defn- runtime-sources []
-  (into {} (for [f runtime-files] [f (slurp (io/resource (str "cclojure/runtime/" f)))])))
+(def ^:private compiler-sources
+  ["cclojure/prelude.clj" "cclojure/analyzer.clj" "cclojure/emit.clj"
+   "cclojure/macros.clj" "cclojure/prims.clj"])
+
+(defn- runtime-sources
+  "Every C file of the runtime: the hand-written runtime plus the compiled library."
+  []
+  (merge (into {} (for [f runtime-files] [f (slurp (io/resource (str "cclojure/runtime/" f)))]))
+         (compile-library)))
 
 (defn- sha1 [^String s]
   (let [d (.digest (MessageDigest/getInstance "SHA-1") (.getBytes s "UTF-8"))]
@@ -87,29 +102,39 @@
     out))
 
 (defn write-runtime
-  "Writes the runtime sources into `dir`."
+  "Writes the runtime and library sources (C files and headers) into `dir`."
   [dir]
   (.mkdirs (io/file dir))
   (doseq [[f s] (runtime-sources)] (spit (io/file dir f) s)))
 
+(def ^:private mac? (str/includes? (str/lower-case (System/getProperty "os.name")) "mac"))
+
+(def section-flags
+  "Each function and global in its own section, so the linker can drop unused ones."
+  ["-ffunction-sections" "-fdata-sections"])
+
+(def dead-strip-flags (if mac? ["-Wl,-dead_strip"] ["-Wl,--gc-sections"]))
+
 (defn runtime-lib
-  "Returns the directory holding cclj.h and a compiled libcclj.a, building
-  and caching it on first use."
+  "Returns the directory holding the runtime headers and a compiled
+  libcclj.a, building and caching it on first use."
   [{:keys [cc cflags]}]
-  (let [srcs (runtime-sources)
-        key (sha1 (str cc " " (str/join " " cflags) "\n" (str/join (vals srcs))))
+  (let [key (sha1 (str cc " " (str/join " " cflags) "\n"
+                       (str/join (map #(slurp (io/resource (str "cclojure/runtime/" %))) runtime-files))
+                       (str/join (map #(slurp (io/resource %)) compiler-sources))))
         cache (or (System/getenv "CCLJ_CACHE")
                   (str (System/getProperty "user.home") "/.cache/cclojure"))
         dir (io/file cache key)
         lib (io/file dir "libcclj.a")]
     (when-not (.exists lib)
-      (let [tmp (io/file cache (str key ".tmp" (System/nanoTime)))]
-        (write-runtime tmp)
-        (let [objs (for [f runtime-files :when (str/ends-with? f ".c")]
-                     (let [o (str (subs f 0 (- (count f) 2)) ".o")]
-                       (apply sh! (concat [cc "-c"] cflags [f "-o" o] [:dir tmp]))
-                       o))]
-          (apply sh! (concat ["ar" "rcs" "libcclj.a"] (doall objs) [:dir tmp])))
+      (let [tmp (io/file cache (str key ".tmp" (System/nanoTime)))
+            _ (write-runtime tmp)
+            c-files (sort (filter #(str/ends-with? % ".c") (seq (.list tmp))))
+            objs (doall (for [f c-files]
+                          (let [o (str (subs f 0 (- (count f) 2)) ".o")]
+                            (apply sh! (concat [cc "-c"] cflags section-flags [f "-o" o] [:dir tmp]))
+                            o)))]
+        (apply sh! (concat ["ar" "rcs" "libcclj.a"] objs [:dir tmp]))
         (when-not (.renameTo tmp dir)
           (when-not (.exists lib)
             (throw (ex-info (str "Could not create runtime cache in " dir) {:cclojure/error true}))))))
@@ -122,5 +147,6 @@
   [c-path exe-path {:keys [cc cflags] :or {cc "cc" cflags default-cflags} :as opts}]
   (let [opts (assoc opts :cc cc :cflags cflags)
         rt (runtime-lib opts)]
-    (apply sh! (concat [cc] cflags ["-I" rt c-path (str rt "/libcclj.a") "-lm" "-o" exe-path]))
+    (apply sh! (concat [cc] cflags ["-I" rt c-path (str rt "/libcclj.a") "-lm" "-lpthread"]
+                       dead-strip-flags ["-o" exe-path]))
     exe-path))
