@@ -1,19 +1,24 @@
 (ns cclojure.main
   "Command line interface.
 
-    cclj compile in.clj [-o out.c]     translate to C
+    cclj compile in.clj [-o out.c]     translate to C (required namespaces
+                                       go next to out.c, one .c/.h each)
     cclj build   in.clj [-o program]   translate and compile to an executable
     cclj run     in.clj [args...]      build into a temp dir and run
-    cclj runtime DIR                   copy the C runtime sources into DIR"
+    cclj runtime DIR                   copy the C runtime sources into DIR
+
+  Required namespaces are looked up like Clojure does (app.my-util in
+  app/my_util.clj) under the source root implied by in.clj's ns form, the
+  directory of in.clj, and any --src DIR (also -I DIR)."
   (:require [cclojure.compiler :as c]
             [clojure.java.io :as io]
             [clojure.string :as str])
   (:gen-class))
 
 (defn- usage []
-  (println "usage: cclj compile <file.clj> [-o out.c]")
-  (println "       cclj build   <file.clj> [-o program] [--cc CC] [--keep-c]")
-  (println "       cclj run     <file.clj> [args...]")
+  (println "usage: cclj compile <file.clj> [-o out.c] [--src DIR]...")
+  (println "       cclj build   <file.clj> [-o program] [--src DIR]... [--cc CC] [--keep-c]")
+  (println "       cclj run     <file.clj> [--src DIR]... [args...]")
   (println "       cclj runtime <dir>"))
 
 (defn- parse-opts [args]
@@ -23,6 +28,7 @@
         "-o" (recur (rest more) (assoc opts :out (first more)))
         "--cc" (recur (rest more) (assoc opts :cc (first more)))
         "--keep-c" (recur more (assoc opts :keep-c true))
+        ("--src" "-I") (recur (rest more) (update opts :source-paths (fnil conj []) (first more)))
         (recur more (update opts :positional conj a)))
       opts)))
 
@@ -31,7 +37,8 @@
     (str/replace n #"\.clj[cs]?$" "")))
 
 (defn- report-error [^Throwable e file]
-  (let [d (ex-data e)]
+  (let [d (ex-data e)
+        file (or (:file d) file)]
     (binding [*out* *err*]
       (if (:cclojure/error d)
         (println (str file (when-let [l (:line d)] (str ":" l)) ": error: " (.getMessage e)
@@ -41,33 +48,40 @@
             (when (System/getenv "CCLJ_DEBUG") (.printStackTrace e)))))
     1))
 
-(defn- compile-file [file]
-  (c/compile-string (slurp file)))
+(defn- compile-to
+  "Compiles `file`, writing the entry module to `c-path` and the modules of
+  required namespaces next to it. Returns the .c files written."
+  [file c-path opts]
+  (c/write-program (c/compile-program file opts) c-path))
 
 (defn -main [& argv]
   (let [[cmd & args] argv
-        {:keys [positional out cc keep-c]} (parse-opts args)
+        {:keys [positional out cc keep-c source-paths]} (parse-opts args)
         file (first positional)
+        copts {:source-paths source-paths}
         status
         (try
           (case cmd
             "compile"
             (let [out (or out (str (base-name file) ".c"))]
-              (spit out (compile-file file))
+              (compile-to file out copts)
               0)
             "build"
             (let [exe (or out (base-name file))
-                  c-path (str exe ".c")]
-              (spit c-path (compile-file file))
-              (c/build-c c-path exe (cond-> {} cc (assoc :cc cc)))
-              (when-not keep-c (io/delete-file c-path true))
+                  program (c/compile-program file copts)]
+              (if keep-c
+                (c/build-c (c/write-program program (str exe ".c")) exe (cond-> {} cc (assoc :cc cc)))
+                (let [dir (java.nio.file.Files/createTempDirectory "cclj" (make-array java.nio.file.attribute.FileAttribute 0))]
+                  (try
+                    (c/build-c (c/write-program program (str dir "/" (base-name file) ".c"))
+                               exe (cond-> {} cc (assoc :cc cc)))
+                    (finally
+                      (doseq [f (reverse (file-seq (.toFile dir)))] (io/delete-file f true))))))
               0)
             "run"
             (let [dir (java.nio.file.Files/createTempDirectory "cclj" (make-array java.nio.file.attribute.FileAttribute 0))
-                  exe (str dir "/" (base-name file))
-                  c-path (str exe ".c")]
-              (spit c-path (compile-file file))
-              (c/build-c c-path exe (cond-> {} cc (assoc :cc cc)))
+                  exe (str dir "/" (base-name file))]
+              (c/build-c (compile-to file (str exe ".c") copts) exe (cond-> {} cc (assoc :cc cc)))
               (let [pb (doto (ProcessBuilder. ^java.util.List (into [exe] (rest positional)))
                          (.inheritIO))]
                 (.waitFor (.start pb))))

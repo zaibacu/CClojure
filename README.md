@@ -31,11 +31,40 @@ fib 30 = 832040
 ## Usage
 
 ```
-bin/cclj build   prog.clj [-o prog] [--cc clang] [--keep-c]   # native executable
-bin/cclj compile prog.clj [-o prog.c]                          # C source only
-bin/cclj run     prog.clj [args...]                            # build in a temp dir and run
-bin/cclj runtime DIR                                           # copy the runtime sources
+bin/cclj build   prog.clj [-o prog] [--src DIR] [--cc clang] [--keep-c]   # native executable
+bin/cclj compile prog.clj [-o prog.c] [--src DIR]                        # C source only
+bin/cclj run     prog.clj [--src DIR] [args...]                          # build in a temp dir and run
+bin/cclj runtime DIR                                                     # copy the runtime sources
 ```
+
+### Programs with several namespaces
+
+Give the file of the entry namespace; the namespaces it requires are found
+and compiled with it. As on the JVM, `app.string-utils` lives in
+`app/string_utils.clj` (or `.cljc`) under a source root. The source roots
+are the one implied by the entry file (`src/` for `src/app/main.clj`
+declaring `app.main`), the entry file's directory, and every `--src DIR`
+(also `-I DIR`).
+
+```
+bin/cclj build src/app/main.clj -o app
+```
+
+Each namespace becomes its own C module: `app_string_utils.c` with a header
+`app_string_utils.h` that declares the namespace's public vars
+(`extern V app_string_utils__title_case;`) and its init function.
+A `:require` becomes an `#include`, and each init function first runs the
+init functions of the namespaces it requires. So, as in Clojure, a
+namespace's top-level forms run once, after those of its dependencies.
+Private definitions (`defn-`, `^:private`) are `static` and left out of the
+header. `compile -o out/prog.c` writes the entry namespace to `out/prog.c`
+and the other modules next to it.
+
+Requires can be written in the `ns` form (`:require` with `:as`, `:refer`,
+`:refer :all` and prefix lists, or `:use` with `:only`) or as top-level
+`(require '[...])` calls. Macros defined in one namespace work in the
+others. Circular requires, missing namespaces, and uses of another
+namespace's private vars are compile errors, reported with the file and line.
 
 A generated program contains only its own code. It `#include`s the headers
 of the library namespaces it uses and links against the library:
@@ -46,11 +75,12 @@ of the library namespaces it uses and links against the library:
 #include "clojure_core.h"    /* extern V clj_core_map; ... void clj_init_core(void); */
 ```
 
-To build a generated `.c` file by hand:
+To build generated C files by hand:
 
 ```
-bin/cclj runtime rt          # runtime + library sources and headers
-cc -O2 -std=gnu11 -I rt prog.c rt/*.c -lm -lpthread -Wl,-dead_strip -o prog   # Linux: -Wl,--gc-sections
+bin/cclj compile src/app/main.clj -o out/app.c    # one .c (+ .h) per namespace
+bin/cclj runtime rt                               # runtime + library sources and headers
+cc -O2 -std=gnu11 -I rt out/*.c rt/*.c -lm -lpthread -Wl,-dead_strip -o app   # Linux: -Wl,--gc-sections
 ```
 
 `build` compiles the runtime and library once into
@@ -112,7 +142,10 @@ punctuation). The test suite checks this.
 - `eval` and `read-string` at runtime.
 - BigInt/BigDecimal (`1N`, `1M`); integer overflow throws instead.
 - Sorted collections (`sorted-map`, `sorted-set`).
-- Metadata: it is accepted and ignored.
+- Metadata: it is accepted and ignored, except `^:private`.
+- Loading code at runtime: `require` and `use` must be top-level forms with
+  quoted literal specs, and are resolved at compile time; `load`,
+  `load-file` and `in-ns` are not supported.
 - Code that runs at compile time cannot call functions defined in the program
   (a `defmacro` body may only use `clojure.core`, `clojure.string`,
   `clojure.set` and `clojure.walk`).
@@ -136,10 +169,10 @@ source ──read──▶ forms ──macroexpand──▶ ──analyze──�
 
 | file | role |
 | --- | --- |
-| `src/cclojure/compiler.clj` | reads the source, compiles programs and the library modules, drives `cc` and `ar` |
+| `src/cclojure/compiler.clj` | finds and reads the namespaces of a program, compiles them and the library modules, drives `cc` and `ar` |
 | `src/cclojure/macros.clj` | destructuring, `fn`/`let`/`loop`, `doseq`/`for`, `case`, `binding`, ...; a whitelist of simple `clojure.core` macros is expanded by the host |
 | `src/cclojure/analyzer.clj` | forms → AST; unique C names for locals, closure conversion, recur targets |
-| `src/cclojure/emit.clj` | AST → C |
+| `src/cclojure/emit.clj` | AST → C, one module (and header) per namespace |
 | `src/cclojure/prims.clj` | the core functions implemented in C, with their arities |
 | `resources/cclojure/prelude.clj` | the rest of `clojure.core` (and `clojure.set`, `clojure.walk`, ...), written in Clojure; compiled into `clojure_core.c`/`.h` etc. |
 | `resources/cclojure/runtime/` | the C runtime: `cclj.h`, `gc.c`, `core.c`, `coll.c`, `str.c` |
@@ -201,7 +234,9 @@ clojure -M:test --regen         # regenerate expected output with JVM Clojure
 CCLJ_GC_THRESHOLD_MB=1 clojure -M:test   # same, with very frequent collections
 ```
 
-Each test is a Clojure program. Its expected output in `tests/expected` is
+Each test is a Clojure program: a `.clj` file, or a directory holding a
+multi-namespace program whose entry namespace is in `main.clj`
+(`tests/programs/16_namespaces`). Its expected output in `tests/expected` is
 what the same program prints on the JVM (`tests/jvm-run.clj`), so the suite
 checks the compiled program against real Clojure.
 

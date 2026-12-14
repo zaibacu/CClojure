@@ -9,9 +9,13 @@
             [clojure.string :as str]))
 
 (def ^:dynamic *state*
-  "atom: {:core-globals {sym info} :user-globals {sym info} :next-global n
-          :macros {sym fn} :aliases {sym ns-sym} :refers {sym full-sym}
-          :ns sym :mode :core|:user :counter n}"
+  "atom: {:core-globals {sym info}          library globals
+          :ns-globals {ns-str {sym info}}   globals of the program's namespaces
+          :ns-macros {ns-str {sym fn}}      their macros
+          :user-nss #{ns-str}               program namespaces seen so far
+          :aliases {sym ns-sym} :refers {sym full-sym} :refer-all #{ns-str}
+                                            of the namespace being analyzed
+          :ns sym :mode :core|:user :next-global n :counter n}"
   nil)
 
 (def ^:dynamic *refs* "atom: set of global ids referenced by the current top-level form" nil)
@@ -19,8 +23,8 @@
 (def ^:dynamic *form* "innermost form being analyzed, for error messages" nil)
 
 (defn new-state []
-  (atom {:core-globals {} :user-globals {} :next-global 0 :macros {}
-         :aliases {} :refers {} :ns 'user :mode :core :counter 0}))
+  (atom {:core-globals {} :ns-globals {} :ns-macros {} :user-nss #{} :next-global 0
+         :aliases {} :refers {} :refer-all #{} :ns 'user :mode :core :counter 0}))
 
 (defn error [msg & [data]]
   (throw (ex-info msg (merge {:cclojure/error true
@@ -74,23 +78,52 @@
 
 (defn lib-ns-of [sym] (or (namespace sym) "clojure.core"))
 
-(defn- define-global! [sym]
-  (let [user? (user-mode?)
-        k (if user? :user-globals :core-globals)]
-    (or (get-in @*state* [k sym])
-        (let [id (:next-global @*state*)
-              n-user (count (:user-globals @*state*))
-              info {:id id :sym sym
-                    :cname (if user? (str "G[" n-user "]") (lib-cname sym))
-                    :lib-ns (when-not user? (lib-ns-of sym))
-                    :name (if user? (str (:ns @*state*) "/" sym)
-                              (if (namespace sym) (str sym) (str "clojure.core/" sym)))}]
-          (swap! *state* #(-> % (assoc-in [k sym] info) (update :next-global inc)))
+(defn ns-c-prefix
+  "C identifier for a program namespace: app.my-util -> app_my_util."
+  [ns]
+  (apply str (map (fn [c]
+                    (cond (and (< (int c) 128) (Character/isLetterOrDigit c)) (str c)
+                          (#{\. \- \_} c) "_"
+                          :else (format "_x%02X" (int c))))
+                  (str ns))))
+
+(defn user-cname
+  "Stable C name of global `sym` of program namespace `ns`:
+  app.util/shout! -> app_util__shout_bang."
+  [ns sym]
+  (str (ns-c-prefix ns) "__" (subs (lib-cname (symbol "clojure.core" (name sym))) 9)))
+
+(defn cur-ns [] (str (:ns @*state*)))
+
+(defn enter-ns!
+  "Starts analyzing program namespace `ns` (no aliases or refers yet)."
+  [ns]
+  (swap! *state* #(-> % (assoc :ns (symbol (str ns)) :mode :user :aliases {} :refers {} :refer-all #{})
+                      (update :user-nss conj (str ns)))))
+
+(defn- define-global! [sym private?]
+  (if (user-mode?)
+    (let [ns (cur-ns)
+          existing (get-in @*state* [:ns-globals ns sym])
+          info (or existing
+                   {:id (:next-global @*state*) :sym sym :user-ns ns
+                    :cname (user-cname ns sym) :name (str ns "/" sym)})
+          info (assoc info :private (boolean private?))]
+      (swap! *state* #(cond-> (assoc-in % [:ns-globals ns sym] info)
+                        (not existing) (update :next-global inc)))
+      info)
+    (or (get-in @*state* [:core-globals sym])
+        (let [info {:id (:next-global @*state*) :sym sym
+                    :cname (lib-cname sym)
+                    :lib-ns (lib-ns-of sym)
+                    :name (if (namespace sym) (str sym) (str "clojure.core/" sym))}]
+          (swap! *state* #(-> % (assoc-in [:core-globals sym] info) (update :next-global inc)))
           info))))
 
 (defn- global-node [info]
   (when *refs* (swap! *refs* conj (:id info)))
-  {:op :global :id (:id info) :cname (:cname info) :lib-ns (:lib-ns info) :sym (:sym info)})
+  {:op :global :id (:id info) :cname (:cname info) :lib-ns (:lib-ns info)
+   :user-ns (:user-ns info) :sym (:sym info)})
 
 (defn- core-lookup [sym]
   (if-let [info (get-in @*state* [:core-globals sym])]
@@ -107,16 +140,27 @@
           (= s "clojure.lang.Numbers") "Math"
           :else s)))
 
+(defn- ns-global
+  "Global `nm` of program namespace `ns`, as seen from the current namespace."
+  [ns nm]
+  (when-let [info (get-in @*state* [:ns-globals ns nm])]
+    (when (and (:private info) (not= ns (cur-ns)))
+      (error (str "var: #'" ns "/" nm " is not public")))
+    (global-node info)))
+
 (defn- resolve-qualified [sym]
   (let [ns (normalize-ns (namespace sym))
         nm (symbol (name sym))]
     (cond
       (= ns "clojure.core") (core-lookup nm)
-      (or (= ns (str (:ns @*state*))) (= ns "user"))
-      (if-let [info (get-in @*state* [:user-globals nm])]
-        (global-node info)
-        (core-lookup nm))
+      (= ns (cur-ns)) (or (ns-global ns nm) (core-lookup nm))
+      (contains? (:user-nss @*state*) ns) (ns-global ns nm)
       :else (core-lookup (symbol ns (name sym))))))
+
+(defn- refer-all-lookup [nm]
+  (some (fn [ns] (when-let [info (get-in @*state* [:ns-globals ns nm])]
+                   (when-not (:private info) (global-node info))))
+        (:refer-all @*state*)))
 
 (defn- local-node [sym info env]
   (let [d (:depth info) cd (:depth env)]
@@ -135,10 +179,11 @@
       (if (namespace sym)
         (resolve-qualified sym)
         (or (when (user-mode?)
-              (when-let [info (get-in @*state* [:user-globals sym])]
+              (when-let [info (get-in @*state* [:ns-globals (cur-ns) sym])]
                 (global-node info)))
             (when-let [full (get-in @*state* [:refers sym])]
               (resolve-qualified full))
+            (when (user-mode?) (refer-all-lookup sym))
             (core-lookup sym)))
       (error (str "Unable to resolve symbol: " sym " in this context"))))
 
@@ -277,8 +322,9 @@
 
 (defn- analyze-def [[_ sym & more] env]
   (when-not (symbol? sym) (error "First argument to def must be a Symbol"))
-  (let [sym (if (user-mode?) (symbol (name sym)) sym)
-        info (define-global! sym)
+  (let [private? (:private (meta sym))
+        sym (if (user-mode?) (symbol (name sym)) sym)
+        info (define-global! sym private?)
         init (if (and (string? (first more)) (next more)) (second more) (first more))
         init-node (when (seq more)
                     (let [form init]
@@ -288,7 +334,8 @@
                                     (name sym))
                         (analyze form (non-tail env)))))]
     (when *refs* (swap! *refs* disj (:id info)))
-    {:op :def :id (:id info) :cname (:cname info) :lib-ns (:lib-ns info) :sym sym :init init-node}))
+    {:op :def :id (:id info) :cname (:cname info) :lib-ns (:lib-ns info) :user-ns (:user-ns info)
+     :sym sym :init init-node}))
 
 (defn- define-macro! [[_ name & more]]
   (let [more (if (string? (first more)) (rest more) more)
@@ -299,30 +346,77 @@
             (try (eval fn-form)
                  (catch Exception e
                    (error (str "Could not compile macro " name ": " (.getMessage (or (.getCause e) e)))))))]
-    (swap! *state* assoc-in [:macros (symbol (clojure.core/name name))] f)
+    (swap! *state* assoc-in [:ns-macros (cur-ns) (symbol (clojure.core/name name))] f)
     (const nil)))
 
-(defn- handle-ns! [[_ ns-name & clauses]]
-  (swap! *state* assoc :ns ns-name)
-  (doseq [c clauses :when (and (seq? c) (= :require (first c)))
-          spec (rest c)]
-    (let [[lib & opts] (if (sequential? spec) spec [spec])
-          {:keys [as refer]} (apply hash-map opts)]
-      (when as (swap! *state* assoc-in [:aliases as] lib))
-      (when (sequential? refer)
-        (doseq [r refer] (swap! *state* assoc-in [:refers r] (symbol (str lib) (str r)))))))
+(defn- lib-specs
+  "Expands one :require/:use spec into [{:lib sym :as sym :refer [syms]|:all}]."
+  [spec use?]
+  (cond
+    (symbol? spec) [{:lib spec :refer (when use? :all)}]
+    (vector? spec)
+    (let [[lib & opts] spec
+          o (apply hash-map (if (odd? (count opts)) (butlast opts) opts))]
+      [{:lib lib :as (or (:as o) (:as-alias o))
+        :refer (if use? (or (:only o) :all) (:refer o))}])
+    ;; prefix list: (app [util :as u] core)
+    (seq? spec)
+    (let [[prefix & libs] spec]
+      (mapcat (fn [l]
+                (lib-specs (if (vector? l)
+                             (into [(symbol (str prefix "." (first l)))] (rest l))
+                             (symbol (str prefix "." l)))
+                           use?))
+              libs))
+    :else []))
+
+(defn parse-ns-form
+  "{:name ns-sym :requires [{:lib :as :refer}]} of an (ns ...) form."
+  [[_ ns-name & clauses]]
+  {:name ns-name
+   :requires (vec (for [c clauses
+                        :when (and (seq? c) (#{:require :use} (first c)))
+                        spec (rest c)
+                        r (lib-specs spec (= :use (first c)))]
+                    r))})
+
+(defn toplevel-requires
+  "Specs of a (require 'spec ...) or (use 'spec ...) call, as parse-ns-form's
+  :requires. Specs must be quoted literals; flags like :reload are ignored."
+  [[op & args]]
+  (vec (for [a args
+             :let [spec (if (and (seq? a) (= 'quote (first a))) (second a) a)]
+             :when (not (keyword? spec))
+             r (lib-specs spec (= 'use op))]
+         r)))
+
+(defn- add-requires! [requires]
+  (doseq [{:keys [lib as refer]} requires]
+    (when as (swap! *state* assoc-in [:aliases as] lib))
+    (cond
+      (= :all refer) (swap! *state* update :refer-all conj (str lib))
+      (sequential? refer)
+      (doseq [r refer] (swap! *state* assoc-in [:refers r] (symbol (str lib) (str r))))))
   (const nil))
+
+(defn- handle-ns! [form]
+  (let [{:keys [name requires]} (parse-ns-form form)]
+    (enter-ns! name)
+    (add-requires! requires)))
 
 (defn user-macro [sym]
   (when (user-mode?)
-    (let [s (if (and (namespace sym) (#{(str (:ns @*state*)) "user"} (namespace sym)))
-              (symbol (name sym))
-              sym)]
-      (when-not (namespace s) (get-in @*state* [:macros s])))))
+    (let [macros (:ns-macros @*state*)]
+      (if (namespace sym)
+        (get-in macros [(normalize-ns (namespace sym)) (symbol (name sym))])
+        (or (get-in macros [(cur-ns) sym])
+            (when-let [full (get-in @*state* [:refers sym])]
+              (get-in macros [(namespace full) (symbol (name full))]))
+            (some #(get-in macros [% sym]) (:refer-all @*state*)))))))
 
 (defn- shadowed-by-global? [sym]
   (and (nil? (namespace sym))
-       (or (and (user-mode?) (get-in @*state* [:user-globals sym]))
+       (or (and (user-mode?) (get-in @*state* [:ns-globals (cur-ns) sym]))
            (get-in @*state* [:core-globals sym]))))
 
 (defn macro-fn
@@ -338,7 +432,7 @@
 
 (def special-forms
   '#{def if do let* loop* recur fn* letfn* quote throw try var new set! ns in-ns
-     require import refer-clojure defmacro exception-instance? monitor-enter monitor-exit})
+     require use import refer-clojure defmacro exception-instance? monitor-enter monitor-exit})
 
 (defn- analyze-interop [[op & args :as form] env]
   (let [nm (name op)]
@@ -404,7 +498,8 @@
         new (analyze-new form env)
         set! (analyze-set! form env)
         ns (handle-ns! form)
-        (in-ns require import refer-clojure monitor-enter monitor-exit) (const nil)
+        (require use) (add-requires! (toplevel-requires form))
+        (in-ns import refer-clojure monitor-enter monitor-exit) (const nil)
         defmacro (define-macro! form)
         exception-instance?
         {:op :prim-call :c (str "BOOL(rt_exc_matches(%1, \"" (nth form 2) "\"))")

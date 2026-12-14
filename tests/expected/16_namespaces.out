@@ -1,0 +1,24 @@
+loading app.string-utils
+loading app.macros
+loading app.shapes
+loading app.triangles
+loading app.model.account
+loading app.model.store
+loading app.config
+loading app.main
+HELLO! main:hello
+The Quick Brown Fox
+:ran nil
+<p>PARA!GRAPH!</p>
+10
+(3 6 10)
+shape with area 1
+{:owner alice, :balance 150}
+insufficient funds for alice
+1 nil 2
+demo hello, world 3
+HELLO, loud!!!
+redef? BACK!
+native
+A!,B!
+3
