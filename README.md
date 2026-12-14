@@ -1,3 +1,5 @@
+![Write In C](docs/after-all.jpg)
+
 # cclojure
 
 A compiler from Clojure to C. It reads a Clojure program, translates each
