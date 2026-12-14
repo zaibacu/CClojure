@@ -249,7 +249,7 @@ calls a C function pointer of that type:
   also starts with no dynamic bindings.
 - **Libraries**: exported functions also take and return `^pointer`, so a
   library can hand Clojure functions to its host as plain C function
-  pointers and call the host's own (`tests/libs/events`).
+  pointers and call the host's own (`test/libs/events`).
 
 ### C libraries
 
@@ -350,6 +350,14 @@ Clojure code runs on real POSIX threads, in parallel:
 (dosync (alter from - 5) (alter to + 5))
 (send agent + 1) (await agent)
 (doto (Thread. #(println "hi")) (.start) (.join))
+```
+
+`examples/threads.clj` shows all of these in one runnable program. It counts
+primes below 2,000,000, which takes about 500 ms on one core and 80 ms with
+`pmap` on 10 cores:
+
+```
+clojure -M -m cclojure.main run examples/threads.clj
 ```
 
 - **Supported**: `future`, `future-call`, `deref` with a timeout,
@@ -517,7 +525,7 @@ static V fn_fib_1246(V self, int argc, V *argv) {
 ## Tests
 
 ```
-clojure -M:test                 # build and run every program in tests/programs
+clojure -M:test                 # build and run every program in test/programs
 clojure -M:test 03 strings      # only tests whose name contains an argument
 clojure -M:test --regen         # regenerate expected output with JVM Clojure
 CCLJ_GC_THRESHOLD_MB=1 clojure -M:test   # same, with very frequent collections
@@ -525,15 +533,15 @@ CCLJ_GC_THRESHOLD_MB=1 clojure -M:test   # same, with very frequent collections
 
 Each test is a Clojure program: a `.clj` file, or a directory holding a
 multi-namespace program whose entry namespace is in `main.clj`
-(`tests/programs/16_namespaces`). Its expected output in `tests/expected` is
-what the same program prints on the JVM (`tests/jvm-run.clj`), so the suite
+(`test/programs/16_namespaces`). Its expected output in `test/expected` is
+what the same program prints on the JVM (`test/jvm-run.clj`), so the suite
 checks the compiled program against real Clojure. Programs using C interop
 (`17_c_interop`) can't run on the JVM: their expected output is written by
 hand, and `--regen` skips them.
 
-Each directory in `tests/libs` is a C library and a C host program
+Each directory in `test/libs` is a C library and a C host program
 (`host.c`) that uses it. Each library is built both static and shared, and
-the host's output must match `expected.out`. `tests/libs/counter` covers
+the host's output must match `expected.out`. `test/libs/counter` covers
 every C type, errors, state across calls, and 4 host threads allocating
 heavily through the library, in parallel.
 

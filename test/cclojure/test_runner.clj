@@ -1,11 +1,11 @@
 (ns cclojure.test-runner
-  "Compiles every program in tests/programs with cclojure, runs it, and
-  compares its stdout with tests/expected/<name>.out, which holds the output
-  of the same program on the JVM (see tests/jvm-run.clj). A program is a
+  "Compiles every program in test/programs with cclojure, runs it, and
+  compares its stdout with test/expected/<name>.out, which holds the output
+  of the same program on the JVM (see test/jvm-run.clj). A program is a
   .clj file, or a directory holding a multi-namespace program: a source
   root whose entry namespace is in a file named main.clj.
 
-  Each directory in tests/libs is a C library: its src/<name>/*.clj files are
+  Each directory in test/libs is a C library: its src/<name>/*.clj files are
   compiled with `cclj lib` into lib<name>.a and a shared library, host.c is
   linked against each, and its output must equal expected.out.
 
@@ -18,7 +18,7 @@
             [clojure.string :as str]))
 
 (defn- programs [filters]
-  (->> (.listFiles (io/file "tests/programs"))
+  (->> (.listFiles (io/file "test/programs"))
        (filter #(or (str/ends-with? (.getName %) ".clj") (.isDirectory %)))
        (filter (fn [f] (or (empty? filters) (some #(str/includes? (.getName f) %) filters))))
        (sort-by #(.getName %))))
@@ -43,7 +43,7 @@
 
 (defn- run-test [f tmp]
   (let [name (base f)
-        expected (slurp (io/file "tests/expected" (str name ".out")))
+        expected (slurp (io/file "test/expected" (str name ".out")))
         exe (str tmp "/" name)
         t0 (System/nanoTime)]
     (try
@@ -70,16 +70,16 @@
   (doseq [f (remove native? files)]
     (let [{:keys [out err exit]}
           (if (.isDirectory f)
-            (sh/sh "clojure" "-Sdeps" (pr-str {:paths [(.getPath f)]}) "-M" "tests/jvm-run.clj" (.getPath (entry f)))
-            (sh/sh "clojure" "-M" "tests/jvm-run.clj" (.getPath f)))]
+            (sh/sh "clojure" "-Sdeps" (pr-str {:paths [(.getPath f)]}) "-M" "test/jvm-run.clj" (.getPath (entry f)))
+            (sh/sh "clojure" "-M" "test/jvm-run.clj" (.getPath f)))]
       (when-not (zero? exit) (println "JVM failed on" (.getName f) "\n" err))
-      (spit (io/file "tests/expected" (str (base f) ".out")) out)
+      (spit (io/file "test/expected" (str (base f) ".out")) out)
       (println "regenerated" (base f)))))
 
 (def ^:private mac? (str/includes? (str/lower-case (System/getProperty "os.name")) "mac"))
 
 (defn- libs [filters]
-  (->> (.listFiles (io/file "tests/libs"))
+  (->> (.listFiles (io/file "test/libs"))
        (filter #(.isDirectory %))
        (filter (fn [f] (or (empty? filters) (some #(str/includes? (.getName f) %) filters))))
        (sort-by #(.getName %))))
