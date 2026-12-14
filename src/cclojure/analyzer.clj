@@ -6,6 +6,7 @@
   copy them into the function object when it is created."
   (:require [cclojure.macros :as m]
             [cclojure.prims :as p]
+            [clojure.java.io :as io]
             [clojure.string :as str]))
 
 (def ^:dynamic *state*
@@ -142,13 +143,20 @@
           (= s "clojure.lang.Numbers") "Math"
           :else s)))
 
+(defn- c-fn-node
+  "A C function declared with cclojure.c/defn in namespace `ns`."
+  [ns nm]
+  (when-let [spec (get-in @*state* [:c-fns ns nm])]
+    {:op :prim-val :sym (symbol ns (str nm)) :spec spec}))
+
 (defn- ns-global
   "Global `nm` of program namespace `ns`, as seen from the current namespace."
   [ns nm]
-  (when-let [info (get-in @*state* [:ns-globals ns nm])]
-    (when (and (:private info) (not= ns (cur-ns)))
-      (error (str "var: #'" ns "/" nm " is not public")))
-    (global-node info)))
+  (if-let [info (get-in @*state* [:ns-globals ns nm])]
+    (do (when (and (:private info) (not= ns (cur-ns)))
+          (error (str "var: #'" ns "/" nm " is not public")))
+        (global-node info))
+    (c-fn-node ns nm)))
 
 (defn- resolve-qualified [sym]
   (let [ns (normalize-ns (namespace sym))
@@ -160,8 +168,9 @@
       :else (core-lookup (symbol ns (name sym))))))
 
 (defn- refer-all-lookup [nm]
-  (some (fn [ns] (when-let [info (get-in @*state* [:ns-globals ns nm])]
-                   (when-not (:private info) (global-node info))))
+  (some (fn [ns] (if-let [info (get-in @*state* [:ns-globals ns nm])]
+                   (when-not (:private info) (global-node info))
+                   (c-fn-node ns nm)))
         (:refer-all @*state*)))
 
 (defn- local-node [sym info env]
@@ -181,8 +190,9 @@
       (if (namespace sym)
         (resolve-qualified sym)
         (or (when (user-mode?)
-              (when-let [info (get-in @*state* [:ns-globals (cur-ns) sym])]
-                (global-node info)))
+              (if-let [info (get-in @*state* [:ns-globals (cur-ns) sym])]
+                (global-node info)
+                (c-fn-node (cur-ns) sym)))
             (when-let [full (get-in @*state* [:refers sym])]
               (resolve-qualified full))
             (when (user-mode?) (refer-all-lookup sym))
@@ -317,7 +327,7 @@
   (let [n (count args)
         {:keys [arities varargs fold]} spec]
     (cond
-      (contains? arities n) {:op :prim-call :c (get arities n) :args args}
+      (contains? arities n) {:op :prim-call :c (get arities n) :args args :c-ns (:c-ns spec)}
       (and fold (> n 2)) {:op :prim-call :fold fold :args args}
       varargs {:op :prim-call :varargs varargs :args args}
       :else (error (str "Wrong number of args (" n ") passed to: " sym)))))
@@ -327,6 +337,8 @@
   (let [sym-form sym
         private? (:private (meta sym))
         sym (if (user-mode?) (symbol (name sym)) sym)
+        _ (when (and (user-mode?) (get-in @*state* [:c-fns (cur-ns) sym]))
+            (error (str sym " is already declared as a C function in " (cur-ns))))
         info (define-global! sym private?)
         init (if (and (string? (first more)) (next more)) (second more) (first more))
         init-node (when (seq more)
@@ -438,6 +450,212 @@
         (when-let [f (m/host-macro sym)]
           (fn [form] (apply f form nil (rest form))))))))
 
+;; ------------------------------------------------------------- C interop
+
+(def c-types
+  "C types usable with cclojure.c: hint symbol -> {:c C type, :to template
+  V -> C, :from template C -> V} (% stands for the expression)."
+  (let [signed (fn [c lo hi] {:c c :to (str "(" c ")rt_c_range(%, " lo ", " hi ", \"" c "\")")
+                              :from "rt_from_i64((int64_t)(%))"})
+        unsigned (fn [c hi] {:c c :to (str "(" c ")rt_c_range(%, 0, " hi ", \"" c "\")")
+                             :from "rt_from_i64((int64_t)(%))"})
+        u64 (fn [c] {:c c :to (str "(" c ")rt_c_range(%, 0, INT64_MAX, \"" c "\")")
+                     :from "rt_c_from_u64((uint64_t)(%))"})
+        i64 {:c "int64_t" :to "rt_c_range(%, INT64_MIN, INT64_MAX, \"long\")" :from "rt_from_i64((int64_t)(%))"}
+        dbl {:c "double" :to "rt_to_double(%)" :from "rt_from_double((double)(%))"}
+        flt {:c "float" :to "(float)rt_to_double(%)" :from "rt_from_double((double)(%))"}
+        bool {:c "bool" :to "TRUTHY(%)" :from "BOOL(%)"}
+        string {:c "const char *" :to "rt_c_string(%)" :from "rt_c_from_string(%)"}]
+    {'long i64 'int64_t i64 'Long i64
+     'int (signed "int" "INT32_MIN" "INT32_MAX") 'int32_t (signed "int32_t" "INT32_MIN" "INT32_MAX")
+     'short (signed "short" "INT16_MIN" "INT16_MAX") 'int16_t (signed "int16_t" "INT16_MIN" "INT16_MAX")
+     'byte (signed "int8_t" "INT8_MIN" "INT8_MAX") 'int8_t (signed "int8_t" "INT8_MIN" "INT8_MAX")
+     'char (signed "char" "-128" "127")
+     'uint8_t (unsigned "uint8_t" "UINT8_MAX") 'uint16_t (unsigned "uint16_t" "UINT16_MAX")
+     'unsigned (unsigned "unsigned" "UINT32_MAX") 'uint32_t (unsigned "uint32_t" "UINT32_MAX")
+     'uint64_t (u64 "uint64_t") 'size_t (u64 "size_t")
+     'double dbl 'Double dbl 'float flt
+     'boolean bool 'bool bool 'Boolean bool
+     'String string 'cstring string
+     'pointer {:c "void *" :to "rt_c_pointer(%)" :from "rt_c_from_pointer((void *)(%))"}
+     'value {:c "V" :to "%" :from "%"}
+     'void {:c "void" :from nil}}))
+
+(def ^:private c-form-names
+  #{"include" "source" "link" "cflags" "defn" "def" "expr" "sizeof" "defcallback" "callback" "call"})
+
+(defn- c-form-name
+  "Name of the cclojure.c form `op` stands for (via an alias, the full name or
+  an explicit :refer), or nil."
+  [op env]
+  (when (and (symbol? op) (not (get-in env [:locals op])))
+    (let [nm (if-let [ns (namespace op)]
+               (when (= "cclojure.c" (normalize-ns ns)) (name op))
+               (when-let [full (get-in @*state* [:refers op])]
+                 (when (= "cclojure.c" (namespace full)) (name full))))]
+      (c-form-names nm))))
+
+(defn- c-type [tag what]
+  (or (get c-types tag)
+      (error (if tag
+               (str "Unknown C type ^" tag " for " what "; known types: "
+                    (str/join " " (sort (map str (keys c-types)))))
+               (str "Missing C type for " what " (a hint such as ^long, ^double, ^String, ^pointer"
+                    (when (str/includes? what "result") " or ^void") ")")))))
+
+(defn- c-info! [k vs]
+  (swap! *state* update-in [:c-info (cur-ns) k] (fnil into []) vs))
+
+(defn- source-dir []
+  (some-> (:file @*state*) io/file .getAbsoluteFile .getParentFile))
+
+(defn- c-strings [form what]
+  (let [xs (rest form)]
+    (when-not (and (seq xs) (every? string? xs))
+      (error (str what " takes one or more strings")))
+    xs))
+
+(defn- callback-type
+  "[ns info] of the callback type `tsym` names."
+  [tsym]
+  (let [[ns nm] (if-let [q (namespace tsym)]
+                  [(normalize-ns q) (symbol (name tsym))]
+                  (if-let [full (get-in @*state* [:refers tsym])]
+                    [(namespace full) (symbol (name full))]
+                    [(cur-ns) tsym]))]
+    [ns (or (get-in @*state* [:c-callbacks ns nm])
+            (error (str "Unknown callback type " tsym " (declare it with cclojure.c/defcallback)")))]))
+
+(defn- analyze-c-form [nm form env]
+  (case nm
+    "include"
+    (let [hs (c-strings form "cclojure.c/include")]
+      (doseq [h hs]
+        (when-not (re-matches #"<[^<>]+>|[^<>\"]+" h)
+          (error (str "Bad header name: " h " (write \"<stdio.h>\" or \"mylib.h\")"))))
+      (c-info! :includes hs)
+      (when (some #(not (str/starts-with? % "<")) hs)
+        (when-let [d (source-dir)] (c-info! :include-dirs [(str d)])))
+      (const nil))
+
+    "source"
+    (let [fs (for [f (c-strings form "cclojure.c/source")]
+               (let [file (if (.isAbsolute (io/file f)) (io/file f) (io/file (source-dir) f))]
+                 (when-not (.isFile file) (error (str "C source not found: " file)))
+                 (str (.getCanonicalFile file))))]
+      (c-info! :sources fs)
+      (when-let [d (source-dir)] (c-info! :include-dirs [(str d)]))
+      (const nil))
+
+    "link"
+    (do (c-info! :ldflags (for [l (c-strings form "cclojure.c/link")]
+                            (if (or (str/starts-with? l "-") (str/includes? l "/") (re-find #"\.(a|so|dylib)$" l))
+                              l
+                              (str "-l" l))))
+        (const nil))
+
+    "cflags"
+    (do (c-info! :cflags (c-strings form "cclojure.c/cflags")) (const nil))
+
+    "defn"
+    (let [[_ sym & more] form
+          _ (when-not (symbol? sym) (error "cclojure.c/defn needs a name"))
+          [c-name more] (if (string? (first more)) [(first more) (rest more)] [nil more])
+          params (first more)
+          _ (when-not (and (vector? params) (empty? (rest more)))
+              (error "Usage: (cclojure.c/defn ^ret-type name \"c_name\"? [^type param ...])"))
+          _ (when (some #{'&} params) (error "Variadic C functions need one declaration per signature"))
+          _ (when-not (every? symbol? params) (error "Parameters of a C function must be hinted symbols"))
+          c-name (or c-name (str/replace (name sym) "-" "_"))
+          _ (when-not (re-matches #"[A-Za-z_][A-Za-z0-9_]*" c-name)
+              (error (str "\"" c-name "\" is not a C identifier")))
+          ret-tag (or (:tag (meta params)) (:tag (meta sym)))
+          _ (c-type ret-tag (str "the result of " sym))
+          ptags (mapv (fn [p] (let [t (:tag (meta p))]
+                                (c-type t (str "parameter " p " of " sym))
+                                (when (= 'void t) (error "void is only valid as a result type"))
+                                t))
+                      params)
+          ns (cur-ns)
+          sym (symbol (name sym))
+          wrapper (str (user-cname ns sym) "__c")]
+      (when (get-in @*state* [:ns-globals ns sym])
+        (error (str sym " is already defined in " ns)))
+      (swap! *state* assoc-in [:c-fns ns sym] {:arities {(count params) wrapper} :c-ns ns})
+      (swap! *state* update-in [:c-defs ns] (fnil conj [])
+             {:wrapper wrapper :c-name c-name :ret ret-tag :params ptags :sym sym
+              :file (:file @*state*) :line (or (:line (meta form)) *toplevel-line*)})
+      (const nil))
+
+    "def"
+    (let [[_ sym code & more] form]
+      (when-not (and (symbol? sym) (string? code) (empty? more))
+        (error "Usage: (cclojure.c/def ^type name \"C expression\")"))
+      (analyze-def (list 'def (vary-meta sym dissoc :tag)
+                         (list 'cclojure.c/expr (or (:tag (meta sym)) 'MISSING-TYPE) code))
+                   env))
+
+    "expr"
+    (let [[_ tag code & more] form]
+      (when-not (and (symbol? tag) (string? code) (empty? more))
+        (error "Usage: (cclojure.c/expr type \"C expression\"), e.g. (cclojure.c/expr long \"INT_MAX\")"))
+      (c-type (when-not (= 'MISSING-TYPE tag) tag) (str "the C expression " code))
+      {:op :c-expr :type tag :code code})
+
+    "defcallback"
+    (let [[_ sym params & more] form
+          _ (when-not (and (symbol? sym) (vector? params) (empty? more) (every? symbol? params)
+                           (not (some #{'&} params)))
+              (error "Usage: (cclojure.c/defcallback ^ret-type name [^type param ...])"))
+          ret-tag (or (:tag (meta params)) (:tag (meta sym)))
+          _ (c-type ret-tag (str "the result of callback " sym))
+          _ (when (#{'String 'cstring} ret-tag)
+              (error (str "A callback cannot return a String: C would get memory the collector may free. "
+                          "Return a ^pointer (e.g. from cclojure.c/malloc) instead")))
+          ptags (mapv (fn [p] (let [t (:tag (meta p))]
+                                (c-type t (str "parameter " p " of callback " sym))
+                                (when (= 'void t) (error "void is only valid as a result type"))
+                                t))
+                      params)
+          slots (or (:slots (meta sym)) 32)
+          _ (when-not (and (integer? slots) (<= 1 slots 4096))
+              (error "^{:slots n} takes a number from 1 to 4096"))
+          ns (cur-ns)
+          sym (symbol (name sym))]
+      (when (get-in @*state* [:c-callbacks ns sym])
+        (error (str "Callback type " sym " is already declared in " ns)))
+      (swap! *state* assoc-in [:c-callbacks ns sym] {:table (str (user-cname ns sym) "__cb")
+                                                     :invoker (str (user-cname ns sym) "__invoke")
+                                                     :arity (count params)})
+      (swap! *state* update-in [:c-cb-defs ns] (fnil conj [])
+             {:base (user-cname ns sym) :name (str ns "/" sym) :ret ret-tag :params ptags :slots slots})
+      (const nil))
+
+    "callback"
+    (let [[_ tsym f & more] form
+          _ (when-not (and (symbol? tsym) (some? f) (empty? more))
+              (error "Usage: (cclojure.c/callback callback-type f)"))
+          [ns info] (callback-type tsym)]
+      {:op :prim-call :c (str "rt_c_callback(&" (:table info) ", %1)") :c-ns ns
+       :args [(analyze f (non-tail env))]})
+
+    "call"
+    (let [[_ tsym fp & args] form
+          _ (when-not (and (symbol? tsym) (>= (count form) 3))
+              (error "Usage: (cclojure.c/call callback-type function-pointer arg ...)"))
+          [ns info] (callback-type tsym)]
+      (when-not (= (count args) (:arity info))
+        (error (str "Wrong number of args (" (count args) ") for C function pointer of type " tsym
+                    " (takes " (:arity info) ")")))
+      {:op :prim-call :c (:invoker info) :c-ns ns
+       :args (mapv #(analyze % (non-tail env)) (cons fp args))})
+
+    "sizeof"
+    (let [[_ t & more] form]
+      (when-not (and (string? t) (empty? more))
+        (error "Usage: (cclojure.c/sizeof \"C type\")"))
+      {:op :c-expr :type 'long :code (str "sizeof(" t ")")})))
+
 (def special-forms
   '#{def if do let* loop* recur fn* letfn* quote throw try var new set! ns in-ns
      require use import refer-clojure defmacro exception-instance? monitor-enter monitor-exit})
@@ -512,6 +730,9 @@
         exception-instance?
         {:op :prim-call :c (str "BOOL(rt_exc_matches(%1, \"" (nth form 2) "\"))")
          :args [(analyze (second form) (non-tail env))]})
+
+      (c-form-name op env)
+      (analyze-c-form (c-form-name op env) form env)
 
       (and (symbol? op) (macro-fn op env))
       (let [expanded (try ((macro-fn op env) form)

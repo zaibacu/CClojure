@@ -97,6 +97,112 @@ uses `map`, links 14 of the library's 229 functions.
 A program runs its top-level forms in order. If it defines `-main`, `-main` is
 then called with the command line arguments.
 
+### Calling C
+
+The `cclojure.c` namespace (compiler-provided; require it like any other)
+includes C headers, declares C functions and calls them:
+
+```clojure
+(ns app.ffi
+  (:require [cclojure.c :as c]))
+
+(c/include "<math.h>" "<stdlib.h>" "mylib.h")  ; quoted headers: relative to this file
+(c/source "mylib.c")                           ; C files built with the program
+(c/link "m")                                   ; -lm (or "-L/opt/x/lib", "libfoo.a")
+(c/cflags "-DFAST=1")
+
+(c/defn ^double sqrt [^double x])              ; calls sqrt
+(c/defn ^int c-abs "abs" [^int n])             ; Clojure name c-abs, C name abs
+(c/defn ^String getenv [^String name])
+(c/def ^long int-max "INT_MAX")                ; constant: any C expression
+
+(sqrt 2.0)                                     ; direct C call
+(map sqrt [1 4 9])                             ; also a first-class function
+(c/expr long "RAND_MAX / 2")                   ; inline C expression
+(c/sizeof "struct stat")
+```
+
+- **Calls**: a declared function compiles to a small C wrapper that converts
+  the arguments, calls the function (or macro), and converts the result. A
+  direct call costs one plain C call more than the C function itself. Other
+  namespaces use it like any var (`ffi/sqrt`, `:refer [sqrt]`).
+- **Includes**: each namespace includes the headers it uses itself. The C
+  compiler checks every call against the real prototype. An undeclared
+  function or an incompatible type is reported at the `c/defn` line, e.g.
+  `ffi.clj:4:41: error: passing 'double' to parameter of incompatible type
+  'const char *'`.
+- **Types**: hints name C types:
+  - `long`, `int`, `short`, `byte`, `char`, the `intN_t`/`uintN_t` types,
+    `unsigned` and `size_t`. Arguments are range checked, so `(c-abs
+    5000000000)` throws `Value out of range for C int`. Unsigned 64-bit
+    results must fit in a long.
+  - `double`, `float` and `boolean`.
+  - `String`: a `const char *` argument, which must not be kept after the
+    call. As a result, the C string is copied, and `NULL` becomes nil.
+  - `pointer`: a `void *`, as a Clojure value printing as
+    `#object[cclojure.c.Pointer 0x...]`. `NULL` is nil.
+  - `value`: a raw runtime value, for C code written against `cclj.h`, which
+    is on the include path. Such code must not keep values after the call.
+  - `void`: no result, returns nil.
+- **Memory**: `(c/malloc n)` gives zeroed C memory, released with
+  `(c/free p)`. It is not garbage collected. `(c/peek :double p offset)` and
+  `(c/poke! :int32 p offset v)` read and write `int8`..`uint64`, `int`,
+  `long`, `float`, `double` and `pointer`. Also `(c/string p)`,
+  `(c/string p len)`, `(c/offset p n)`, `(c/null? p)`, `(c/pointer? x)`,
+  `(c/address p)` and `(c/errno)`.
+- **Building**: `cclj build`/`run` compile the `c/source` files with the
+  program and pass the flags on. `cclj compile` prints what else `cc` needs.
+  `cclj lib` compiles them into the library. A static library cannot
+  contain other libraries, so it prints the `-l` flags its hosts need.
+- **Not supported**: C functions with variable arguments (declare one
+  signature per use, e.g. `snprintf` with a fixed argument list) and structs
+  by value.
+- Only an explicit `:refer` makes the forms usable unqualified, so
+  `cclojure.c/defn` never shadows `clojure.core/defn`. Programs using
+  `cclojure.c` cannot run on the JVM.
+
+### Callbacks
+
+A callback type declares a C function pointer signature. `c/callback` turns
+any Clojure function into a C function pointer of that type, and `c/call`
+calls a C function pointer of that type:
+
+```clojure
+(c/defcallback ^int compar [^pointer a ^pointer b])
+(c/defn ^void qsort [^pointer base ^size_t n ^size_t size ^pointer cmp])
+
+(let [cmp (c/callback compar (fn [a b] (compare (c/peek :long a) (c/peek :long b))))]
+  (try (qsort p n 8 cmp)
+       (finally (c/release cmp))))
+
+(c/defcallback ^long long-fn [^long x])
+(c/call long-fn (get-handler) 21)   ; call a C function pointer
+```
+
+- **Trampolines**: C function pointers carry no data, so each callback type
+  has a fixed pool of C functions (trampolines), 32 by default. Set the size
+  with `(c/defcallback ^{:slots 256} ...)`. `c/callback` binds the function
+  to a free trampoline and `c/release` frees it again. While bound, the
+  function is a GC root. Calling a released callback throws.
+- **Types**: as for `c/defn`. Callback results cannot be `String`, because C
+  would keep memory the collector may free; return a `^pointer` instead.
+  `String` arguments are copied into Clojure strings.
+- **Exceptions**: an exception thrown in a callback never unwinds through C
+  frames. The trampoline returns 0 to C, and the exception is rethrown when
+  the C function that called back returns to Clojure. The first exception
+  wins.
+- **Threads**: in a program, callbacks must arrive on the thread that called
+  into C, as with `qsort`, tree walkers and event loops run in place.
+  Calling one from another thread stops the program with an error message,
+  since the runtime is single-threaded. In a library (`cclj lib`), a
+  callback is an entry point like the exported functions. The host may call
+  it any time, from any thread, and it runs under the library's lock. An
+  exception there has no Clojure caller, so it is printed to stderr and the
+  callback returns 0.
+- **Libraries**: exported functions also take and return `^pointer`, so a
+  library can hand Clojure functions to its host as plain C function
+  pointers and call the host's own (`tests/libs/events`).
+
 ### C libraries
 
 `cclj lib` builds a static (`.a`) or shared (`.so`, `.dylib`) library that C
@@ -136,7 +242,7 @@ char *mathlib_version(void);
   `mathlib`), or from `--prefix`. `^{:export "c_name"}` sets the C name
   directly.
 - **Types**: `long` (`int64_t`), `int` (`int32_t`, range checked), `double`,
-  `boolean` (`bool`) and `String`. A `String` argument is a `const char *`
+  `boolean` (`bool`), `pointer` (`void *`, e.g. a callback) and `String`. A `String` argument is a `const char *`
   that is copied, with `NULL` meaning nil. A `String` result is a malloc'd
   `char *` (any other value is converted with `str`) that the caller frees
   with `<prefix>_free`. `void` is allowed as a result. Exported functions
@@ -176,6 +282,7 @@ Runtime environment variables:
 | `CCLJ_GC_THRESHOLD_MB` | allocation between collections at startup (default 32) |
 | `CCLJ_GC_VERBOSE` | log every collection to stderr |
 | `CCLJ_NO_GC` | disable the collector |
+| `CCLJ_GC_STRESS` | collect every n allocations (for testing the collector) |
 
 ## What is supported
 
@@ -209,7 +316,8 @@ punctuation). The test suite checks this.
 
 ## Not supported
 
-- `deftype`, `defprotocol`, `reify`, `extend-type`, and general Java interop.
+- `deftype`, `defprotocol`, `reify`, `extend-type`, and general Java interop
+  (C interop is the native equivalent; see "Calling C").
 - Threads and the STM (`future`, `agent`, `ref`, `pmap`).
 - `eval` and `read-string` at runtime.
 - BigInt/BigDecimal (`1N`, `1M`); integer overflow throws instead.
@@ -247,7 +355,7 @@ source ──read──▶ forms ──macroexpand──▶ ──analyze──�
 | `src/cclojure/emit.clj` | AST → C, one module (and header) per namespace |
 | `src/cclojure/prims.clj` | the core functions implemented in C, with their arities |
 | `resources/cclojure/prelude.clj` | the rest of `clojure.core` (and `clojure.set`, `clojure.walk`, ...), written in Clojure; compiled into `clojure_core.c`/`.h` etc. |
-| `resources/cclojure/runtime/` | the C runtime: `cclj.h`, `gc.c`, `core.c`, `coll.c`, `str.c` |
+| `resources/cclojure/runtime/` | the C runtime: `cclj.h`, `gc.c`, `core.c`, `coll.c`, `str.c`, `ffi.c` (C interop) |
 
 Key design points:
 
@@ -310,7 +418,9 @@ Each test is a Clojure program: a `.clj` file, or a directory holding a
 multi-namespace program whose entry namespace is in `main.clj`
 (`tests/programs/16_namespaces`). Its expected output in `tests/expected` is
 what the same program prints on the JVM (`tests/jvm-run.clj`), so the suite
-checks the compiled program against real Clojure.
+checks the compiled program against real Clojure. Programs using C interop
+(`17_c_interop`) can't run on the JVM: their expected output is written by
+hand, and `--regen` skips them.
 
 Each directory in `tests/libs` is a C library and a C host program
 (`host.c`) that uses it. Each library is built both static and shared, and

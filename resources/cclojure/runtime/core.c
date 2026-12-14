@@ -31,6 +31,7 @@ void rt_init(int argc, char **argv, void *stack_bottom) {
   rt_gc_add_root(&rt_command_line_args, sizeof(V));
   rt_gc_add_root(core_roots, sizeof(core_roots));
   rt_gc_add_root(rt_argbuf, sizeof(rt_argbuf));
+  rt_gc_add_root(&rt_c_pending, sizeof(V));
   srand48((long)time(NULL) ^ (long)clock());
   V args = NIL;
   for (int i = argc - 1; i >= 1; i--) args = rt_cons(rt_str_cstr(argv[i]), args);
@@ -68,8 +69,18 @@ static void install_fault_handler(void) {
   sigaction(SIGBUS, &sa, NULL);
 }
 
+/* The thread running Clojure code: the program thread, or in a library the
+   thread inside the outermost rt_lib_call. Callbacks check it (ffi.c). */
+static pthread_t owner;
+static bool owner_set, lib_mode;
+
+bool rt_on_owner_thread(void) { return owner_set && pthread_equal(owner, pthread_self()); }
+bool rt_is_library(void) { return lib_mode; }
+
 static void *program_thread(void *unused) {
   (void)unused;
+  owner = pthread_self();
+  owner_set = true;
   install_fault_handler();
   rt_init(start.argc, start.argv, __builtin_frame_address(0));
   start.program();
@@ -217,6 +228,9 @@ bool __attribute__((noinline)) rt_lib_call(void (*fn)(void *), void *arg, void (
     static bool runtime_ready;
     if (!runtime_ready) { rt_init(0, NULL, (void *)&marker); runtime_ready = true; }
     saved_bottom = rt_gc_set_stack_bottom((void *)&marker);
+    owner = pthread_self();
+    owner_set = true;
+    lib_mode = true;
   }
   free(lib_error);
   lib_error = NULL;
@@ -224,7 +238,7 @@ bool __attribute__((noinline)) rt_lib_call(void (*fn)(void *), void *arg, void (
   rt_handler h;
   rt_push_handler(&h);
   if (_setjmp(h.jb) == 0) {
-    if (lib_state == LIB_NEW) {
+    if (lib_state == LIB_NEW && init) {
       lib_state = LIB_FAILED;           /* until init returns */
       init();
       lib_state = LIB_READY;
@@ -243,7 +257,7 @@ bool __attribute__((noinline)) rt_lib_call(void (*fn)(void *), void *arg, void (
     rt_exc = NIL;
   }
   rt_flush_all();
-  if (outer) rt_gc_set_stack_bottom(saved_bottom);
+  if (outer) { rt_gc_set_stack_bottom(saved_bottom); owner_set = false; }
   lib_depth--;
   pthread_mutex_unlock(&lib_lock);
   return ok;
@@ -310,7 +324,7 @@ static const char *type_name(V v) {
     "clojure.lang.PersistentArrayMap", "clojure.lang.PersistentHashMap", "HNode", "HColl",
     "clojure.lang.PersistentHashSet", "clojure.lang.AFunction", "clojure.lang.Atom",
     "clojure.lang.Volatile", "clojure.lang.ExceptionInfo", "java.util.regex.Pattern",
-    "clojure.lang.Reduced", "[Ljava.lang.Object;"};
+    "clojure.lang.Reduced", "[Ljava.lang.Object;", "cclojure.c.Pointer"};
   int t = rt_type(v);
   if (t == T_CONS && ((Cons *)v)->count < 0) return "clojure.lang.Cons";
   if (t == T_EXC) return ((Exc *)v)->cls;
@@ -789,6 +803,8 @@ bool rt_equiv(V a, V b) {
     }
     return true;
   }
+  case T_POINTER:
+    return tb == T_POINTER && ((Pointer *)a)->p == ((Pointer *)b)->p;
   case T_EXC: case T_FN: case T_ATOM: case T_VOLATILE: case T_REGEX: case T_DELAY:
     return false;
   }
@@ -842,6 +858,7 @@ uint32_t rt_hash32(V v) {
   }
   case T_RATIO: return mix64((uint64_t)((Ratio *)v)->num * 31 + (uint64_t)((Ratio *)v)->den);
   case T_CHAR: return mix64(((Char *)v)->cp + 0x10000u);
+  case T_POINTER: return mix64((uint64_t)(uintptr_t)((Pointer *)v)->p ^ 0x9e3779b9u);
   case T_STRING: {
     if (v->aux) return v->aux;
     uint32_t h = hash_bytes(((Str *)v)->data, ((Str *)v)->len);

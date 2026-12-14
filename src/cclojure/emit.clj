@@ -182,6 +182,15 @@
       (swap! *ctx* update :user-refs (fnil conj #{}) ns)))
   (:cname node))
 
+(defn- c-ns-ref
+  "Records a use of a C function declared in namespace `ns`, whose header the
+  current module must then include."
+  [ns]
+  (when (and ns (not= ns (:unit-ns @*ctx*)))
+    (swap! *ctx* update :user-refs (fnil conj #{}) ns)))
+
+(defn- fill [template x] (.replace ^String template "%" ^String x))
+
 (defn- deliver [dest expr]
   (case (first dest)
     :return (line "return " expr ";")
@@ -195,6 +204,7 @@
   (case (:op node)
     :prim-call
     (let [args (mapv emit-expr (:args node))]
+      (c-ns-ref (:c-ns node))
       (cond
         (:fold node) (reduce (fn [acc a] (str (:fold node) "(" acc ", " a ")")) args)
         (:varargs node) (str (:varargs node) "(" (array-arg args) ")")
@@ -216,7 +226,16 @@
     :const (const-expr (:val node))
     :local (:cname node)
     :global (global-ref node)
-    :prim-val (prim-wrapper (:sym node) (:spec node))
+    :prim-val (do (c-ns-ref (:c-ns (:spec node)))
+                  (prim-wrapper (:sym node) (:spec node)))
+    :c-expr
+    (let [from (:from (a/c-types (:type node)))
+          t (when from (tmp "v"))]
+      (if from
+        (line "V " t " = " (fill from (str "(" (:code node) ")")) ";")
+        (line "(void)(" (:code node) ");"))
+      (line "if (rt_c_pending) rt_c_rethrow();")
+      (or t "NIL"))
     (:prim-call :invoke)
     (let [e (call-expr node) t (tmp "v")]
       (line "V " t " = " e ";")
@@ -448,6 +467,78 @@
       (line "}")
       (line ""))))
 
+(defn- c-wrapper-proto [{:keys [wrapper params]}]
+  (str "V " wrapper "(" (if (empty? params) "void" (str/join ", " (map #(str "V a" %) (range (count params))))) ")"))
+
+(defn- c-wrapper
+  "Definition of the function that calls C function `c-name`, converting its
+  arguments from and its result to Clojure values."
+  [{:keys [c-name ret params file line] :as d}]
+  (let [args (map-indexed (fn [i t] (fill (:to (a/c-types t)) (str "a" i))) params)
+        call (str c-name "(" (str/join ", " args) ")")
+        from (:from (a/c-types ret))]
+    ;; C compiler errors (say, an undeclared function) point at the c/defn
+    (str (c-wrapper-proto d) " {\n"
+         (when (and file line) (str "#line " line " " (c-string (str file)) "\n"))
+         ;; a callback may have thrown while C ran
+         (if from
+           (str "  V r = " (fill from call) ";\n  if (rt_c_pending) rt_c_rethrow();\n  return r;\n")
+           (str "  " call ";\n  if (rt_c_pending) rt_c_rethrow();\n  return NIL;\n"))
+         "}")))
+
+(defn- c-decl-of [type name]
+  (let [c (:c (a/c-types type))]
+    (str c (if (str/ends-with? c "*") "" " ") name)))
+
+(defn- c-invoker-proto [{:keys [base params]}]
+  (str "V " base "__invoke(V fp" (apply str (map #(str ", V a" %) (range (count params)))) ")"))
+
+(defn- c-callback-defs
+  "Trampolines, frame and table of a callback type declared with
+  cclojure.c/defcallback: C calls trampoline i, which runs the function bound
+  to slot i."
+  [{:keys [base name ret params slots]}]
+  (let [ret-c (:c (a/c-types ret))
+        void? (= "void" ret-c)
+        to (:to (a/c-types ret))
+        n (count params)
+        cparams (str/join ", " (map-indexed (fn [i t] (c-decl-of t (str "a" i))) params))
+        cparams (if (empty? cparams) "void" cparams)
+        args (str/join ", " (map #(str "a" %) (range n)))
+        frame (str base "__frame")]
+    (str/join
+     "\n"
+     (concat
+      [(str "struct " frame " {" (apply str (map-indexed (fn [i t] (str " " (c-decl-of t (str "a" i)) ";")) params))
+            (when-not void? (str " " (c-decl-of ret "ret") ";"))
+            (when (and void? (zero? n)) " char unused;") " };")
+       (str "static void " base "__call(V f, void *p) {")
+       (str "  struct " frame " *fr = p;")]
+      (for [[i t] (map-indexed vector params)]
+        (str "  rt_argbuf[" i "] = " (fill (:from (a/c-types t)) (str "fr->a" i)) ";"))
+      [(let [call (str "rt_call(f, " n ", " (if (pos? n) "rt_argbuf" "NULL") ")")]
+         (if void? (str "  (void)" call ";") (str "  fr->ret = " (fill to call) ";")))
+       "}"
+       (str "static " (c-decl-of ret (str base "__run")) "(int slot" (apply str (map-indexed (fn [i t] (str ", " (c-decl-of t (str "a" i)))) params)) ") {")
+       (str "  struct " frame " fr = {" (str/join ", " (or (seq (concat (map #(str "a" %) (range n)) (when-not void? ["0"]))) ["0"])) "};")
+       (str "  rt_c_invoke(&" base "__cb, slot, " base "__call, &fr);")
+       (if void? "}" (str "  return fr.ret;\n}"))]
+      (for [i (range slots)]
+        (str "static " (c-decl-of ret (str base "__t" i)) "(" cparams ") { "
+             (if void? "" "return ") base "__run(" i (if (pos? n) ", " "") args "); }"))
+      ;; calling a C function pointer of this type from Clojure
+      [(str "V " base "__invoke(V fp" (apply str (map #(str ", V a" %) (range n))) ") {")
+       (str "  " (c-decl-of ret (str "(*fn)(" cparams ")")) " = (" ret-c " (*)(" cparams "))rt_c_fn_pointer(fp);")
+       (let [call (str "fn(" (str/join ", " (map-indexed (fn [i t] (fill (:to (a/c-types t)) (str "a" i))) params)) ")")]
+         (if void?
+           (str "  " call ";\n  if (rt_c_pending) rt_c_rethrow();\n  return NIL;")
+           (str "  V r = " (fill (:from (a/c-types ret)) call) ";\n  if (rt_c_pending) rt_c_rethrow();\n  return r;")))
+       "}"]
+      [(str "static V " base "__fns[" slots "];")
+       (str "static void *const " base "__trampolines[" slots "] = {"
+            (str/join ", " (map #(str "(void *)" base "__t" %) (range slots))) "};")
+       (str "CallbackTable " base "__cb = {" (c-string name) ", " slots ", " base "__fns, " base "__trampolines};")]))))
+
 (defn emit-ns-unit
   "C module of program namespace `ns`. Returns {:c text :h text-or-nil}.
 
@@ -456,7 +547,7 @@
   requires: program namespaces it requires (initialized first, in order)
   entry?:   the entry namespace gets main() instead of a header;
             main is the C name of its -main, if any"
-  [{:keys [ns items globals requires entry? main]}]
+  [{:keys [ns items globals requires entry? main c-includes c-defs c-cb-defs]}]
   (binding [*ctx* (new-ctx)]
     (swap! *ctx* assoc :unit-ns ns)
     (let [tops (emit-tops items)
@@ -468,13 +559,19 @@
       (binding [*sb* out *indent* ""]
         (line "/* Generated by cclojure: " ns " */")
         (line "#include \"cclj.h\"")
+        (doseq [h (distinct c-includes)]
+          (line "#include " (if (str/starts-with? h "<") h (str "\"" h "\""))))
         (doseq [n lib-nss] (line "#include \"" (header-name n) "\""))
         (doseq [n user-nss] (line "#include \"" (header-name n) "\""))
         (line "#include <math.h>")
         (line ""))
       (emit-body-sections out tops
-                          (for [g globals]
-                            (str (if (or entry? (:private g)) "static " "") "V " (:cname g) " = NIL;")))
+                          (concat
+                           (for [g globals]
+                             (str (if (or entry? (:private g)) "static " "") "V " (:cname g) " = NIL;"))
+                           (map #(str (c-wrapper-proto %) ";") c-defs)
+                           (map #(str "extern CallbackTable " (:base %) "__cb;") c-cb-defs)
+                           (map #(str (c-invoker-proto %) ";") c-cb-defs)))
       (binding [*sb* out *indent* ""]
         (if entry?
           (line "static void program(void) {")
@@ -496,7 +593,10 @@
         (line "}")
         (when entry?
           (line "")
-          (line "int main(int argc, char **argv) { return rt_main(argc, argv, program); }")))
+          (line "int main(int argc, char **argv) { return rt_main(argc, argv, program); }"))
+        ;; last: their #line directives renumber everything after them
+        (doseq [d c-cb-defs] (line "") (line (c-callback-defs d)))
+        (doseq [d c-defs] (line "") (line (c-wrapper d))))
       {:c (str out)
        :h (when-not entry?
             (let [guard (str "CCLJ_NS_" (str/upper-case (a/ns-c-prefix ns)) "_H")
@@ -508,6 +608,10 @@
                 (line "#include \"cclj.h\"")
                 (line "")
                 (doseq [g globals :when (not (:private g))] (line "extern V " (:cname g) ";"))
+                (doseq [d c-defs] (line (c-wrapper-proto d) ";  /* calls " (:c-name d) " */"))
+                (doseq [d c-cb-defs]
+                  (line "extern CallbackTable " (:base d) "__cb;  /* callback type " (:name d) " */")
+                  (line (c-invoker-proto d) ";"))
                 (line "")
                 (line "void " (init-name ns) "(void);")
                 (line "")
@@ -595,6 +699,7 @@
      'double dbl 'Double dbl 'java.lang.Double dbl
      'boolean bool 'Boolean bool 'java.lang.Boolean bool
      'String string 'java.lang.String string
+     'pointer {:c "void *" :in #(str "rt_c_from_pointer(" % ")") :out #(str "rt_c_pointer(" % ")") :fail "NULL"}
      'void {:ret "void" :out #(str "(void)" %)}}))
 
 (def ^:private c-keywords
@@ -622,7 +727,7 @@
   (or (get c-types tag)
       (export-error ex (if tag
                          (str "unsupported type hint ^" tag " on " what
-                              " (use long, int, double, boolean or String" (when (= what "the result") ", or void") ")")
+                              " (use long, int, double, boolean, String or pointer" (when (= what "the result") ", or void") ")")
                          (str "the type of " what " needs a hint such as ^long, ^double, ^boolean or ^String")))))
 
 (defn export-signature

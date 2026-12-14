@@ -259,6 +259,19 @@
    're-matches {:arities {2 "rt_re_matches"}}
    're-seq {:arities {2 "rt_re_seq"}}
    'clojure.string/upper-case {:arities {1 "rt_str_upper"}}
+
+   ;; C interop (cclojure.c): pointers and C memory
+   'cclojure.c/malloc {:arities {1 "rt_c_malloc"}}
+   'cclojure.c/free {:arities {1 "rt_c_free"}}
+   'cclojure.c/string {:arities {1 "rt_c_string_at1" 2 "rt_c_string_at2"}}
+   'cclojure.c/null? {:arities {1 "rt_c_null_p"}}
+   'cclojure.c/pointer? {:arities {1 "rt_c_pointer_p"}}
+   'cclojure.c/address {:arities {1 "rt_c_address"}}
+   'cclojure.c/offset {:arities {2 "rt_c_offset"}}
+   'cclojure.c/peek {:arities {2 "rt_c_peek(%1, %2, NULL)" 3 "rt_c_peek"}}
+   'cclojure.c/poke! {:arities {3 "rt_c_poke(%1, %2, FIX(0), %3)" 4 "rt_c_poke"}}
+   'cclojure.c/errno {:arities {0 "rt_c_errno()"}}
+   'cclojure.c/release {:arities {1 "rt_c_release"}}
    'clojure.string/lower-case {:arities {1 "rt_str_lower"}}
    'clojure.string/capitalize {:arities {1 "rt_str_capitalize"}}
    'clojure.string/trim {:arities {1 "rt_str_trim"}}

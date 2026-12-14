@@ -47,8 +47,9 @@
         exe (str tmp "/" name)
         t0 (System/nanoTime)]
     (try
-      (c/build-c (c/write-program (c/compile-program (str (entry f)) {}) (str tmp "/" name "_c/" name ".c"))
-                 exe {})
+      (let [program (c/compile-program (str (entry f)) {})]
+        (c/build-c (c/write-program program (str tmp "/" name "_c/" name ".c"))
+                   exe {:native (:native program)}))
       (let [{:keys [exit out err]} (sh/sh exe)
             ms (quot (- (System/nanoTime) t0) 1000000)]
         (cond
@@ -58,8 +59,15 @@
       (catch Exception e
         {:name name :ok false :msg (str "  " (.getMessage e))}))))
 
+(defn- native?
+  "Programs using C interop (cclojure.c) can't run on the JVM; their expected
+  output is written by hand."
+  [f]
+  (some #(str/includes? (slurp %) "cclojure.c")
+        (filter #(re-find #"\.cljc?$" (.getName %)) (file-seq f))))
+
 (defn- regen [files]
-  (doseq [f files]
+  (doseq [f (remove native? files)]
     (let [{:keys [out err exit]}
           (if (.isDirectory f)
             (sh/sh "clojure" "-Sdeps" (pr-str {:paths [(.getPath f)]}) "-M" "tests/jvm-run.clj" (.getPath (entry f)))

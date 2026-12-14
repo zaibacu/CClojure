@@ -53,6 +53,7 @@ static size_t ptab_cap, ptab_count;
 
 static uintptr_t heap_lo = UINTPTR_MAX, heap_hi = 0;
 static size_t bytes_since_gc, heap_live, gc_threshold = 32u << 20;
+static long gc_stress, allocs_until_gc;   /* CCLJ_GC_STRESS=n: collect every n allocations */
 static size_t total_heap;
 static char *stack_bottom;
 static int gc_disabled = 1;
@@ -160,6 +161,8 @@ void rt_gc_init(void *sb) {
   const char *e = getenv("CCLJ_GC_THRESHOLD_MB");
   if (e) gc_threshold = (size_t)atol(e) << 20;
   gc_disabled = getenv("CCLJ_NO_GC") != NULL;
+  const char *st = getenv("CCLJ_GC_STRESS");
+  if (st) allocs_until_gc = gc_stress = atol(st) > 0 ? atol(st) : 1;
 }
 
 void rt_gc_add_root(void *start, size_t n) {
@@ -181,7 +184,8 @@ void *rt_alloc_perm(size_t n) {
 
 void *rt_alloc(size_t n) {
   if (n == 0) n = 16;
-  if (bytes_since_gc > gc_threshold && !gc_disabled) rt_gc_collect();
+  if (gc_stress && --allocs_until_gc <= 0 && !gc_disabled) { allocs_until_gc = gc_stress; rt_gc_collect(); }
+  else if (bytes_since_gc > gc_threshold && !gc_disabled) rt_gc_collect();
   if (n <= MAX_SMALL) {
     int cls = class_of_16[(n + 15) >> 4];
     Page *p = cur_page[cls];

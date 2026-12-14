@@ -1,0 +1,17 @@
+sorted [1 3 5 7 9] [9 7 5 3 1]
+big sort true (0 0 1 1 2)
+nested [1 2 3]
+"words" [[0 "the"] [1 "quick"] [2 "brown"] [3 "fox"]]
+count-if 3 0
+exception clojure.lang.ExceptionInfo: cannot compare
+after exception [1 2]
+handler 40 50
+c/call own callback 60
+fired after release java.lang.IllegalStateException: app.main/long-fn callback called after release
+no handler -1
+c/call C function 42
+c/call NULL java.lang.NullPointerException: Cannot call a NULL function pointer
+slots full java.lang.IllegalStateException: All 2 app.main/long-fn callbacks are in use: release them with cclojure.c/release, or declare the type with ^{:slots n}
+slot reused 7 6
+release twice java.lang.IllegalStateException: app.main/long-fn callback released twice
+release non-callback java.lang.IllegalArgumentException: Not a callback (cclojure.c/callback did not make it)

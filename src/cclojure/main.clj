@@ -54,9 +54,18 @@
 
 (defn- compile-to
   "Compiles `file`, writing the entry module to `c-path` and the modules of
-  required namespaces next to it. Returns the .c files written."
+  required namespaces next to it. Returns {:c-paths [...] :native {...}}."
   [file c-path opts]
-  (c/write-program (c/compile-program file opts) c-path))
+  (let [program (c/compile-program file opts)]
+    {:c-paths (c/write-program program c-path) :native (:native program)}))
+
+(defn- note-native
+  "After `compile`, tells what else building the C needs (from cclojure.c)."
+  [{:keys [sources cflags ldflags]}]
+  (when (or (seq sources) (seq cflags) (seq ldflags))
+    (binding [*out* *err*]
+      (println "note: the program uses C interop; also pass to cc:"
+               (str/join " " (concat cflags sources ldflags))))))
 
 (defn -main [& argv]
   (let [[cmd & args] argv
@@ -68,34 +77,38 @@
           (case cmd
             "compile"
             (let [out (or out (str (base-name file) ".c"))]
-              (compile-to file out copts)
+              (note-native (:native (compile-to file out copts)))
               0)
             "build"
             (let [exe (or out (base-name file))
                   program (c/compile-program file copts)]
               (if keep-c
-                (c/build-c (c/write-program program (str exe ".c")) exe (cond-> {} cc (assoc :cc cc)))
+                (c/build-c (c/write-program program (str exe ".c")) exe
+                           (cond-> {:native (:native program)} cc (assoc :cc cc)))
                 (let [dir (java.nio.file.Files/createTempDirectory "cclj" (make-array java.nio.file.attribute.FileAttribute 0))]
                   (try
                     (c/build-c (c/write-program program (str dir "/" (base-name file) ".c"))
-                               exe (cond-> {} cc (assoc :cc cc)))
+                               exe (cond-> {:native (:native program)} cc (assoc :cc cc)))
                     (finally
                       (doseq [f (reverse (file-seq (.toFile dir)))] (io/delete-file f true))))))
               0)
             "run"
             (let [dir (java.nio.file.Files/createTempDirectory "cclj" (make-array java.nio.file.attribute.FileAttribute 0))
                   exe (str dir "/" (base-name file))]
-              (c/build-c (compile-to file (str exe ".c") copts) exe (cond-> {} cc (assoc :cc cc)))
+              (let [{:keys [c-paths native]} (compile-to file (str exe ".c") copts)]
+                (c/build-c c-paths exe (cond-> {:native native} cc (assoc :cc cc))))
               (let [pb (doto (ProcessBuilder. ^java.util.List (into [exe] (rest positional)))
                          (.inheritIO))]
                 (.waitFor (.start pb))))
             "lib"
             (let [out (or out (str "lib" (c/default-prefix (base-name file)) ".a"))
-                  {:keys [lib header]} (c/build-lib positional out
+                  {:keys [lib header host-ldflags]} (c/build-lib positional out
                                                     (cond-> {:source-paths source-paths :keep-c keep-c}
                                                       cc (assoc :cc cc)
                                                       prefix (assoc :prefix prefix)))]
               (println "wrote" lib "and" header)
+              (when (seq host-ldflags)
+                (println "note: programs linking" lib "also need:" (str/join " " host-ldflags)))
               0)
             "runtime"
             (do (c/write-runtime file) 0)

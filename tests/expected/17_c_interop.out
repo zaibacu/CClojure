@@ -1,0 +1,20 @@
+sqrt 4.0 1.4142135623730951 pow 1024.0 hypot 5.0
+abs 42 strlen 5 0 atol 123
+toupper Q
+first-class (1.0 2.0 3.0) (1 2 3)
+constants 2147483647 true 8 4
+expr 2147483646 false
+getenv nil
+fmt 3.142
+mean 3.0 peek 2.5 offset 3.5
+describe 3 values, mean 20.00
+calls 3
+sum-list 5050 0
+memory -7 255 1234567890123 true false true true false
+errors
+  java.lang.IllegalArgumentException: Value out of range for C int: 5000000000
+  java.lang.ClassCastException: Cannot pass a non-string as a C string
+  java.lang.ClassCastException: java.lang.String cannot be cast to java.lang.Number: "x"
+  java.lang.NullPointerException: peek of a NULL pointer
+  java.lang.IllegalArgumentException: Unknown C memory type: :quad
+  java.lang.IllegalArgumentException: Value out of range for C uint8_t: 256

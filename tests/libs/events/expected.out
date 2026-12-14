@@ -1,0 +1,13 @@
+triple(14) = 42
+apply-twice host_inc 5 = 7
+apply-twice triple 2 = 18
+sum-mapped host_inc 10 = 55
+apply-twice thrower = 0, error: clojure.lang.ExceptionInfo: thrown in callback {:x 1}
+thrower(1) called directly = 0
+thread 0: 150150000
+thread 1: 150150000
+thread 2: 150150000
+thread 3: 150150000
+release: (none)
+release again: java.lang.IllegalStateException: events.api/long-fn callback released twice
+released triple(1) = 0

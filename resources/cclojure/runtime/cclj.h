@@ -33,6 +33,7 @@ enum {
   T_SET,
   T_FN, T_ATOM, T_VOLATILE, T_EXC, T_REGEX, T_REDUCED,
   T_ARRAY,     /* raw GC-scanned array of V */
+  T_POINTER,   /* C pointer (cclojure.c) */
   T_NTYPES
 };
 
@@ -100,6 +101,48 @@ size_t rt_gc_heap_bytes(void);
 /* Startup / exceptions                                                */
 /* ------------------------------------------------------------------ */
 void rt_init(int argc, char **argv, void *stack_bottom);
+
+/* C interop (ffi.c): conversions used by wrappers of C functions declared
+   with cclojure.c/defn, and the cclojure.c memory functions. */
+typedef struct { Obj h; void *p; } Pointer;
+int64_t rt_c_range(V v, int64_t lo, int64_t hi, const char *type);
+V rt_c_from_u64(uint64_t n);
+const char *rt_c_string(V v);
+V rt_c_from_string(const char *s);
+void *rt_c_pointer(V v);
+void *rt_c_fn_pointer(V v);
+V rt_c_from_pointer(void *p);
+V rt_c_malloc(V n);
+V rt_c_free(V p);
+V rt_c_string_at1(V p);
+V rt_c_string_at2(V p, V len);
+V rt_c_null_p(V v);
+V rt_c_pointer_p(V v);
+V rt_c_address(V p);
+V rt_c_offset(V p, V n);
+V rt_c_peek(V type, V p, V off);
+V rt_c_poke(V type, V p, V off, V val);
+V rt_c_errno(void);
+
+/* Callbacks: a type declared with cclojure.c/defcallback has a pool of C
+   trampolines; (cclojure.c/callback type f) binds f to a free one. */
+typedef struct CallbackTable {
+  const char *name;
+  int nslots;
+  V *fns;                     /* bound functions, NIL = free */
+  void *const *trampolines;
+  bool registered;
+  struct CallbackTable *next;
+} CallbackTable;
+V rt_c_callback(CallbackTable *t, V f);
+V rt_c_release(V p);
+void rt_c_invoke(CallbackTable *t, int slot, void (*call)(V f, void *frame), void *frame);
+/* An exception thrown by a callback is kept here until the C function that
+   called back returns to Clojure code, which rethrows it. */
+extern V rt_c_pending;
+void rt_c_rethrow(void) __attribute__((noreturn));
+bool rt_on_owner_thread(void);
+bool rt_is_library(void);
 
 /* Embedding: entry points of a Clojure library called from C (see core.c). */
 bool rt_lib_call(void (*fn)(void *), void *arg, void (*init)(void));

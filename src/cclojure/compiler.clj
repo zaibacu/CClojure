@@ -53,6 +53,7 @@
   [ns]
   (let [ns (str ns)]
     (or (contains? a/lib-prefixes ns)
+        (= ns "cclojure.c")
         (str/starts-with? ns "clojure.")
         (str/starts-with? ns "java.")
         (str/starts-with? ns "javax."))))
@@ -173,6 +174,7 @@
   (doall
    (for [{:keys [ns file forms]} units]
      (do (a/enter-ns! ns)
+         (swap! a/*state* assoc :file file)
          (try {:ns ns :items (map :node (analyze-all forms))}
               (catch clojure.lang.ExceptionInfo e
                 (throw (ex-info (.getMessage e) (assoc (ex-data e) :file file) e))))))))
@@ -181,7 +183,10 @@
   "{file-name text} of the C modules of analyzed units. `entry-ns` (or nil, for
   a library) gets main() instead of a header."
   [analyzed units entry-ns]
-  (let [globals (:ns-globals @a/*state*)]
+  (let [globals (:ns-globals @a/*state*)
+        c-info (:c-info @a/*state*)
+        c-defs (:c-defs @a/*state*)
+        c-cb-defs (:c-cb-defs @a/*state*)]
     (into {}
           (mapcat (fn [{:keys [ns items]} {:keys [requires]}]
                     (let [entry? (= ns entry-ns)
@@ -189,10 +194,23 @@
                                          {:ns ns :items items :entry? entry?
                                           :globals (vals (get globals ns))
                                           :requires requires
+                                          :c-includes (get-in c-info [ns :includes])
+                                          :c-defs (get c-defs ns)
+                                          :c-cb-defs (get c-cb-defs ns)
                                           :main (when entry? (get-in globals [ns '-main :cname]))})]
                       (cond-> [[(str (a/ns-c-prefix ns) ".c") c]]
                         h (conj [(str (a/ns-c-prefix ns) ".h") h]))))
                   analyzed units))))
+
+(defn- native-info
+  "C sources and flags the analyzed namespaces asked for with cclojure.c:
+  {:sources [paths] :cflags [...] :ldflags [...]}."
+  []
+  (let [infos (vals (:c-info @a/*state*))
+        all (fn [k] (vec (distinct (mapcat k infos))))]
+    {:sources (all :sources)
+     :cflags (into (vec (mapcat #(vector "-I" %) (all :include-dirs))) (all :cflags))
+     :ldflags (all :ldflags)}))
 
 (defn compile-program
   "Compiles a program: the entry file and the program namespaces it requires.
@@ -206,7 +224,8 @@
     (binding [a/*state* (a/new-state)]
       (let [analyzed (analyze-units units)]
         {:entry (str (a/ns-c-prefix entry-ns) ".c")
-         :files (emit-units analyzed units entry-ns)}))))
+         :files (emit-units analyzed units entry-ns)
+         :native (native-info)}))))
 
 (def lib-api-file "cclj_lib_api.c")
 
@@ -243,6 +262,7 @@
               {:keys [h c]} (e/emit-lib-api {:prefix prefix :sigs sigs :init-nss entries
                                              :header-include header-path})]
           {:prefix prefix
+           :native (native-info)
            :header h
            :exports (concat (sort reserved) (map :c-name sigs))
            :files (assoc (emit-units analyzed units nil)
@@ -281,7 +301,7 @@
 
 ;; ---------------------------------------------------------------- building
 
-(def runtime-files ["cclj.h" "gc.c" "core.c" "coll.c" "str.c"])
+(def runtime-files ["cclj.h" "gc.c" "core.c" "coll.c" "str.c" "ffi.c"])
 
 (def ^:private compiler-sources
   ["cclojure/prelude.clj" "cclojure/analyzer.clj" "cclojure/emit.clj" "cclojure/compiler.clj"
@@ -300,7 +320,10 @@
 (defn- sh! [& args]
   (let [{:keys [exit out err]} (apply sh/sh args)]
     (when-not (zero? exit)
-      (throw (ex-info (str "Command failed: " (str/join " " args) "\n" out err)
+      (throw (ex-info (str (if (System/getenv "CCLJ_DEBUG")
+                             (str "Command failed: " (str/join " " (take-while string? args)))
+                             (str (first args) " failed"))
+                           ":\n" (str/trimr (str out err)))
                       {:cclojure/error true})))
     out))
 
@@ -348,12 +371,14 @@
 
 (defn build-c
   "Compiles and links C files `c-paths` (one path or several) into executable
-  `exe-path`. Headers of program namespaces must sit next to their .c files."
-  [c-paths exe-path {:keys [cc cflags] :or {cc "cc" cflags default-cflags} :as opts}]
+  `exe-path`. Headers of program namespaces must sit next to their .c files.
+  `native` is compile-program's :native (C sources and flags from cclojure.c)."
+  [c-paths exe-path {:keys [cc cflags native] :or {cc "cc" cflags default-cflags} :as opts}]
   (let [opts (assoc opts :cc cc :cflags cflags)
         rt (runtime-lib opts)
         c-paths (if (string? c-paths) [c-paths] c-paths)]
-    (apply sh! (concat [cc] cflags ["-I" rt] c-paths [(str rt "/libcclj.a") "-lm" "-lpthread"]
+    (apply sh! (concat [cc] cflags (:cflags native) ["-I" rt] c-paths (:sources native)
+                       [(str rt "/libcclj.a")] (:ldflags native) ["-lm" "-lpthread"]
                        dead-strip-flags ["-o" exe-path]))
     exe-path))
 
@@ -407,10 +432,18 @@
       (.mkdirs out-dir)
       (doseq [[name text] (:files lib)]
         (let [f (io/file tmp name)] (.mkdirs (.getParentFile f)) (spit f text)))
-      (let [objs (doall (for [name (sort (keys (:files lib))) :when (str/ends-with? name ".c")]
-                          (let [o (str (subs name 0 (- (count name) 2)) ".o")]
-                            (apply sh! (concat [cc "-c"] cflags section-flags ["-I" rt name "-o" o] [:dir tmp]))
-                            o)))
+      (let [native (:native lib)
+            objs (doall (concat
+                         (for [name (sort (keys (:files lib))) :when (str/ends-with? name ".c")]
+                           (let [o (str (subs name 0 (- (count name) 2)) ".o")]
+                             (apply sh! (concat [cc "-c"] cflags section-flags (:cflags native)
+                                                ["-I" rt name "-o" o] [:dir tmp]))
+                             o))
+                         (for [[i src] (map-indexed vector (:sources native))]
+                           (let [o (str "native_" i ".o")]
+                             (apply sh! (concat [cc "-c"] cflags section-flags (:cflags native)
+                                                ["-I" rt src "-o" o] [:dir tmp]))
+                             o))))
             rt-lib (str rt "/libcclj.a")]
         (spit (io/file tmp "exports.txt") (str (str/join "\n" (map sym (:exports lib))) "\n"))
         (spit (io/file tmp "exports.map")
@@ -431,7 +464,7 @@
           (apply sh! (concat [cc] (if mac?
                                     ["-dynamiclib" "-install_name" (str "@rpath/" (.getName out-file))]
                                     ["-shared"])
-                             ["-o" (str out-file)] objs [rt-lib "-lm" "-lpthread"]
+                             ["-o" (str out-file)] objs [rt-lib] (:ldflags native) ["-lm" "-lpthread"]
                              (if mac?
                                ["-Wl,-exported_symbols_list,exports.txt" "-Wl,-dead_strip"]
                                ["-Wl,--version-script=exports.map" "-Wl,--gc-sections"])
@@ -443,5 +476,6 @@
               (delete-tree src-dir)
               (doseq [[name text] (:files lib)]
                 (let [f (io/file src-dir name)] (.mkdirs (.getParentFile f)) (spit f text)))))
-          {:lib (str out-file) :header (str header) :exports (:exports lib)}))
+          {:lib (str out-file) :header (str header) :exports (:exports lib)
+           :host-ldflags (when (= kind :static) (:ldflags native))}))
       (finally (delete-tree tmp)))))

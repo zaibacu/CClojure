@@ -326,6 +326,12 @@ void rt_print_to(Buf *b, V v, bool r) {
   case T_EMPTY: case T_CONS: case T_LAZY: case T_VSEQ: case T_RSEQ: print_seq(b, v, r, "(", ")"); return;
   case T_VECTOR: print_seq(b, v, r, "[", "]"); return;
   case T_ARRAY: buf_puts(b, "#object[\"[Ljava.lang.Object;\"]"); return;
+  case T_POINTER: {
+    char tmp[64];
+    snprintf(tmp, sizeof tmp, "#object[cclojure.c.Pointer %p]", ((Pointer *)v)->p);
+    buf_puts(b, tmp);
+    return;
+  }
   case T_SET: print_seq(b, v, r, "#{", "}"); return;
   case T_AMAP: case T_HMAP: {
     buf_putc(b, '{');
