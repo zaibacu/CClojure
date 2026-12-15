@@ -566,10 +566,12 @@ const char *rt_type_name(V v) {
     "clojure.lang.Volatile", "clojure.lang.ExceptionInfo", "java.util.regex.Pattern",
     "clojure.lang.Reduced", "[Ljava.lang.Object;", "cclojure.c.Pointer",
     "clojure.core$future_call$reify", "clojure.lang.Agent", "clojure.lang.Ref",
-    "java.lang.StringBuilder", "clojure.lang.PersistentQueue", "[?", "java.io.Stream", "java.io.File", "java.util.regex.Matcher", "?", "java.util.UUID"};
+    "java.lang.StringBuilder", "clojure.lang.PersistentQueue", "[?", "java.io.Stream", "java.io.File", "java.util.regex.Matcher", "?", "java.util.UUID",
+    "java.lang.Class", "?", "clojure.lang.PersistentArrayMap"};
   int t = rt_type(v);
   if (t == T_CONS && ((Cons *)v)->count < 0) return "clojure.lang.Cons";
   if (t == T_EXC) return ((Exc *)v)->cls;
+  if (t == T_INSTANCE) return rt_instance_class(v);
   if (t == T_PARR) return rt_parr_sig(v);
   if (t == T_STREAM) return ((Stream *)v)->cls;
   if (t == T_HOBJ) return rt_cstr(((HObj *)v)->cls);
@@ -578,6 +580,7 @@ const char *rt_type_name(V v) {
 
 V rt_type_of(V v) {
   if (v == NIL) return NIL;
+  if (rt_type(v) == T_INSTANCE) return ((Instance *)v)->type;   /* = the type's var */
   return rt_symbol(NULL, rt_type_name(v));
 }
 
@@ -588,6 +591,14 @@ void rt_arity_error(V f, int argc) {
 
 V rt_call_other(V f, int argc, V *argv) {
   switch (rt_type(f)) {
+  case T_INSTANCE:
+    if (!rt_is_record(f)) {
+      /* the callee owns argv (the shared argument buffer): copy it out */
+      V *args = rt_alloc(sizeof(V) * (size_t)(argc ? argc : 1));
+      for (int i = 0; i < argc; i++) { args[i] = argv[i]; argv[i] = NIL; }
+      return rt_instance_invoke(f, argc, args);
+    }
+    break;
   case T_KEYWORD:
     if (argc == 1) return rt_get2(argv[0], f);
     if (argc == 2) return rt_get3(argv[0], f, argv[1]);
@@ -1031,6 +1042,8 @@ bool rt_equiv(V a, V b) {
     return tb == T_FILE && rt_equiv(((File *)a)->path, ((File *)b)->path);
   case T_UUID:
     return tb == T_UUID && ((Uuid *)a)->msb == ((Uuid *)b)->msb && ((Uuid *)a)->lsb == ((Uuid *)b)->lsb;
+  case T_INSTANCE:
+    return rt_instance_equiv(a, b);
   case T_HOBJ:
     return tb == T_HOBJ && rt_equiv(((HObj *)a)->cls, ((HObj *)b)->cls) && rt_equiv(((HObj *)a)->payload, ((HObj *)b)->payload);
   case T_STRING:
@@ -1112,6 +1125,10 @@ uint32_t rt_hash32(V v) {
   case T_POINTER: return mix64((uint64_t)(uintptr_t)((Pointer *)v)->p ^ 0x9e3779b9u);
   case T_FILE: return rt_hash32(((File *)v)->path) ^ 1234321u;
   case T_HOBJ: return rt_hash32(((HObj *)v)->payload) * 31u + rt_hash32(((HObj *)v)->cls);
+  case T_INSTANCE:
+    if (rt_is_record(v)) return rt_hash32(rt_record_map(v)) * 31u + rt_hash32(((TypeObj *)((Instance *)v)->type)->name);
+    return mix64((uint64_t)(uintptr_t)v);
+  case T_TYPE: case T_PROTOCOL: return mix64((uint64_t)(uintptr_t)v);
   case T_UUID: {  /* UUID.hashCode */
     uint64_t x = (uint64_t)(((Uuid *)v)->msb ^ ((Uuid *)v)->lsb);
     return (uint32_t)(x >> 32) ^ (uint32_t)x;
@@ -1381,7 +1398,7 @@ V rt_ifn_p(V v) {
   int t = rt_type(v);
   return BOOL(t == T_FN || t == T_KEYWORD || t == T_SYMBOL || t == T_AMAP || t == T_HMAP || t == T_SET || t == T_VECTOR);
 }
-V rt_map_p(V v) { return BOOL(is_map(v)); }
+V rt_map_p(V v) { return BOOL(is_map(v) || rt_is_record(v)); }
 V rt_vector_p(V v) { return BOOL(rt_type(v) == T_VECTOR); }
 V rt_list_p(V v) { int t = rt_type(v); return BOOL(t == T_EMPTY || (t == T_CONS && ((Cons *)v)->count > 0)); }
 V rt_seq_p(V v) {
@@ -1389,12 +1406,12 @@ V rt_seq_p(V v) {
   return BOOL(t == T_EMPTY || t == T_CONS || t == T_LAZY || t == T_VSEQ || t == T_RSEQ);
 }
 V rt_set_p(V v) { return BOOL(rt_type(v) == T_SET); }
-V rt_coll_p(V v) { return BOOL(is_sequential(v) || is_map(v) || rt_type(v) == T_SET); }
+V rt_coll_p(V v) { return BOOL(is_sequential(v) || is_map(v) || rt_is_record(v) || rt_type(v) == T_SET); }
 V rt_sequential_p(V v) { return BOOL(is_sequential(v)); }
-V rt_associative_p(V v) { return BOOL(is_map(v) || rt_type(v) == T_VECTOR); }
+V rt_associative_p(V v) { return BOOL(is_map(v) || rt_is_record(v) || rt_type(v) == T_VECTOR); }
 V rt_counted_p(V v) {
   int t = rt_type(v);
-  return BOOL(t == T_VECTOR || is_map(v) || t == T_SET || t == T_EMPTY || t == T_QUEUE ||
+  return BOOL(t == T_VECTOR || is_map(v) || rt_is_record(v) || t == T_SET || t == T_EMPTY || t == T_QUEUE ||
               (t == T_CONS && ((Cons *)v)->count > 0));
 }
 V rt_seqable_p(V v) {

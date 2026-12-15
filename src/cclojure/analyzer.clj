@@ -763,11 +763,16 @@
 (def special-forms
   '#{def if do let* loop* recur fn* letfn* quote throw try var new set! ns in-ns
      require use import refer-clojure defmacro exception-instance? monitor-enter monitor-exit
-     clojure.core/set-root!* clojure.core/var-key* clojure.core/var-root* clojure.core/exception-instance?})
+     clojure.core/set-root!* clojure.core/var-key* clojure.core/var-root* clojure.core/exception-instance?
+     clojure.core/qualified-sym* clojure.core/instance-check* clojure.core/class-key*})
 
 (defn- analyze-interop [[op & args :as form] env]
   (let [nm (name op)]
     (cond
+      ;; (.-field obj)
+      (and (str/starts-with? nm ".-") (> (count nm) 2))
+      (do (when-not (= 1 (count args)) (error (str "Field access " nm " takes one argument")))
+          (analyze (with-meta (list 'clojure.core/field* (first args) (keyword (subs nm 2))) (meta form)) env))
       ;; (.method obj args)
       (and (str/starts-with? nm ".") (> (count nm) 1) (not= nm ".."))
       (if-let [target (get p/methods (symbol nm))]
@@ -779,7 +784,7 @@
       (and (str/ends-with? nm ".") (> (count nm) 1))
       (analyze (with-meta (list* 'new (symbol (subs nm 0 (dec (count nm)))) args) (meta form)) env))))
 
-(declare analyze-new*)
+(declare analyze-new* type-node)
 
 (def ^:private io-constructors
   "java.io (and String) constructors, by simple class name: the form each becomes."
@@ -835,7 +840,25 @@
         2 {:op :prim-call :c "rt_make_exception3(%1, %2, %3)"
            :args [(const full) (first args) (second args)]}
         (error (str "Unsupported constructor arguments for " cls)))
+      ;; (Point. 1 2) for a defrecord or deftype
+      (type-node cls env)
+      (prim-call 'new* (get p/prims 'new*) (into [(type-node cls env)] args))
       :else (error (str "Unsupported Java constructor: " cls)))))
+
+(defn- type-node
+  "The global holding the defrecord / deftype `sym` names, written Point,
+  geo/Point or geo.Point (as its JVM class), or nil."
+  [sym env]
+  (when (symbol? sym)
+    (let [try-sym (fn [s] (let [n (try (resolve-symbol s env) (catch clojure.lang.ExceptionInfo _ nil))]
+                            (when (= :global (:op n)) n)))
+          s (str sym)
+          dot (.lastIndexOf s ".")]
+      (or (when-not (and (nil? (namespace sym)) (pos? dot)) (try-sym sym))
+          (when (and (nil? (namespace sym)) (pos? dot))
+            ;; the JVM class of a record: namespace (with _ for -) and name
+            (let [ns (subs s 0 dot) nm (subs s (inc dot))]
+              (some try-sym [(symbol ns nm) (symbol (str/replace ns "_" "-") nm)])))))))
 
 (defn- var-key
   "The symbol naming dynamic var `sym`: the key of its thread bindings."
@@ -904,6 +927,22 @@
         monitor-exit (prim-call 'monitor-exit {:arities {1 "rt_monitor_exit"}} [(analyze (second form) (non-tail env))])
         clojure.core/set-root!* (set-root (second form) (nth form 2) env)
         clojure.core/var-key* (analyze-var-key form)
+        ;; (qualified-sym* P): the symbol P in the current namespace
+        clojure.core/qualified-sym* (const (symbol (cur-ns) (name (second form))))
+        ;; (instance-check* C x): x is an instance of a defrecord / deftype
+        ;; C, else of an exception class by name
+        clojure.core/class-key*
+        (let [t (second form)]
+          (or (type-node t env)
+              (if (or (namespace t) (re-find #"\." (name t)))
+                (const (symbol (str t)))
+                (error (str "Unable to resolve class or type: " t)))))
+        clojure.core/instance-check*
+        (let [[_ cls x] form
+              node (type-node cls env)]
+          (if (= :global (:op node))
+            (prim-call 'instance-of* (get p/prims 'instance-of*) [node (analyze x (non-tail env))])
+            (analyze (list 'clojure.core/exception-instance? x (last (str/split (str cls) #"\."))) env)))
         clojure.core/var-root* (let [node (resolve-symbol (second form) env)]
                                  (if (= :global (:op node)) (assoc node :dynamic false) node))
         defmacro (define-macro! form)
@@ -916,7 +955,11 @@
 
       (and (symbol? op) (macro-fn op env))
       (let [expanded (try ((macro-fn op env) form)
-                          (catch clojure.lang.ExceptionInfo e (throw e))
+                          ;; a macro's own error: reported at the form, without the form
+                          (catch clojure.lang.ExceptionInfo e
+                            (if (:cclojure/error (ex-data e))
+                              (throw e)
+                              (error (.getMessage e) {:form nil})))
                           (catch Exception e
                             (error (str "Error expanding macro " op ": " (.getMessage e)))))]
         (binding [*form* (if (instance? clojure.lang.IObj expanded)
@@ -988,7 +1031,11 @@
   (loop [form form]
     (if (and (seq? form) (symbol? (first form)) (not (special-forms (first form))))
       (if-let [f (macro-fn (first form) empty-env)]
-        (recur (binding [*form* form] (f form)))
+        (recur (binding [*form* form]
+                 (try (f form)
+                      ;; a macro's own error: reported at the form
+                      (catch clojure.lang.ExceptionInfo e
+                        (if (:cclojure/error (ex-data e)) (throw e) (error (.getMessage e) {:form nil}))))))
         form)
       form)))
 

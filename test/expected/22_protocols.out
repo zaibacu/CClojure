@@ -1,0 +1,26 @@
+(12 12 5)
+(circle r=2 rect 3x4 rect 1x5)
+a r=2
+48 #protocols.Rect{:w 6, :h 8}
+#protocols.Circle{:r 2} #protocols.Circle{:r 2}
+2 2 1 (:r) (2) true
+#protocols.Circle{:r 2, :color :red} protocols.Circle
+{} true true false
+true false false
+{:r 2} #protocols.Circle{:r 10} #protocols.Circle{:r 3}
+destructured 2
+true false true
+7 8
+#protocols.Circle{:r 1, :extra true}
+#protocols.Circle{:r 1, :x 1}
+(nothing string of 3 long 42 keyword kw vector of 2 map with 1 keys something else something else a circle, area 3 map with 2 keys)
+true false true
+true false
+atom counter 2
+10 pair 6 15 <2,5> 2 5
+true false false true
+10 20 *reified 10 2 true
+custom string
+42 3 (2 4 6)
+No implementation of method: :area of protocol: #'protocols/Shape found for class: java.lang.String
+No implementation of method: :area of protocol: #'protocols/Shape found for class: nil

@@ -54,7 +54,7 @@ will not compile, and a few behaviours differ.
 
 | | GraalVM native-image | cclojure |
 | --- | --- | --- |
-| Language | All of Clojure: protocols, `deftype`, BigInt, sorted collections | A subset: ~300 core functions, no protocols, `deftype` or BigInt (see [Not supported](#not-supported)) |
+| Language | All of Clojure: protocols, `deftype`, BigInt, sorted collections | A subset: ~300 core functions, protocols, records, `deftype` and `reify`; no BigInt or Java interfaces beyond a few (see [Not supported](#not-supported)) |
 | Libraries | Most of the Clojure and Java ecosystem, with some configuration | Your own Clojure code, plus C libraries |
 | Threads | Real JVM threads: futures, agents, refs, core.async | Real POSIX threads: futures, promises, `pmap`, agents, `locking`, refs (with a global transaction lock); no core.async |
 | Binary size | Tens of MB | 70–100 KB for small programs |
@@ -202,8 +202,9 @@ cd my-app && cclj build src/app/main.clj -o app
   zlib with `(c/link "z")` needs nothing from its users.
 - **What compiles**: libraries go through the same compiler as programs, so
   only those within the [supported subset](#what-is-supported) work: no
-  Java interop beyond the common cases, no protocols or `deftype`. Most
-  Clojars libraries use those and won't compile. Libraries written for
+  Java interop beyond the common cases, and types implement protocols but
+  only three Java interfaces. Most Clojars libraries go beyond that and
+  won't compile. Libraries written for
   cclojure, or `.cljc` code with a `:cclj` branch, do.
 - **Launcher**: `bin/cclj` runs the compiler on its own classpath, so the
   project's `deps.edn` decides what the program is built from, never what
@@ -468,6 +469,59 @@ clojure -M -m cclojure.main run examples/threads.clj
   `^value` parameter or result are the exception, since they may use the
   runtime.
 
+## Protocols and types
+
+`defprotocol`, `defrecord`, `deftype`, `reify`, `extend-type`,
+`extend-protocol` and `extend` work as in Clojure:
+
+```clojure
+(defprotocol Shape
+  (area [this])
+  (describe [this] [this prefix]))
+
+(defrecord Circle [r]
+  Shape
+  (area [_] (* 3.14159 r r))
+  (describe [this] (describe this "circle"))
+  (describe [_ prefix] (str prefix " r=" r)))
+
+(extend-protocol Shape
+  String (area [s] (count s)) (describe [s] s)
+  nil    (area [_] 0)         (describe [_] "nothing"))
+
+(area (->Circle 2))        ;; => 12.56636
+(map area ["abc" nil])     ;; => (3 0)
+```
+
+- **Records** are maps with a type: `get`, `assoc`, keyword lookup,
+  destructuring, `seq`, `into` and friends work. `assoc` keeps the type,
+  and `dissoc` of a field gives a plain map. A record is `=` to a record of
+  the same type with equal fields, never to a plain map. It prints as
+  `#app.core.Circle{:r 2}`. `->Circle`, `map->Circle`, `(Circle. 2)`,
+  `record?`, `instance?` and `(.-r c)` work, and `(type c)` is `Circle`.
+- **`deftype`** makes a type with fields and no map behaviour. Fields are
+  read in method bodies by name or with `(.-field x)`. They can't be
+  mutable.
+- **`reify`** makes an object whose methods close over the locals where it
+  is created.
+- **Extending**: protocols can be extended to records and types, to `nil`,
+  to `Object`, and to the classes and interfaces built-in values have on
+  the JVM. Examples are `String`, `Long`, `Double`, `Keyword`,
+  `clojure.lang.IPersistentMap`, `clojure.lang.IPersistentVector`,
+  `clojure.lang.ISeq`, `java.util.Map`, `clojure.lang.Atom` and exception
+  classes. Dispatch tries the value's own class, then its interfaces, then
+  `Object`, as on the JVM. `satisfies?` and `extends?` work.
+- **Java interfaces**: types can implement `Object` (`toString`, used by
+  `str`), `clojure.lang.IDeref` (`deref`, so `@x` works) and
+  `clojure.lang.IFn` (`invoke`, so the object can be called). Others are a
+  compile error.
+- **Dispatch** is cached per protocol and type. A call costs about 6–8 ns;
+  a plain function call with a map lookup costs about 5 ns, and the JVM
+  2–3 ns. Extending a protocol while other threads call it is safe.
+
+`test/programs/22_protocols.clj` covers all of this and prints the same as
+JVM Clojure.
+
 ## What is supported
 
 - Special forms: `def`, `if`, `do`, `let`, `loop`/`recur`, `fn` (multi-arity,
@@ -481,7 +535,8 @@ clojure -M -m cclojure.main run examples/threads.clj
   `doseq`, `for` (including `:let`, `:when` and `:while`), `dotimes`, `while`,
   `lazy-seq`, `delay`, `with-out-str`, `time`, `assert`, `binding`,
   `with-redefs`, `locking`, `future`, `dosync`, `bound-fn`,
-  `defmulti`/`defmethod` and a map-based `defrecord`.
+  `defmulti`/`defmethod`, and protocols and types (see
+  [Protocols and types](#protocols-and-types)).
 - Data: 63-bit integers (fixnums) with boxed 64-bit overflow, and
   `ArithmeticException` on overflow just like Clojure; doubles; ratios;
   strings (UTF-8); characters; keywords; symbols; lists; vectors; hash maps
@@ -555,8 +610,11 @@ with `*out*` and `*err*` discarded and an empty `*in*`.
 
 ## Not supported
 
-- `deftype`, `defprotocol`, `reify`, `extend-type`, and general Java interop
-  (C interop is the native equivalent; see "Calling C").
+- General Java interop (C interop is the native equivalent; see "Calling
+  C"), including Java interfaces in `deftype`, `defrecord` and `reify`
+  beyond `Object` (`toString`), `IDeref` and `IFn`; `definterface`,
+  `proxy`, `gen-class`.
+- Mutable `deftype` fields (`^:volatile-mutable`); use an atom.
 - core.async, executors and the rest of `java.util.concurrent`.
 - `eval` and `read-string` at runtime.
 - BigInt/BigDecimal (`1N`, `1M`); integer overflow throws instead.

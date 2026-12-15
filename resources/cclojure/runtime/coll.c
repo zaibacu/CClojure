@@ -554,6 +554,7 @@ V rt_seq(V c) {
   case T_LAZY: return lazy_sval(c);
   case T_VECTOR: return ((Vector *)c)->count ? vseq_make(c, 0, T_VSEQ) : NIL;
   case T_AMAP: case T_HMAP: return map_seq_with(c, collect_entry);
+  case T_INSTANCE: if (rt_is_record(c)) return rt_seq(rt_record_map(c)); break;
   case T_SET: return map_seq_with(((Set *)c)->map, collect_key);
   case T_STRING: return string_seq(c);
   case T_ARRAY: {
@@ -612,6 +613,7 @@ int64_t rt_count_c(V c) {
   case T_NIL: case T_EMPTY: return 0;
   case T_VECTOR: return ((Vector *)c)->count;
   case T_AMAP: case T_HMAP: return map_count(c);
+  case T_INSTANCE: if (rt_is_record(c)) return map_count(rt_record_map(c)); break;
   case T_SET: return map_count(((Set *)c)->map);
   case T_STRING: {
     Str *s = (Str *)c;
@@ -688,6 +690,7 @@ V rt_nth3(V c, V i, V nf) { return nth_impl(c, i, nf, true); }
 V rt_empty_p(V c) {
   switch (rt_type(c)) {
   case T_VECTOR: case T_AMAP: case T_HMAP: case T_SET: case T_STRING: return BOOL(rt_count_c(c) == 0);
+  case T_INSTANCE: if (rt_is_record(c)) return BOOL(rt_count_c(c) == 0); break;
   }
   return BOOL(rt_seq(c) == NIL);
 }
@@ -743,6 +746,9 @@ V rt_conj(V c, V x) {
   case T_LAZY: case T_VSEQ: case T_RSEQ: return list_cons(x, c, -1);
   case T_QUEUE: return queue_conj(c, x);
   case T_SET: return set_conj(c, x);
+  case T_INSTANCE:
+    if (rt_is_record(c)) return rt_record_with(c, rt_conj(rt_record_map(c), x));
+    break;
   case T_AMAP: case T_HMAP: {
     if (x == NIL) return c;
     if (rt_type(x) == T_VECTOR) {
@@ -778,6 +784,7 @@ V rt_vec(V c) {
 V rt_get3(V m, V k, V nf) {
   switch (rt_type(m)) {
   case T_AMAP: case T_HMAP: return map_get(m, k, nf);
+  case T_INSTANCE: if (rt_is_record(m)) return map_get(rt_record_map(m), k, nf); return nf;
   case T_SET: {
     V mm = ((Set *)m)->map;
     if (mm->tag == T_AMAP) {
@@ -816,6 +823,7 @@ V rt_assoc(V m, V k, V v) {
   switch (rt_type(m)) {
   case T_NIL: return map_assoc(empty_map(), k, v);
   case T_AMAP: case T_HMAP: return map_assoc(m, k, v);
+  case T_INSTANCE: if (rt_is_record(m)) return rt_record_with(m, map_assoc(rt_record_map(m), k, v)); break;
   case T_VECTOR:
     if (rt_type(k) != T_LONG) rt_error("java.lang.IllegalArgumentException", "Key must be integer");
     return vec_assoc(m, rt_to_i64(k), v);
@@ -832,6 +840,16 @@ V rt_dissoc(V m, V k) {
   switch (rt_type(m)) {
   case T_NIL: return NIL;
   case T_AMAP: case T_HMAP: return map_dissoc(m, k);
+  case T_INSTANCE:
+    if (rt_is_record(m)) {
+      /* without one of its fields, a record is a plain map */
+      V nm = map_dissoc(rt_record_map(m), k);
+      V basis = ((TypeObj *)((Instance *)m)->type)->basis;
+      for (int64_t i = 0; i < rt_count_c(basis); i++)
+        if (rt_equiv(rt_nth2(basis, FIX(i)), k)) return nm;
+      return rt_record_with(m, nm);
+    }
+    break;
   }
   bad_type("dissoc", m);
 }
@@ -856,6 +874,7 @@ V rt_contains_p(V m, V k) {
   switch (rt_type(m)) {
   case T_NIL: return FALSE_V;
   case T_AMAP: case T_HMAP: return BOOL(map_has(m, k));
+  case T_INSTANCE: if (rt_is_record(m)) return BOOL(map_has(rt_record_map(m), k)); break;
   case T_SET: return BOOL(map_has(((Set *)m)->map, k));
   case T_VECTOR: case T_STRING: case T_ARRAY: case T_PARR: {
     if (rt_type(k) != T_LONG) return FALSE_V;
@@ -867,6 +886,7 @@ V rt_contains_p(V m, V k) {
            rt_cstr(((Named *)rt_type_of(m))->name));
 }
 V rt_find(V m, V k) {
+  if (rt_is_record(m)) m = rt_record_map(m);
   int t = rt_type(m);
   if ((t == T_AMAP || t == T_HMAP) && map_has(m, k)) return rt_map_entry(k, map_get(m, k, NIL));
   if (t == T_VECTOR && TRUTHY(rt_contains_p(m, k))) return rt_map_entry(k, rt_nth2(m, k));
@@ -874,6 +894,7 @@ V rt_find(V m, V k) {
 }
 V rt_keys(V m) {
   if (m == NIL) return NIL;
+  if (rt_is_record(m)) m = rt_record_map(m);
   int t = rt_type(m);
   if (t == T_AMAP || t == T_HMAP) return map_seq_with(m, collect_key);
   V r = NIL, *tail = &r;
@@ -885,6 +906,7 @@ V rt_keys(V m) {
 }
 V rt_vals(V m) {
   if (m == NIL) return NIL;
+  if (rt_is_record(m)) m = rt_record_map(m);
   int t = rt_type(m);
   if (t == T_AMAP || t == T_HMAP) return map_seq_with(m, collect_val);
   V r = NIL, *tail = &r;
@@ -940,6 +962,10 @@ V rt_empty(V c) {
   switch (rt_type(c)) {
   case T_VECTOR: return empty_vector();
   case T_AMAP: case T_HMAP: return empty_map();
+  case T_INSTANCE:
+    if (rt_is_record(c))
+      rt_error("java.lang.UnsupportedOperationException", "Can't create empty: %s", rt_instance_class(c));
+    break;
   case T_SET: return set_make(empty_map());
   case T_QUEUE: return rt_queue_empty();
   case T_EMPTY: case T_CONS: case T_LAZY: case T_VSEQ: case T_RSEQ: return EMPTY_V;
@@ -1112,6 +1138,7 @@ V rt_deref(V r) {
   case T_ATOM: case T_VOLATILE: case T_REF: return atom_get((Atom *)r);
   case T_DELAY: return rt_force(r);
   case T_FUTURE: return rt_deref_future(r);
+  case T_INSTANCE: return rt_instance_deref(r);
   case T_AGENT: return rt_agent_deref(r);
   case T_REDUCED: return ((Reduced *)r)->val;
   }

@@ -44,6 +44,9 @@ enum {
   T_MATCHER,   /* java.util.regex.Matcher (str.c) */
   T_HOBJ,      /* a host object: a class name and a payload (core.c) */
   T_UUID,      /* java.util.UUID (core.c) */
+  T_TYPE,      /* a defrecord / deftype / reify type (proto.c) */
+  T_INSTANCE,  /* an instance of one */
+  T_PROTOCOL,
   T_NTYPES
 };
 
@@ -827,4 +830,39 @@ V rt_deref_future(V f);
 bool rt_future_realized(V f);
 void rt_print_future(Buf *b, V v);
 
+/* ------------------------------------------------------------------ */
+/* Records, deftype, reify and protocols (proto.c)                     */
+/* ------------------------------------------------------------------ */
+enum { TYPE_RECORD, TYPE_DEFTYPE, TYPE_REIFY };
+typedef struct { Obj h; V name; V basis; int64_t kind; const char *cname; } TypeObj;
+/* data: the map of a record, the field values (a vector) of a deftype;
+   impls: a reify's own methods, {protocol [fn ...]} */
+typedef struct { Obj h; V type; V impls; V data; } Instance;
+#define RT_PROTO_CACHE 16
+typedef struct { Obj h; V name; V methods; V impls; V cache[RT_PROTO_CACHE]; } Protocol;
+static inline bool rt_is_record(V v) {
+  return rt_type(v) == T_INSTANCE && ((TypeObj *)((Instance *)v)->type)->kind == TYPE_RECORD;
+}
+static inline V rt_record_map(V v) { return ((Instance *)v)->data; }
+V rt_record_with(V r, V map);            /* r's type with another map (map ops) */
+const char *rt_instance_class(V v);
+V rt_make_type(V name, V basis, V kind);
+V rt_new_n(int n, V *a);                 /* (new* Type args...) */
+V rt_map_to_record(V type, V m);
+V rt_record_p(V v);
+V rt_instance_of(V type, V x);
+V rt_field(V x, V k);
+V rt_reify(V type, V impls);
+V rt_make_protocol(V name, V methods);
+V rt_extend(V key, V proto, V fns);
+V rt_protocol_fn(V proto, V idx, V x);
+V rt_satisfies_p(V proto, V x);
+V rt_extends_p(V proto, V key);
+V rt_object_protocol(void);
+V rt_builtin_protocol(V which);          /* 0 Object, 1 IDeref, 2 IFn */
+V rt_instance_deref(V x);
+V rt_instance_invoke(V x, int argc, V *argv);
+V rt_instance_to_string(V x);            /* Object/toString, or NIL */
+void rt_print_instance(Buf *b, V v, bool readably);
+bool rt_instance_equiv(V a, V b);
 #endif

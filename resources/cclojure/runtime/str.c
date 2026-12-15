@@ -288,6 +288,8 @@ static void to_string(Buf *b, V v) {
   case T_REGEX: { Str *src = (Str *)((Regex *)v)->src; buf_put(b, src->data, (size_t)src->len); return; }
   case T_FUTURE: if (rt_thread_text(b, v)) return; rt_print_to(b, v, true); return;
   case T_UUID: { char t[37]; rt_uuid_text(v, t); buf_puts(b, t); return; }
+  case T_INSTANCE: rt_print_instance(b, v, false); return;
+  case T_TYPE: buf_puts(b, ((TypeObj *)v)->cname); return;
   case T_STRING: case T_CHAR: case T_EXC: case T_NIL: case T_TRUE: case T_FALSE: case T_LONG:
   case T_RATIO: case T_KEYWORD: case T_SYMBOL:
     rt_print_to(b, v, false); return;
@@ -366,6 +368,16 @@ void rt_print_to(Buf *b, V v, bool r) {
   case T_EMPTY: case T_CONS: case T_LAZY: case T_VSEQ: case T_RSEQ: print_seq(b, v, r, "(", ")"); return;
   case T_VECTOR: print_seq(b, v, r, "[", "]"); return;
   case T_UUID: { char t[37]; rt_uuid_text(v, t); buf_puts(b, "#uuid \""); buf_puts(b, t); buf_puts(b, "\""); return; }
+  case T_INSTANCE: rt_print_instance(b, v, r); return;
+  case T_TYPE: buf_puts(b, ((TypeObj *)v)->cname); return;
+  case T_PROTOCOL: {
+    Named *n = (Named *)((Protocol *)v)->name;
+    buf_puts(b, "{:on-interface ");
+    if (n->ns) { buf_puts(b, rt_cstr(n->ns)); buf_putc(b, '.'); }
+    buf_puts(b, rt_cstr(n->name));
+    buf_puts(b, "}");
+    return;
+  }
   case T_HOBJ: {
     V f = rt_hobj_opt(((HObj *)v)->cls, rt_keyword(NULL, "print"));
     if (f) { V r = rt_call(f, 1, &v); rt_print_to(b, r, false); return; }

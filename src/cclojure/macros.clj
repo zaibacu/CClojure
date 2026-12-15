@@ -2,7 +2,8 @@
   "Macro expansion. Core binding forms (fn, let, loop, destructuring) and
   iteration macros are implemented here; a whitelist of simple clojure.core
   macros is expanded with the host Clojure's own definitions."
-  (:refer-clojure :exclude [destructure]))
+  (:refer-clojure :exclude [destructure])
+  (:require [clojure.walk]))
 
 (defn- core-sym [s] (symbol "clojure.core" (name s)))
 (defn- cc [s] (core-sym s))
@@ -230,7 +231,8 @@
   (let [simple (last (clojure.string/split (name cls) #"\."))]
     (if-let [p (instance-preds simple)]
       (list (cc p) x)
-      (list (cc 'exception-instance?) x simple))))
+      ;; a defrecord / deftype, else an exception class
+      (list 'clojure.core/instance-check* cls x))))
 
 (defn expand-defmulti [[_ name & more]]
   (let [more (if (string? (first more)) (rest more) more)
@@ -242,14 +244,198 @@
 (defn expand-defmethod [[_ name dv & fn-tail]]
   (list (cc 'add-method) name dv (list* (cc 'fn) fn-tail)))
 
-(defn expand-defrecord [[_ name fields & _]]
-  (let [ctor (symbol (str "->" name))
-        mctor (symbol (str "map->" name))
-        m (gensym "m__")]
-    (list 'do
-          (list (cc 'defn) ctor fields
-                (into {} (map (fn [f] [(keyword (clojure.core/name f)) f]) fields)))
-          (list (cc 'defn) mctor [m] m))))
+
+;; ------------------------------------------------- protocols and types
+
+(defn- eager
+  "Expansion `f`, realized now: a macro's errors must surface while it
+  expands, where they are reported at its form."
+  [f]
+  (fn [form] (clojure.walk/postwalk identity (f form))))
+
+(defn expand-defprotocol
+  "(defprotocol P doc? opts* (m [this] [this a] doc?) ...): P holds the
+  protocol, and each method is a function dispatching on its first argument."
+  [[_ pname & specs]]
+  (let [specs (drop-while #(or (string? %) (keyword? %)) specs)
+        ;; options such as :extend-via-metadata true come in pairs
+        specs (filter seq? specs)
+        methods (map first specs)]
+    (list* 'do
+           (list 'def pname (list (cc 'make-protocol*) (list 'clojure.core/qualified-sym* pname)
+                                  (list 'quote (vec methods))))
+           (concat
+            (map-indexed
+             (fn [i [m & sigs]]
+               (let [arglists (filter vector? sigs)]
+                 (when (empty? arglists)
+                   (throw (ex-info (str "Protocol method " m " needs at least one parameter vector") {})))
+                 (list* (cc 'defn) m
+                        (for [params arglists]
+                          (let [_ (when (or (empty? params) (some #{'&} params))
+                                    (throw (ex-info (str "Protocol method " m
+                                                         " needs a first parameter and no & rest parameter")
+                                                    {})))
+                                gs (vec (map-indexed (fn [j _] (gensym (str "p" j "__"))) params))]
+                            (list gs (list* (list (cc 'protocol-fn*) pname i (first gs)) gs)))))))
+             specs)
+            [(list 'quote pname)]))))
+
+(def ^:private class-keys
+  "Short and full names of the JVM classes and interfaces protocols can be
+  extended to, with the class each stands for."
+  (let [lang ["Object" "String" "CharSequence" "Number" "Long" "Integer" "Short" "Byte" "Double" "Float"
+              "Boolean" "Character" "Comparable" "Iterable" "Runnable" "Throwable" "Exception"
+              "RuntimeException" "Error"]
+        clj ["Keyword" "Symbol" "Named" "IFn" "Fn" "AFn" "Ratio" "IPersistentMap" "APersistentMap"
+             "PersistentArrayMap" "PersistentHashMap" "IPersistentVector" "APersistentVector"
+             "PersistentVector" "IPersistentSet" "APersistentSet" "PersistentHashSet" "IPersistentList"
+             "PersistentList" "ISeq" "Sequential" "IPersistentCollection" "Seqable" "Associative"
+             "ILookup" "IDeref" "IRef" "IPending" "Atom" "IRecord" "LazySeq" "Cons" "ExceptionInfo"
+             "BigInt"]
+        util ["Map" "List" "Collection" "Set"]]
+    (merge (into {} (for [c lang] [c (str "java.lang." c)]))
+           (into {} (for [c clj] [c (str "clojure.lang." c)]))
+           (into {} (for [c util] [c (str "java.util." c)])))))
+
+(defn- class-key
+  "What identifies type `t` in a protocol's table: 'nil, the full name of a
+  JVM class as a quoted symbol, or (unquoted) a defrecord/deftype name or
+  any other expression, which evaluates to the type."
+  [t]
+  (cond
+    (nil? t) (list (cc 'symbol) "nil")       ; 'nil would read as nil
+    (not (symbol? t)) t
+    (class-keys (name t)) (list 'quote (symbol (class-keys (name t))))
+    (re-find #"^[A-Z]\w*(Exception|Error)$" (name t)) (list 'quote (symbol (str "java.lang." (name t))))
+    ;; a type of the program (Point, geo/Point, geo.Point) or a JVM class
+    :else (list 'clojure.core/class-key* t)))
+
+(def ^:private builtin-interfaces
+  "Interfaces a deftype or reify may implement, as built-in protocols of the
+  runtime (see rt_builtin_protocol)."
+  {"Object" 0 "java.lang.Object" 0 "IDeref" 1 "clojure.lang.IDeref" 1 "IFn" 2 "clojure.lang.IFn" 2})
+
+(def ^:private builtin-methods ['toString 'deref 'invoke])
+
+(defn- interface? [sym]
+  (or (contains? builtin-interfaces (name sym)) (contains? class-keys (name sym))
+      (re-find #"\." (name sym))))
+
+(defn- impl-groups
+  "Splits a body of protocol and interface names, each followed by method
+  definitions, into [[name [(method [params] body...) ...]] ...]."
+  [body]
+  (loop [body body out []]
+    (if-let [[p & more] (seq body)]
+      (do (when-not (symbol? p)
+            (throw (ex-info (str "Expected a protocol or interface name, found " (pr-str p)) {})))
+          (let [[methods rest-body] (split-with seq? more)]
+            (recur rest-body (conj out [p (vec methods)]))))
+      out)))
+
+(defn- method-fns
+  "{:method (fn ...)} of method definitions; several definitions (or one with
+  several arities) of a method become one multi-arity fn. `wrap` turns a
+  [params body] arity into the arity used."
+  [methods wrap]
+  (into {}
+        (for [[m defs] (group-by first methods)]
+          [(keyword (name m))
+           (list* (cc 'fn)
+                  (for [[_ & tail] defs
+                        arity (if (vector? (first tail)) [tail] tail)]
+                    (wrap (first arity) (rest arity))))])))
+
+(defn- protocol-target
+  "The protocol to extend for `p` (with `methods`) in a deftype/reify body."
+  [p methods]
+  (if-let [i (builtin-interfaces (name p))]
+    (do (doseq [[m] methods :when (not= m (builtin-methods i))]
+          (throw (ex-info (str "Method " m " of " p " is not supported (only "
+                               (builtin-methods i) ")")
+                          {})))
+        (list (cc 'builtin-protocol*) i))
+    (if (interface? p)
+      (throw (ex-info (str "Interface " p " is not supported: a type can implement protocols, "
+                           "Object (toString), IDeref (deref) and IFn (invoke)")
+                      {}))
+      p)))
+
+(defn- field-arity
+  "A method arity whose body sees the fields of `this` (its first parameter)
+  as locals."
+  [fields]
+  (fn [params body]
+    (when (empty? params)
+      (throw (ex-info "A method needs a first parameter (the object itself)" {})))
+    (let [t (gensym "this__")]
+      (list (into [t] (rest params))
+            (list* (cc 'let)
+                   (vec (concat (mapcat (fn [f] [f (list (cc 'field*) t (keyword (name f)))]) fields)
+                                [(first params) t]))
+                   body)))))
+
+(defn- check-fields [fields]
+  (when-not (and (vector? fields) (every? symbol? fields))
+    (throw (ex-info "Fields must be a vector of symbols" {})))
+  (doseq [f fields]
+    (when (some #(get (meta f) %) [:volatile-mutable :unsynchronized-mutable])
+      (throw (ex-info (str "Mutable field " f " is not supported (use an atom)") {})))))
+
+(defn- expand-type [kind [_ tname fields & body]]
+  (check-fields fields)
+  (let [body (drop-while #(or (keyword? %) (map? %)) body)  ; options
+        record? (= kind :record)]
+    (list* 'do
+           (list 'def tname (list (cc 'make-type*) (list 'clojure.core/qualified-sym* tname)
+                                  (mapv #(keyword (name %)) fields) (if record? 0 1)))
+           (list (cc 'defn) (symbol (str "->" tname)) fields (list* (cc 'new*) tname fields))
+           (concat
+            (when record?
+              (let [m (gensym "m__")]
+                [(list (cc 'defn) (symbol (str "map->" tname)) [m] (list (cc 'map->record*) tname m))]))
+            (for [[p methods] (impl-groups body)]
+              (list (cc 'extend*) tname (protocol-target p methods) (method-fns methods (field-arity fields))))
+            [tname]))))
+
+(defn expand-defrecord [form] (expand-type :record form))
+(defn expand-deftype [form] (expand-type :deftype form))
+
+(defn expand-reify
+  "A new type for each reify form; its methods are closures, so they are
+  kept in the instance."
+  [[_ & body]]
+  (let [body (drop-while map? body)]
+    (list (cc 'reify*)
+          (list (cc 'make-type*) (list 'clojure.core/qualified-sym* (gensym "reify__")) [] 2)
+          (into {} (for [[p methods] (impl-groups body)]
+                     [(protocol-target p methods) (method-fns methods (fn [params body] (list* params body)))])))))
+
+(defn expand-extend-type [[_ t & body]]
+  (list* 'do
+         (concat
+          (for [[p methods] (impl-groups body)]
+            (list (cc 'extend*) (class-key t) p (method-fns methods (fn [params body] (list* params body)))))
+          [nil])))
+
+(defn expand-extend-protocol [[_ p & body]]
+  (let [groups (loop [body body out []]
+                 (if-let [[t & more] (seq body)]
+                   (let [[methods rest-body] (split-with seq? more)]
+                     (recur rest-body (conj out [t methods])))
+                   out))]
+    (list* 'do
+           (concat (for [[t methods] groups]
+                     (list* (cc 'extend-type) t p methods))
+                   [nil]))))
+
+(defn expand-extend
+  "(extend Type Proto {:m f} Proto2 {...})"
+  [[_ t & pairs]]
+  (list* 'do (concat (for [[p m] (partition 2 pairs)]
+                       (list (cc 'extend*) (class-key t) p m))
+                     [nil])))
 
 (defn expand-binding
   "Bindings of dynamic vars are thread-local: pushed onto this thread's
@@ -289,7 +475,14 @@
    'instance? expand-instance?
    'defmulti expand-defmulti
    'defmethod expand-defmethod
-   'defrecord expand-defrecord
+   'defrecord (eager expand-defrecord)
+   'deftype (eager expand-deftype)
+   'reify (eager expand-reify)
+   'defprotocol (eager expand-defprotocol)
+   'extend-type (eager expand-extend-type)
+   'extend-protocol (eager expand-extend-protocol)
+   'extend (eager expand-extend)
+   'extends? (fn [[_ p t]] (list (cc 'extends?*) p (class-key t)))
    'lazy-seq (fn [[_ & body]] (list (cc 'lazy-seq*) (list* 'fn* [] body)))
    'delay (fn [[_ & body]] (list (cc 'delay*) (list* 'fn* [] body)))
    'lazy-cat (fn [[_ & colls]] (list* (cc 'concat) (map (fn [c] (list (cc 'lazy-seq) c)) colls)))
@@ -325,9 +518,6 @@
    'bound-fn (fn [[_ & fntail]] (list (cc 'bound-fn*) (list* (cc 'fn) fntail)))
    'with-bindings (fn [[_ m & body]] (list (cc 'with-bindings*) m (list* 'fn* [] body)))
    'pvalues (fn [[_ & exprs]] (list* (cc 'pcalls) (map (fn [e] (list 'fn* [] e)) exprs)))
-   'defprotocol (fn [form] (throw (ex-info "defprotocol is not supported" {})))
-   'deftype (fn [form] (throw (ex-info "deftype is not supported" {})))
-   'reify (fn [form] (throw (ex-info "reify is not supported" {})))
    'with-open (fn with-open [[_ bindings & body]]
                 (if (empty? bindings)
                   (list* 'do body)

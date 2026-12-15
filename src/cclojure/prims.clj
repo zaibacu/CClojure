@@ -279,6 +279,21 @@
    'vreset! {:arities {2 "rt_vreset"}}
    'atom? {:arities {1 "rt_atom_p"}}
 
+   ;; records, types and protocols (proto.c)
+   'make-type* {:arities {3 "rt_make_type"}}
+   'new* {:arities {} :varargs "rt_new_n"}
+   'map->record* {:arities {2 "rt_map_to_record"}}
+   'record? {:arities {1 "rt_record_p"}}
+   'instance-of* {:arities {2 "rt_instance_of"}}
+   'field* {:arities {2 "rt_field"}}
+   'reify* {:arities {2 "rt_reify"}}
+   'make-protocol* {:arities {2 "rt_make_protocol"}}
+   'extend* {:arities {3 "rt_extend"}}
+   'protocol-fn* {:arities {3 "rt_protocol_fn"}}
+   'satisfies? {:arities {2 "rt_satisfies_p"}}
+   'extends?* {:arities {2 "rt_extends_p"}}
+   'builtin-protocol* {:arities {1 "rt_builtin_protocol"}}
+
    ;; concurrency (thread.c)
    'future-call {:arities {1 "rt_future_call"}}
    'future? {:arities {1 "rt_future_p"}}
