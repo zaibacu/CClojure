@@ -1,0 +1,221 @@
+-- atoms
+nil => nil nil
+true => true 
+false => false 
+truex => truex 
+1 => 1 int
+-1 => -1 int
++1 => 1 int
+0 => 0 int
+-0 => 0 int
+007 => 7 int
+0x1F => 31 int
+-0xff => -255 int
+2r1011 => 11 int
+36rZZ => 1295 int
+16rff => 255 int
+9223372036854775807 => 9223372036854775807 int
+-9223372036854775808 => -9223372036854775808 int
+1.5 => 1.5 float
+-1.5e3 => -1500.0 float
+1e3 => 1000.0 float
+1. => 1.0 float
+1E-2 => 0.01 float
+3/4 => 3/4 
+6/4 => 3/2 
+4/2 => 2 int
+-3/9 => -1/3 
+08 => ! Invalid number: 08
+1a => ! Invalid number: 1a
+1/0 => ! Divide by zero
+1/ => ! Invalid number: 1/
+0x => ! Invalid number: 0x
+1.5.2 => ! Invalid number: 1.5.2
+40r1 => ! Radix out of range
+2r3 => ! For input string: "3" under radix 2
+##Inf => ##Inf float
+##-Inf => ##-Inf float
+##NaN => ##NaN float
+##Foo => ! Unknown symbolic value: ##Foo
+a => a 
+a/b => a/b 
+a.b/c => a.b/c 
+/ => / 
++ => + 
+- => - 
+-a => -a 
++a => +a 
+a/ => ! Invalid token: a/
+/a => ! Invalid token: /a
+a/b/c => a/b/c 
+foo/ => ! Invalid token: foo/
+a:b => a:b 
+a: => ! Invalid token: a:
+a# => a# 
+a' => a' 
+.5 => .5 
+->x => ->x 
+ns// => ns// 
+:a => :a 
+:a/b => :a/b 
+:a.b/c-d => :a.b/c-d 
+::a => ! Invalid token: ::a
+::a/b => ! Invalid token: ::a/b
+: => ! Invalid token: :
+:/ => :/ 
+:1 => :1 
+:a/1 => ! Invalid token: :a/1
+:a: => ! Invalid token: :a:
+:a/b/c => :a/b/c 
+:a::b => ! Invalid token: :a::b
+-- strings and characters
+"" => "" 
+"abc" => "abc" 
+"a\n\t\"\\" => "a\n\t\"\\" 
+"\u00e9\101" => "éA" 
+"ąž😀" => "ąž😀" 
+"a
+b" => "a\nb" 
+"\ud83d\ude00" => "😀" 
+"abc => ! EOF while reading string
+"\q" => ! Unsupported escape character: \q
+"\u12" => ! Invalid character length: 2, should be: 4
+"\u12g4" => ! Invalid digit: g
+"\777" => ! Octal escape sequence must be in range [0, 377].
+"\9" => ! Invalid digit: 9
+\a => \a 
+\newline => \newline 
+\space => \space 
+\tab => \tab 
+\backspace => \backspace 
+\formfeed => \formfeed 
+\return => \return 
+\u0041 => \A 
+\o101 => \A 
+\ą => \ą 
+\( => \( 
+\\ => \\ 
+\" => \" 
+\foo => ! Unsupported character: \foo
+\u00 => ! Invalid unicode character: \u00
+\ud800 => ! Invalid character constant: \ud800
+\o777 => ! Octal escape sequence must be in range [0, 377].
+\o1234 => ! Invalid octal escape sequence length: 4
+\ => ! EOF while reading character
+-- collections
+() => () list
+[] => [] 
+{} => {} 
+#{} => #{} 
+(1 2 3) => (1 2 3) list
+[1 [2 [3]]] => [1 [2 [3]]] 
+{:a 1, :b {:c 2}} => {:a 1, :b {:c 2}} 
+#{:a} => #{:a} 
+(a, b,,c) => (a b c) list
+[1
+;; comment
+2] => [1 2] 
+[1 #_2 3] => [1 3] 
+[1 #_#_2 3 4] => [1 4] 
+[#_1] => [] 
+{:a #_1 2} => {:a 2} 
+[1 ;]
+] => [1] 
+#_1 2 => 2 int
+; only
+ 5 => 5 int
+[1 2 => ! EOF while reading
+(1 (2) => ! EOF while reading
+{:a => ! EOF while reading
+{:a 1 => ! EOF while reading
+#{1 => ! EOF while reading
+] => ! Unmatched delimiter: ]
+) => ! Unmatched delimiter: )
+} => ! Unmatched delimiter: }
+[1 2) => ! Unmatched delimiter: )
+{:a} => ! Map literal must contain an even number of forms
+{:a 1 :a 2} => ! Duplicate key: :a
+{"k" 1 "k" 2} => ! Duplicate key: k
+#{1 1} => ! Duplicate key: 1
+#{[1] (1)} => ! Duplicate key: (1)
+{1 1 1.0 2} => {1 1, 1.0 2} 
+1 2 3 => 1 int
+#:a{:b 1 :c/d 2 :_/e 3 f 4 "s" 5} => {:a/b 1, :c/d 2, :e 3, a/f 4, "s" 5} 
+#:a [1] => ! Namespaced map must specify a map
+#:a{:b} => ! Namespaced map literal must contain an even number of forms
+#::{:a 1} => ! Invalid token: :
+^:m [1] => [1] 
+^{:a 1} x => x 
+^String s => s 
+^1 [2] => ! Metadata must be Symbol,Keyword,String or Map
+^:a 1 => ! Metadata can only be applied to IMetas
+'a => 'a 
+@a => ! Invalid leading character: @
+`a => ! Invalid leading character: `
+~a => ! Invalid leading character: ~
+a@b => ! Invalid constituent character: @
+#(a) => ! No dispatch macro for: (
+#"re" => ! No dispatch macro for: "
+#'a => ! No dispatch macro for: '
+#=(+ 1 2) => ! No dispatch macro for: =
+#<x> => ! Unreadable form
+# => ! EOF while reading character
+#1 => ! No dispatch macro for: 1
+-- tags
+#uuid "00000000-0000-0000-0000-00000000000a" => #uuid "00000000-0000-0000-0000-00000000000a" 
+#inst "2020-02-29T12:34:56.789Z" => #inst "2020-02-29T12:34:56.789-00:00" 
+#inst "2020" => #inst "2020-01-01T00:00:00.000-00:00" 
+#inst "2020-05" => #inst "2020-05-01T00:00:00.000-00:00" 
+#inst "2020-05-06" => #inst "2020-05-06T00:00:00.000-00:00" 
+#inst "2020-05-06T07" => #inst "2020-05-06T07:00:00.000-00:00" 
+#inst "2020-05-06T07:08" => #inst "2020-05-06T07:08:00.000-00:00" 
+#inst "2020-05-06T07:08:09" => #inst "2020-05-06T07:08:09.000-00:00" 
+#inst "2020-05-06T07:08:09.1" => #inst "2020-05-06T07:08:09.100-00:00" 
+#inst "2020-05-06T07:08:09.123456789" => #inst "2020-05-06T07:08:09.123-00:00" 
+#inst "2020-01-01T00:00:00+02:30" => #inst "2019-12-31T21:30:00.000-00:00" 
+#inst "2020-01-01T00:00:00.000-11:00" => #inst "2020-01-01T11:00:00.000-00:00" 
+#inst "1969-12-31T23:59:59.999Z" => #inst "1969-12-31T23:59:59.999-00:00" 
+#inst "1582-10-15" => #inst "1582-10-15T00:00:00.000-00:00" 
+#inst "1582-10-04" => #inst "1582-10-04T00:00:00.000-00:00" 
+#inst "1000-01-01" => #inst "1000-01-01T00:00:00.000-00:00" 
+#inst "0001-01-01" => #inst "0001-01-01T00:00:00.000-00:00" 
+#inst "9999-12-31T23:59:59.999Z" => #inst "9999-12-31T23:59:59.999-00:00" 
+#inst "1900-03-01" => #inst "1900-03-01T00:00:00.000-00:00" 
+#inst "2020-13-01" => ! failed: (<= 1 months 12)
+#inst "2021-02-29" => ! failed: (<= 1 days (days-in-month months (leap-year? years)))
+#inst "2020-01-01T24:00" => ! failed: (<= 0 hours 23)
+#inst "x" => ! Unrecognized date/time syntax: x
+#inst "2020-1" => ! Unrecognized date/time syntax: 2020-1
+#foo 1 => ! No reader function for tag foo
+#foo/bar {:a 1} => ! No reader function for tag foo/bar
+#foo => ! EOF while reading
+-- options
+nil nil nil
+:end 1
+EOF while reading
+[{:x 1, :y 2} {:x 3, :y 4}]
+[:my-inst "whatever"]
+{:a [x/y 5], :b #uuid "00000000-0000-0000-0000-000000000001"}
+[#x/y 5 #z {:a "s"}]
+true a 1 true false
+-- readers
+1
+:a
+"two"
+[3 4]
+{:b 5}
+#{6}
+q
+EOF while reading
+-- dates
+true 1577836800000 1577923200000 false true -1
+true (#inst "2020-01-01T00:00:00.000-00:00" #inst "2020-01-02T00:00:00.000-00:00") true false
+#inst "1970-01-01T00:00:00.000-00:00" {:at #inst "2020-01-01T00:00:00.000-00:00"} 1
+-- round trips
+true
+true
+true
+true
+true
+true
+10000

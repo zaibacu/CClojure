@@ -59,7 +59,7 @@
 (def lib-prefixes
   "C name prefix of each library namespace (see lib-cname)."
   {"clojure.core" "core" "clojure.string" "str" "clojure.set" "set"
-   "clojure.walk" "walk" "clojure.java.io" "io"})
+   "clojure.walk" "walk" "clojure.java.io" "io" "clojure.edn" "edn"})
 
 (def ^:private lib-char-names
   {\- "_" \? "_p" \! "_bang" \* "_star" \> "_gt" \< "_lt" \= "_eq" \+ "_plus"
@@ -125,6 +125,9 @@
           (swap! *state* #(-> % (assoc-in [:core-globals sym] info) (update :next-global inc)))
           info))))
 
+(defn- global-info [node]
+  (get-in @*state* (if (:user-ns node) [:ns-globals (:user-ns node) (:sym node)] [:core-globals (:sym node)])))
+
 (defn- global-node [info]
   (when *refs* (swap! *refs* conj (:id info)))
   {:op :global :id (:id info) :cname (:cname info) :lib-ns (:lib-ns info)
@@ -143,6 +146,7 @@
   (let [s (get (:aliases @*state*) (symbol ns-str) (symbol ns-str))
         s (str s)]
     (cond (str/starts-with? s "java.lang.") (subs s 10)
+          (str/starts-with? s "java.math.") (subs s 10)
           (= s "clojure.lang.Numbers") "Math"
           (= s "Arrays") "java.util.Arrays"
           (#{"java.util.regex.Pattern" "java.util.regex.Matcher"} s) (subs s 16)
@@ -155,12 +159,18 @@
   (when-let [spec (get-in @*state* [:c-fns ns nm])]
     {:op :prim-val :sym (symbol ns (str nm)) :spec spec}))
 
+(def ^:private ^:dynamic *private-ok*
+  "Whether a private name of another namespace resolves: in #'ns/name."
+  false)
+
 (defn- ns-global
   "Global `nm` of program namespace `ns`, as seen from the current namespace."
   [ns nm]
   (if-let [info (get-in @*state* [:ns-globals ns nm])]
-    (do (when (and (:private info) (not= ns (cur-ns)))
+    (do (when (and (:private info) (not *private-ok*) (not= ns (cur-ns)))
           (error (str "var: #'" ns "/" nm " is not public")))
+        (when (and (:private info) (not= ns (cur-ns)))     ; its C variable is seen outside its file
+          (swap! *state* assoc-in [:ns-globals ns nm :shared] true))
         (global-node info))
     (c-fn-node ns nm)))
 
@@ -355,6 +365,8 @@
                                     (name sym))
                         (analyze form (non-tail env)))))]
     (when *refs* (swap! *refs* disj (:id info)))
+    (when (and (seq? init) (= 'clojure.core/make-type* (first init)))    ; a defrecord or deftype
+      (swap! *state* assoc-in (if (:user-ns info) [:ns-globals (:user-ns info) sym :type?] [:core-globals sym :type?]) true))
     (when (and (user-mode?) (:export (meta sym-form)))
       (swap! *state* update :exports (fnil conj [])
              (assoc (select-keys (meta sym-form) [:export :arglists :tag :doc :private])
@@ -383,7 +395,8 @@
   "Notes a top-level form of the program namespace being analyzed, to be
   evaluated on the JVM if a macro needs it."
   [form]
-  (when (and (user-mode?) (seq? form) (symbol? (first form)))
+  (when (and (user-mode?) (seq? form) (symbol? (first form))
+             (not (contains? (:bundled @*state*) (cur-ns))))
     (let [head (first form)
           core? (or (nil? (namespace head)) (= "clojure.core" (namespace head)))]
       (cond
@@ -441,6 +454,57 @@
       (str "\n  could not evaluate at compile time:\n    "
            (str/join "\n    " (take 5 fs))
            (when (> (count fs) 5) (str "\n    ... and " (- (count fs) 5) " more"))))))
+
+;; ------------------------------------------------------------ clojure.test
+;;
+;; Its functions are a namespace compiled into the program, its macros the
+;; compiler's (cclojure.test-macros).
+
+(defn- assert-expr-def?
+  "Whether `form`, in the current namespace, is a method of clojure.test's
+  assert-expr: how the compiler expands an assertion, nothing at run time."
+  [form]
+  (and (seq? form) (= 'defmethod (first form)) (symbol? (second form))
+       (= "assert-expr" (name (second form)))
+       (contains? (:bundled @*state*) "clojure.test")
+       (let [sym (second form)]
+         (if (namespace sym)
+           (= "clojure.test" (normalize-ns (namespace sym)))
+           (or (= 'clojure.test/assert-expr (get-in @*state* [:refers sym]))
+               (contains? (:refer-all @*state*) "clojure.test"))))))
+
+(defn- note-assert-method! []
+  (swap! *state* assoc :assert-methods? true)
+  nil)
+
+(defn flush-assert-methods!
+  "Evaluates the program's assert-expr methods noted so far."
+  []
+  (when (:assert-methods? @*state*)
+    (swap! *state* dissoc :assert-methods?)
+    (mirror-flush! (cur-ns))
+    (when-let [[_ msg] (first (filter #(and (symbol? (first %)) (= "assert-expr" (name (first %))))
+                                      (get-in @*state* [:mirror-failed (cur-ns)])))]
+      (error (str "Could not evaluate the assert-expr method: " msg (mirror-failures (cur-ns)))))))
+
+(declare macro-fn special-forms)
+
+(defn function-symbol?
+  "Whether `sym` names a function, not a macro or a method: what
+  clojure.test/function? tells `is`."
+  [sym]
+  (boolean
+   (and (symbol? sym)
+        (not (special-forms sym))
+        (not (re-find #"^\.|\.$" (name sym)))
+        (not (macro-fn sym {}))
+        (let [node (try (resolve-symbol sym {}) (catch clojure.lang.ExceptionInfo _ nil))]
+          (case (:op node)
+            :global true
+            ;; not Long/parseLong
+            :prim-val (or (nil? (namespace (:sym node))) (some? (:c-ns (:spec node)))
+                          (contains? lib-prefixes (namespace (:sym node))))
+            false)))))
 
 (defn- define-macro! [[_ name & more :as form]]
   (let [ns (cur-ns)
@@ -548,11 +612,25 @@
   [sym env]
   (when (and (symbol? sym) (not (get-in env [:locals sym])) (not (shadowed-by-global? sym)))
     (if-let [[ns f] (user-macro sym)]
-      (fn [form] (mirror-flush! ns) (apply f form nil (rest form)))
+      (fn [form]
+        (when-not (contains? (:bundled @*state*) ns) (mirror-flush! ns))
+        (apply f form nil (rest form)))
       (if-let [f (m/own-macro sym)]
         f
         (when-let [f (m/host-macro sym)]
           (fn [form] (apply f form nil (rest form))))))))
+
+(defn- source-path
+  "Path of the file being analyzed under its source root, as a JVM's *file*."
+  []
+  (when-let [f (:file @*state*)]
+    (let [rel (-> (cur-ns) (str/replace "-" "_") (str/replace "." "/"))]
+      (or (some #(when (str/ends-with? (str f) %) %) [(str rel ".clj") (str rel ".cljc")])
+          (.getName (io/file f))))))
+
+(defn- expand [f form]
+  (binding [*file* (or (when (user-mode?) (source-path)) *file*)]
+    (f form)))
 
 ;; ------------------------------------------------------------- C interop
 
@@ -766,6 +844,10 @@
      clojure.core/set-root!* clojure.core/var-key* clojure.core/var-root* clojure.core/exception-instance?
      clojure.core/qualified-sym* clojure.core/instance-check* clojure.core/class-key*})
 
+;; these a local can shadow, as they are functions or macros on the JVM
+(def ^:private shadowable-forms
+  '#{ns in-ns require use import refer-clojure defmacro exception-instance?})
+
 (defn- analyze-interop [[op & args :as form] env]
   (let [nm (name op)]
     (cond
@@ -779,7 +861,14 @@
         (analyze (with-meta (list* (if (namespace target) target (symbol "clojure.core" (name target))) args)
                    (meta form))
                  env)
-        (error (str "Unsupported Java interop method: " nm)))
+        (if (contains? m/interface-methods (symbol (subs nm 1)))
+          ;; a method of an interface a deftype / reify implements
+          (do (when (empty? args) (error (str "Method call " nm " needs an object")))
+              (analyze (with-meta (list 'clojure.core/imethod-call* (first args) (list 'quote (symbol (subs nm 1)))
+                                        (list* 'clojure.core/list (rest args)))
+                         (meta form))
+                       env))
+          (error (str "Unsupported Java interop method: " nm))))
       ;; (Class. args)
       (and (str/ends-with? nm ".") (> (count nm) 1))
       (analyze (with-meta (list* 'new (symbol (subs nm 0 (dec (count nm)))) args) (meta form)) env))))
@@ -787,13 +876,17 @@
 (declare analyze-new* type-node)
 
 (def ^:private io-constructors
-  "java.io (and String) constructors, by simple class name: the form each becomes."
+  "java.io, java.math (and String) constructors, by simple class name: the form each becomes."
   (let [cc #(symbol "clojure.core" (name %))]
     {"StringWriter" (fn [] (list (cc 'string-writer*)))
      "StringReader" (fn [s] (list (cc 'string-reader*) s))
      "ByteArrayInputStream" (fn ([b] (let [g (gensym "b")] (list (cc 'let) [g b] (list (cc 'bytes-input-stream*) g 0 (list (cc 'alength) g)))))
                               ([b off len] (list (cc 'bytes-input-stream*) b off len)))
      "ByteArrayOutputStream" (fn ([] (list (cc 'sink*) 32 false)) ([n] (list (cc 'sink*) n false)))
+     "BigDecimal" (fn ([x] (list (cc 'new-decimal*) x)) ([x scale] (list (cc 'new-decimal*) x scale)))
+     "BigInteger" (fn ([x] (list (cc 'new-biginteger*) x)) ([x y] (list (cc 'new-biginteger*) x y)))
+     "MathContext" (fn ([p] [p ''HALF_UP]) ([p mode] [p mode]))
+     "MapEntry" (fn [k v] (list (cc 'map-entry) k v))
      "BufferedReader" (fn ([r] r) ([r _] r))
      "BufferedWriter" (fn ([w] w) ([w _] w))
      "InputStreamReader" (fn ([in] (list (cc 'reader*) in nil)) ([in cs] (list (cc 'reader*) in cs)))
@@ -809,7 +902,7 @@
      "String" (fn ([b] (list (cc 'bytes->string*) b)) ([b cs] (list (cc 'bytes->string*) b cs)))}))
 
 (defn- analyze-new [[_ cls & raw-args :as form] env]
-  (if-let [ctor (and (contains? #{"java.io" "java.lang" nil} (some->> (str cls) (re-find #"^(.*)\.[^.]+$") second))
+  (if-let [ctor (and (contains? #{"java.io" "java.lang" "java.math" "clojure.lang" nil} (some->> (str cls) (re-find #"^(.*)\.[^.]+$") second))
                      (io-constructors (last (str/split (str cls) #"\."))))]
     (analyze (with-meta (apply ctor raw-args) (meta form)) env)
     (analyze-new* form env)))
@@ -829,6 +922,9 @@
       (#{"UUID" "java.util.UUID"} (str cls))
       (do (when-not (= 2 (count args)) (error "UUID takes two arguments: the most and least significant bits"))
           (prim-call 'uuid* (get p/prims 'uuid*) args))
+      (#{"Date" "java.util.Date"} (str cls))
+      (do (when (> (count args) 1) (error "Date takes at most one argument: milliseconds since 1970"))
+          (prim-call 'inst-new* (get p/prims 'inst-new*) args))
       (#{"Thread" "java.lang.Thread"} (str cls))
       (do (when-not (#{1 2} (count args)) (error "Thread takes the function to run and, optionally, a name"))
           (prim-call 'thread-new* (get p/prims 'thread-new*) args))
@@ -858,7 +954,9 @@
           (when (and (nil? (namespace sym)) (pos? dot))
             ;; the JVM class of a record: namespace (with _ for -) and name
             (let [ns (subs s 0 dot) nm (subs s (inc dot))]
-              (some try-sym [(symbol ns nm) (symbol (str/replace ns "_" "-") nm)])))))))
+              (some try-sym (cond-> [(symbol ns nm) (symbol (str/replace ns "_" "-") nm)]
+                              ;; the prelude's own types: clojure.lang.PersistentTreeMap
+                              (= ns "clojure.lang") (conj (symbol "clojure.core" nm))))))))))
 
 (defn- var-key
   "The symbol naming dynamic var `sym`: the key of its thread bindings."
@@ -900,7 +998,8 @@
 (defn analyze-seq [form env]
   (let [op (first form)]
     (cond
-      (and (symbol? op) (special-forms op) (not (get-in env [:locals op])))
+      (and (symbol? op) (special-forms op)
+           (not (and (shadowable-forms op) (get-in env [:locals op]))))
       (case op
         quote (const (second form))
         if (do (when-not (<= 3 (count form) 4) (error "Wrong number of args to if"))
@@ -917,7 +1016,7 @@
         def (analyze-def form env)
         throw {:op :throw :expr (analyze (second form) (non-tail env))}
         try (analyze-try form env)
-        var (resolve-symbol (second form) env)
+        var (binding [*private-ok* true] (resolve-symbol (second form) env))
         new (analyze-new form env)
         set! (analyze-set! form env)
         ns (handle-ns! form)
@@ -928,33 +1027,47 @@
         clojure.core/set-root!* (set-root (second form) (nth form 2) env)
         clojure.core/var-key* (analyze-var-key form)
         ;; (qualified-sym* P): the symbol P in the current namespace
-        clojure.core/qualified-sym* (const (symbol (cur-ns) (name (second form))))
-        ;; (instance-check* C x): x is an instance of a defrecord / deftype
-        ;; C, else of an exception class by name
+        clojure.core/qualified-sym* (const (symbol (if (user-mode?) (cur-ns) "clojure.core") (name (second form))))
         clojure.core/class-key*
         (let [t (second form)]
           (or (type-node t env)
               (if (or (namespace t) (re-find #"\." (name t)))
                 (const (symbol (str t)))
                 (error (str "Unable to resolve class or type: " t)))))
+        ;; (instance-check* C x): x is an instance of a defrecord / deftype
+        ;; C, else of an exception class by name
         clojure.core/instance-check*
         (let [[_ cls x] form
-              node (type-node cls env)]
-          (if (= :global (:op node))
+              local? (or (not (symbol? cls)) (get-in env [:locals cls]))
+              node (when-not local? (type-node cls env))]
+          (cond
+            ;; a class that is a value: (fn [c] (instance? c x))
+            (or local? (and node (not (:type? (global-info node)))))
+            (analyze (list 'clojure.core/instance-of-value* cls x) env)
+            (= :global (:op node))
             (prim-call 'instance-of* (get p/prims 'instance-of*) [node (analyze x (non-tail env))])
-            (analyze (list 'clojure.core/exception-instance? x (last (str/split (str cls) #"\."))) env)))
+            :else
+            (let [full (m/class-full-name cls)]
+              (if (and full (not (re-find #"(Exception|Error|Throwable|ExceptionInfo)$" full)))
+                (analyze (list 'clojure.core/class-instance?* (list 'quote (symbol full)) x) env)
+                (analyze (list 'clojure.core/exception-instance? x (last (str/split (str cls) #"\."))) env)))))
         clojure.core/var-root* (let [node (resolve-symbol (second form) env)]
                                  (if (= :global (:op node)) (assoc node :dynamic false) node))
         defmacro (define-macro! form)
         (exception-instance? clojure.core/exception-instance?)
-        {:op :prim-call :c (str "BOOL(rt_exc_matches(%1, \"" (nth form 2) "\"))")
+        {:op :prim-call :c (str "BOOL(rt_exc_is(%1, \"" (nth form 2) "\"))")
          :args [(analyze (second form) (non-tail env))]})
+
+      ;; @#'x: a var stands for its value here, so there is nothing to deref
+      (and ('#{deref clojure.core/deref} op) (not (get-in env [:locals op])) (= 2 (count form))
+           (seq? (second form)) (= 'var (first (second form))))
+      (analyze (second form) env)
 
       (c-form-name op env)
       (analyze-c-form (c-form-name op env) form env)
 
       (and (symbol? op) (macro-fn op env))
-      (let [expanded (try ((macro-fn op env) form)
+      (let [expanded (try (expand (macro-fn op env) form)
                           ;; a macro's own error: reported at the form, without the form
                           (catch clojure.lang.ExceptionInfo e
                             (if (:cclojure/error (ex-data e))
@@ -963,7 +1076,7 @@
                           (catch Exception e
                             (error (str "Error expanding macro " op ": " (.getMessage e)))))]
         (binding [*form* (if (instance? clojure.lang.IObj expanded)
-                           (vary-meta expanded #(merge (meta form) %))
+                           (vary-meta expanded #(merge (select-keys (meta *form*) [:line]) (meta form) %))
                            expanded)]
           (analyze expanded env)))
 
@@ -994,7 +1107,17 @@
         *in* {:op :prim-call :c "rt_cur_in()" :args []}
         *out* {:op :prim-call :c "rt_cur_out()" :args []}
         *err* {:op :prim-call :c "rt_cur_err()" :args []}
-        (resolve-symbol form env))
+        *ns* (const (symbol (if (user-mode?) (cur-ns) "clojure.core")))
+        instance? (if (get-in env [:locals form])
+                    (resolve-symbol form env)
+                    (resolve-symbol 'clojure.core/instance-of-value* env))
+        (if-let [cls (m/class-full-name form)]
+          ;; a class as a value is what (class x) gives: a symbol, unless
+          ;; the program has a type or a var of that name
+          (or (try (resolve-symbol form env) (catch clojure.lang.ExceptionInfo _ nil))
+              (type-node form env)
+              (const (symbol cls)))
+          (resolve-symbol form env)))
 
       (seq? form)
       (if (empty? form) (const ()) (analyze-seq form env))
@@ -1018,7 +1141,7 @@
           {:op :prim-call :varargs "rt_hash_set_n" :args items}))
 
       (or (nil? form) (boolean? form) (number? form) (string? form) (keyword? form)
-          (char? form) (instance? java.util.regex.Pattern form) (uuid? form))
+          (char? form) (instance? java.util.regex.Pattern form) (uuid? form) (instance? java.util.Date form))
       (const form)
 
       :else (error (str "Unsupported literal: " (pr-str form) " (" (type form) ")")))))
@@ -1032,7 +1155,7 @@
     (if (and (seq? form) (symbol? (first form)) (not (special-forms (first form))))
       (if-let [f (macro-fn (first form) empty-env)]
         (recur (binding [*form* form]
-                 (try (f form)
+                 (try (expand f form)
                       ;; a macro's own error: reported at the form
                       (catch clojure.lang.ExceptionInfo e
                         (if (:cclojure/error (ex-data e)) (throw e) (error (.getMessage e) {:form nil}))))))
@@ -1049,7 +1172,9 @@
     (analyze-toplevel* form)))
 
 (defn- analyze-toplevel* [form]
-  (let [form (binding [*form* form] (expand-head form))]
+  (let [form (if (assert-expr-def? form)
+               (note-assert-method!)
+               (binding [*form* form] (expand-head form)))]
     (if (and (seq? form) (= 'do (first form)))
       (doall (mapcat analyze-toplevel (rest form)))
       (binding [*refs* (atom #{})

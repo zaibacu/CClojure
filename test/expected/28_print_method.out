@@ -1,0 +1,36 @@
+point <1 "two"> | <1 two> | 1,two
+vector [<1 "two"> #<opaque>] | [<1 two> #<opaque>] | [<1 "two"> #<opaque>]
+list (<\a :b>) | (<a :b>) | (<\a :b>)
+set #{<1 2>} | #{<1 2>} | #{<1 2>}
+map {:k <1 2>} | {:k <1 2>} | {:k <1 2>}
+key {#<opaque> 1} | {#<opaque> 1} | {#<opaque> 1}
+lazy [<0 0> <1 1> <2 2>] | [<0 0> <1 1> <2 2>] | [<0 0> <1 1> <2 2>]
+box Box:"s" | Box:s | 
+box in box Box:Box:<"a" "b"> | Box:Box:<a b> | 
+plain record #print_method_test.Plain{:item <"a" "b">} | #print_method_test.Plain{:item <a b>} | 
+<"a" 1>
+<"a" 1>
+<a 1>
+<a 1>
+<"a" 1>
+<a 1>
+[<"a" 1>]
+
+a,1
+[q c <a b>]
+{:a "x", :b [<"p" nil>]} ; nil "s\n" ()
+[UUID!] 00000000-0000-0000-0000-000000000001
+[kw:a {kw:b c}] :a [kw:a]
+java.lang.String true 1 java.util.UUID (java.lang.String java.lang.Double)
+(kw:string kw:keyword kw:point kw:nothing kw:other)
+named 1 rec's own #print_method_test.Rec{kw:x 1}
+#object[print_method_test.Named 0x "named 1"] #object[print_method_test.Named 0x named 1]
+print_method_test.Plain@
+<5 6>
+true
+bad
+true "x"
+bad
+"after"
+[P]
+#bag (1 "a") [#bag ()]

@@ -1,0 +1,77 @@
+(Math/toRadians 90.0) 1.5707963267948966
+(Math/ulp 1.0) 2.220446049250313E-16
+(Math/nextDown 1.0) 0.9999999999999999
+(Math/nextUp 0.0) 4.9E-324
+(Math/hypot 3.0 4.0) 5.0
+(Math/scalb 1.5 (int 3)) 12.0
+(Math/getExponent 1024.5) 10
+(Math/getExponent 0.0) -1023
+(Math/round 0.49999999999999994) 0
+(Math/round -2.5) -2
+(Math/round ##NaN) 0
+(Math/round 1.0E300) 9223372036854775807
+(Math/signum -0.0) -0.0
+(Math/signum ##NaN) ##NaN
+(StrictMath/log 0.3) -1.2039728043259361
+(StrictMath/log 1.0E-310) -713.8013788281542
+(Double/doubleToLongBits 1.5) 4609434218613702656
+(Double/longBitsToDouble 4609434218613702656) 1.5
+(Float/floatToIntBits (float 1.5)) 1069547520
+(Double/isInfinite ##Inf) true
+(Long/numberOfLeadingZeros 1) 63
+(Integer/numberOfLeadingZeros 1) 31
+(Long/numberOfTrailingZeros 8) 3
+(Long/bitCount -1) 64
+(Long/toHexString -1) "ffffffffffffffff"
+(Integer/toHexString -1) "ffffffff"
+(Long/toBinaryString 10) "1010"
+(Long/parseLong ff 16) 255
+(Long/parseLong 9223372036854775808) For input string: "9223372036854775808"
+(Long/parseLong zz 16) For input string: "zz" under radix 16
+(Character/digit f 16) 15
+(Character/digit g 16) -1
+(Character/getType a) 2
+(parse-double NaN) ##NaN
+(parse-double -Infinity) ##-Inf
+(parse-double NaNx) nil
+(parse-double 1e3) 1000.0
+(unchecked-add Long/MAX_VALUE 1) -9223372036854775808
+(reduce unchecked-add [Long/MAX_VALUE 1]) -9223372036854775808
+(unchecked-subtract Long/MIN_VALUE 1) 9223372036854775807
+(unchecked-multiply 25214903917 25214903917) 8602081037417187945
+(unchecked-inc Long/MAX_VALUE) -9223372036854775808
+(unchecked-dec Long/MIN_VALUE) 9223372036854775807
+(unchecked-negate Long/MIN_VALUE) -9223372036854775808
+(unchecked-inc 4611686018427387903) 4611686018427387904
+(unchecked-add 1.5 1) 2.5
+(unchecked-add-int 2147483647 1) -2147483648
+(unchecked-multiply-int 65536 65537) 65536
+(unchecked-negate-int -2147483648) -2147483648
+"ÀBC STRASSE ʼN FI" "àbc straße ŉ ﬁ" "Àbc straße ŉ ﬁ"
+"ΑΣ ΣΑΣ ΑΣ. Σ" "ας σας ας. σ" "Ασ σας ας. σ"
+"İSTANBUL" "i̇stanbul" "İstanbul"
+"ÉCOLE" "école" "École"
+"SSETA" "ßeta" "SSeta"
+"" "" ""
+"ЖУК ЖУК" "жук жук" "Жук жук"
+(1 0 0 0 1 1 1 1 0 0 0 0 0 1 0 1 1)
+(1 0 0 0 1 1 1 1 0 0 0 0 0 1 1 0 1)
+(1 0 0 0 1 1 1 1 0 0 0 0 0 0 0 0 0)
+(0 1 1 0 1 1 1 1 0 0 0 0 0 1 0 0 0)
+(0 1 1 0 1 1 1 1 0 0 0 0 0 1 1 0 0)
+(0 1 1 0 1 0 0 1 0 0 0 0 0 0 0 0 0)
+(0 0 1 1 1 1 1 1 1 0 0 1 0 1 1 0 0)
+(0 0 1 1 1 1 1 1 0 0 0 0 0 0 0 0 0)
+(0 0 1 1 1 1 0 1 0 0 0 0 0 0 0 0 0)
+(0 0 0 0 0 0 0 1 1 0 0 0 0 0 0 0 0)
+(0 0 0 0 0 0 0 1 1 0 0 0 0 1 0 0 0)
+(0 0 0 0 0 1 0 1 1 0 0 0 0 1 0 0 0)
+(0 0 0 0 0 0 0 1 1 0 0 0 0 0 0 0 0)
+(0 0 0 0 0 0 0 1 1 0 0 0 0 0 0 0 0)
+(0 0 0 0 0 1 0 1 0 1 0 0 0 1 0 0 0)
+(0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)
+(0 0 0 0 0 0 0 1 0 0 1 0 0 0 0 0 0)
+(0 0 1 0 1 1 1 1 0 0 0 0 0 0 0 0 0)
+(0 0 0 0 0 0 0 1 0 0 0 0 1 0 0 0 0)
+(3 2 1) nil
+1

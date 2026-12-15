@@ -7,6 +7,7 @@
             [cclojure.deps :as deps]
             [cclojure.emit :as e]
             [cclojure.macro-host]
+            [cclojure.test-macros :as tm]
             [clojure.java.io :as io]
             [clojure.java.shell :as sh]
             [clojure.string :as str])
@@ -158,6 +159,17 @@
       (catch Exception e
         (cerror (str "Reading " path ": " (.getMessage (or (.getCause e) e))) {:file path})))))
 
+(def ^:private bundled
+  "Namespaces whose source comes with the compiler, unless the program has
+  its own: {ns {:path resource :macros {sym fn}}}."
+  {"clojure.test" {:path "cclojure/lib/clojure/test.clj" :macros tm/macros}})
+
+(defn- load-bundled [ns]
+  (when-let [{:keys [path]} (bundled ns)]
+    (let [text (slurp (io/resource path))]
+      {:file path :forms (read-forms text (symbol ns))
+       :lib {:name ns :key (str "bundled-" (deps/sha1 text))}})))
+
 (defn load-program
   "Reads the entry files and, transitively, every namespace they require,
   found in the roots implied by the entry files, `source-paths`, then
@@ -208,11 +220,14 @@
                                        (when declared (str " (it declares " declared ")")))
                                   {:file rfile}))
                         (visit r rfile rforms (conj path ns) (:lib root)))
-                      (if (optional-ns? r)
+                      (if-let [{:keys [file forms lib]} (load-bundled r)]
+                        (do (visit r file forms (conj path ns) lib)
+                            (swap! units assoc-in [r :bundled] true))
+                        (if (optional-ns? r)
                         (swap! units assoc r {:state :skipped})
                         (cerror (str "Could not locate " (ns->path r) ".clj or " (ns->path r)
                                      ".cljc on source path (required by " ns ")")
-                                {:file file})))))
+                                {:file file}))))))
                 (swap! units assoc-in [ns :state] :done)
                 (swap! order conj ns)))]
       (doseq [{:keys [ns file forms]} entries]
@@ -225,6 +240,33 @@
                       @order)
          :entries (mapv :ns entries)}))))
 
+(defn test-namespaces
+  "What to test for the command line's `paths`: {:nss [symbols] :roots
+  [dirs]}. A file is its namespace; a directory, the namespaces below it
+  whose names end in -test. `only` (names), if any, picks among them."
+  [paths only]
+  (let [clj? #(re-find #"\.cljc?$" (str %))
+        found (for [p paths
+                    :let [f (io/file p)
+                          _ (when-not (.exists f) (cerror (str "No such file or directory: " p)))
+                          dir? (.isDirectory f)]
+                    ^java.io.File x (if dir?
+                                      (sort (filter #(re-find #"_test\.cljc?$" (str %)) (file-seq f)))
+                                      [f])
+                    :when (and (.isFile x) (clj? x))
+                    :let [ns (some-> (ns-form (:forms (load-file-forms x 'user))) second)]
+                    :when (or ns (not dir?))]
+                (do (when-not ns (cerror (str "No ns form in " x)))
+                    {:ns ns :root (or (source-root x ns)
+                                      (cerror (str "Namespace " ns " should not be in a file of this name") {:file (str x)}))}))
+        wanted (set (map symbol only))
+        picked (if (seq only) (filter (comp wanted :ns) found) found)]
+    (when-let [missing (seq (remove (set (map :ns found)) wanted))]
+      (cerror (str "No test namespace " (str/join ", " missing) " in " (str/join " " paths))))
+    (when (empty? picked)
+      (cerror (str "No tests (*_test.clj, *_test.cljc) in " (str/join " " paths))))
+    {:nss (distinct (map :ns picked)) :roots (distinct (map (comp str :root) found))}))
+
 (defn- check-c-names [nss]
   (doseq [[prefix group] (group-by a/ns-c-prefix nss)]
     (when (> (count group) 1)
@@ -234,16 +276,27 @@
               (contains? (set (map a/ns-c-prefix (keys a/lib-prefixes))) prefix))
       (cerror (str "Namespace name " (first group) " is reserved by the C runtime")))))
 
+(defn- test-hook-items
+  "Tells clojure.test of the function test-ns-hook of `ns`, if it has one."
+  [ns requires]
+  (when (and (some #{"clojure.test"} requires)
+             (contains? (:bundled @a/*state*) "clojure.test")
+             (get-in @a/*state* [:ns-globals ns 'test-ns-hook]))
+    (a/analyze-toplevel (list 'clojure.test/set-ns-hook* (list 'quote (symbol ns)) 'test-ns-hook))))
+
 (defn- analyze-units
   "Analyzes the prelude, then each unit in order, in the current a/*state*.
   Returns [{:ns :items}]."
   [units]
   (analyze-prelude)
   (doall
-   (for [{:keys [ns file forms]} units]
+   (for [{:keys [ns file forms requires] :as unit} units]
      (do (a/enter-ns! ns)
+         (when (:bundled unit)
+           (swap! a/*state* #(-> (update % :bundled (fnil conj #{}) ns)
+                                 (assoc-in [:ns-macros ns] (:macros (bundled ns))))))
          (swap! a/*state* assoc :file file)
-         (try {:ns ns :items (map :node (analyze-all forms))}
+         (try {:ns ns :items (map :node (into (analyze-all forms) (test-hook-items ns requires)))}
               (catch clojure.lang.ExceptionInfo e
                 (throw (ex-info (.getMessage e) (assoc (ex-data e) :file file) e))))))))
 
@@ -278,7 +331,7 @@
    (let [infos (keep #(get (:c-info @a/*state*) %) nss)
          all (fn [k] (vec (distinct (mapcat k infos))))]
      {:sources (all :sources)
-      :cflags (into (vec (mapcat #(vector "-I" %) (all :include-dirs))) (all :cflags))
+      :cflags (into (vec (mapcat #(vector "-iquote" %) (all :include-dirs))) (all :cflags))
       :ldflags (all :ldflags)})))
 
 (defn- lib-info
@@ -395,11 +448,11 @@
 
 ;; ---------------------------------------------------------------- building
 
-(def runtime-files ["cclj.h" "gc.c" "core.c" "coll.c" "array.c" "io.c" "str.c" "regex.c" "unicode.h" "crypto.c" "ffi.c" "thread.c" "proto.c"])
+(def runtime-files ["cclj.h" "gc.c" "core.c" "num.c" "coll.c" "array.c" "io.c" "str.c" "regex.c" "unicode.h" "crypto.c" "ffi.c" "thread.c" "proto.c" "edn.c" "jdk.c"])
 
 (def ^:private compiler-sources
   ["cclojure/prelude.clj" "cclojure/analyzer.clj" "cclojure/emit.clj" "cclojure/compiler.clj"
-   "cclojure/macros.clj" "cclojure/prims.clj"])
+   "cclojure/macros.clj" "cclojure/prims.clj" "cclojure/test_macros.clj"])
 
 (defn- runtime-sources
   "Every C file of the runtime: the hand-written runtime plus the compiled library."

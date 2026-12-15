@@ -10,6 +10,7 @@
 
 /* An integer argument for a C parameter of a type with range [lo, hi]. */
 int64_t rt_c_range(V v, int64_t lo, int64_t hi, const char *type) {
+  v = rt_num_norm(v);
   if (rt_type(v) != T_LONG && rt_type(v) != T_CHAR) {
     if (rt_type(v) == T_DOUBLE || rt_type(v) == T_RATIO) return rt_c_range(rt_from_i64(rt_to_i64(v)), lo, hi, type);
     rt_error("java.lang.ClassCastException", "Cannot pass %s as C %s", v ? "a non-number" : "nil", type);

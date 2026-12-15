@@ -30,7 +30,7 @@ static void out_of_range(const char *what, V x) {
            rt_cstr(rt_str_n(1, &x)));
 }
 
-static bool is_num(V x) { int t = rt_type(x); return t == T_LONG || t == T_DOUBLE || t == T_RATIO; }
+#define is_num rt_is_num
 
 /* The long of x for a checked cast: chars give their code. */
 static int64_t cast_long(V x) {
@@ -42,7 +42,9 @@ static int64_t cast_long(V x) {
   }
   if (!is_num(x)) rt_error("java.lang.ClassCastException", "class %s cannot be cast to class java.lang.Number",
                            rt_cstr(rt_str_n(1, (V[]){rt_type_of(x)})));
-  return rt_to_i64(x);
+  int64_t n;
+  if (!rt_long_fits(x, &n)) out_of_range("long", x);
+  return n;
 }
 
 /* (byte x), (short x), (int x), (char x), (float x): Clojure's checked casts */
@@ -70,7 +72,7 @@ V rt_cast_char(V x) {
 }
 V rt_cast_float(V x) {
   double d = rt_to_double(x);
-  if (isfinite(d) && fabs(d) > FLT_MAX) out_of_range("float", x);
+  if (fabs(d) > FLT_MAX) out_of_range("float", x);
   return rt_type(x) == T_DOUBLE ? x : rt_from_double(d);
 }
 

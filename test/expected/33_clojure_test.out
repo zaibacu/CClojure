@@ -1,0 +1,289 @@
+
+Testing clj-test.program
+
+FAIL in (passing) (33_clojure_test.clj:26)
+values
+expected: (= 1 2)
+  actual: (not (= 1 2))
+
+FAIL in (passing) (33_clojure_test.clj:26)
+values
+expected: nil
+  actual: nil
+
+Ran 1 tests containing 10 assertions.
+2 failures, 0 errors.
+=> {:test 1, :pass 8, :fail 2, :error 0, :type :summary}
+log [:once-in :each-in :inner-in [:returned 8 false true nil java.lang.IllegalArgumentException] :inner-out :each-out :once-out]
+
+Testing clj-test.program
+
+FAIL in (failing) (33_clojure_test.clj:30)
+expected: (= 5 (twice 2))
+  actual: (not (= 5 4))
+
+FAIL in (failing) (33_clojure_test.clj:31)
+a message 2
+expected: (= 1 (twice 1) (+ 1 1))
+  actual: (not (= 1 2 2))
+
+FAIL in (failing) (33_clojure_test.clj:32)
+expected: (not (= 1 1))
+  actual: (not (not true))
+
+FAIL in (failing) (33_clojure_test.clj:33)
+expected: false
+  actual: false
+
+FAIL in (failing) (33_clojure_test.clj:34)
+expected: nil
+  actual: nil
+
+FAIL in (failing) (33_clojure_test.clj:36)
+expected: (:b table)
+  actual: nil
+
+FAIL in (failing) (33_clojure_test.clj:37)
+expected: (table :b)
+  actual: nil
+
+FAIL in (failing) (33_clojure_test.clj:39)
+expected: (and true nil)
+  actual: nil
+
+FAIL in (failing) (33_clojure_test.clj:40)
+expected: (when false 1)
+  actual: nil
+
+FAIL in (failing) (33_clojure_test.clj:41)
+expected: (empty? [1 2])
+  actual: (not (empty? [1 2]))
+
+FAIL in (failing) (33_clojure_test.clj:42)
+expected: (str/includes? "abc" "z")
+  actual: (not (str/includes? "abc" "z"))
+
+FAIL in (failing) (33_clojure_test.clj:43)
+expected: (clojure.string/blank? "x")
+  actual: (not (clojure.string/blank? "x"))
+
+FAIL in (failing) (33_clojure_test.clj:44)
+expected: (zero? (area (->Point 2 3)))
+  actual: (not (zero? 6))
+
+FAIL in (failing) (33_clojure_test.clj:45)
+expected: (nil? (area (->Point 2 3)))
+  actual: (not (nil? 6))
+
+FAIL in (failing) (33_clojure_test.clj:46)
+expected: (kind {})
+  actual: nil
+
+FAIL in (failing) (33_clojure_test.clj:47)
+in a set
+expected: (contains? #{:a} (keyword "b"))
+  actual: (not (contains? #{:a} :b))
+
+FAIL in (failing) (33_clojure_test.clj:48)
+expected: (some #{3} [1 2])
+  actual: (not (some #{3} [1 2]))
+
+FAIL in (failing) (33_clojure_test.clj:49)
+expected: (every? #{1} [1 -2])
+  actual: (not (every? #{1} [1 -2]))
+
+FAIL in (failing) (33_clojure_test.clj:50)
+expected: (let [x 1] (= x 2))
+  actual: false
+
+FAIL in (failing) (33_clojure_test.clj:51)
+expected: (Double/isNaN 1.0)
+  actual: false
+
+FAIL in (failing) (33_clojure_test.clj:52)
+expected: (.isEmpty "x")
+  actual: false
+
+FAIL in (failing) (33_clojure_test.clj:53)
+expected: (instance? String 1)
+  actual: java.lang.Long
+
+FAIL in (failing) (33_clojure_test.clj:54)
+a point
+expected: (instance? Point 1)
+  actual: java.lang.Long
+
+FAIL in (failing) (33_clojure_test.clj:55)
+expected: (thrown? ArithmeticException (/ 1 1))
+  actual: nil
+
+FAIL in (failing) (33_clojure_test.clj:56)
+expected: (thrown-with-msg? ArithmeticException #"x" (+ 1 1))
+  actual: nil
+
+FAIL in (failing) (33_clojure_test.clj:58)
+expected: (f -1)
+  actual: false
+
+FAIL in (failing) (33_clojure_test.clj:59)
+expected: (even? 2)
+  actual: (not (even? 2))
+
+FAIL in (failing) (33_clojure_test.clj:61)
+outer
+expected: (= 1 2)
+  actual: (not (= 1 2))
+
+FAIL in (failing) (33_clojure_test.clj:63)
+outer inner
+expected: (= [1 "two" :three \4 nil 5.0] [1 "two" :three \4 nil])
+  actual: (not (= [1 "two" :three \4 nil 5.0] [1 "two" :three \4 nil]))
+
+FAIL in (failing) (33_clojure_test.clj:64)
+expected: (= "a\nb" "a")
+  actual: (not (= "a\nb" "a"))
+
+Ran 1 tests containing 32 assertions.
+30 failures, 0 errors.
+=> {:test 1, :pass 2, :fail 30, :error 0, :type :summary}
+log [:once-in :each-in :inner-in :inner-out :each-out :once-out]
+
+Testing clj-test.program
+
+ERROR in (erring) (...)
+expected: (= 1 (/ 1 0))
+  actual: java.lang.ArithmeticException: Divide by zero
+
+ERROR in (erring) (...)
+message
+expected: (throw (ex-info "with data" {:a [1 "x"]} (IllegalStateException. "cause")))
+  actual: clojure.lang.ExceptionInfo: with data
+{:a [1 "x"]}
+Caused by: java.lang.IllegalStateException: cause
+
+ERROR in (erring) (...)
+expected: (thrown? ArithmeticException (throw (IllegalStateException. "other")))
+  actual: java.lang.IllegalStateException: other
+
+ERROR in (erring) (...)
+Uncaught exception, not in assertion.
+expected: nil
+  actual: java.lang.RuntimeException: outside
+
+Ran 1 tests containing 5 assertions.
+0 failures, 4 errors.
+=> {:test 1, :pass 1, :fail 0, :error 4, :type :summary}
+log [:once-in :each-in :inner-in :inner-out :each-out :once-out]
+
+Testing clj-test.program
+
+Ran 1 tests containing 1 assertions.
+0 failures, 0 errors.
+=> {:test 1, :pass 1, :fail 0, :error 0, :type :summary}
+log [:once-in :each-in :inner-in :inner-out :each-out :once-out]
+
+Testing clj-test.program
+
+Ran 1 tests containing 1 assertions.
+0 failures, 0 errors.
+=> {:test 1, :pass 1, :fail 0, :error 0, :type :summary}
+log [:once-in :each-in :inner-in :inner-out :each-out :once-out]
+
+Testing clj-test.program
+
+FAIL in (are-test) (33_clojure_test.clj:78)
+expected: (= 4 (* 2 3))
+  actual: (not (= 4 6))
+
+FAIL in (are-test) (33_clojure_test.clj:82)
+expected: (str/blank? "x")
+  actual: (not (str/blank? "x"))
+
+Ran 1 tests containing 6 assertions.
+2 failures, 0 errors.
+=> {:test 1, :pass 4, :fail 2, :error 0, :type :summary}
+log [:once-in :each-in :inner-in :inner-out :each-out :once-out]
+
+Testing clj-test.program
+
+FAIL in (threads) (33_clojure_test.clj:85)
+in a future
+expected: (= 1 2)
+  actual: (not (= 1 2))
+
+Ran 1 tests containing 3 assertions.
+1 failures, 0 errors.
+=> {:test 1, :pass 2, :fail 1, :error 0, :type :summary}
+log [:once-in :each-in :inner-in :inner-out :each-out :once-out]
+
+Testing clj-test.program
+
+FAIL in (own-assertions) (33_clojure_test.clj:105)
+far
+expected: (near? 1.0 1.5)
+  actual: (near 1.0 1.5)
+
+FAIL in (own-assertions) (33_clojure_test.clj:107)
+expected: (= 1 2)
+  actual: (not (= 1 2))
+
+Ran 1 tests containing 4 assertions.
+2 failures, 0 errors.
+=> {:test 1, :pass 2, :fail 2, :error 0, :type :summary}
+log [:once-in :each-in :inner-in :inner-out :each-out :once-out]
+
+Testing clj-test.program
+
+FAIL in (reported) (33_clojure_test.clj:109)
+expected: positive
+  actual: -1
+
+FAIL in (reported) (f.clj:3)
+mine
+expected: 1
+  actual: 2
+
+Ran 1 tests containing 3 assertions.
+2 failures, 0 errors.
+=> {:test 1, :pass 1, :fail 2, :error 0, :type :summary}
+log [:once-in :each-in :inner-in :inner-out :each-out :once-out]
+
+Testing clj-test.program
+
+FAIL in (composed passing) (33_clojure_test.clj:26)
+values
+expected: (= 1 2)
+  actual: (not (= 1 2))
+
+FAIL in (composed passing) (33_clojure_test.clj:26)
+values
+expected: nil
+  actual: nil
+
+Ran 3 tests containing 11 assertions.
+2 failures, 0 errors.
+=> {:test 3, :pass 9, :fail 2, :error 0, :type :summary}
+log [:once-in :each-in :inner-in [:returned 8 false true nil java.lang.IllegalArgumentException] :inner-out :each-out :once-out]
+
+Testing clj-test.program
+
+FAIL in (passing) (33_clojure_test.clj:26)
+values
+expected: (= 1 2)
+  actual: (not (= 1 2))
+
+FAIL in (passing) (33_clojure_test.clj:26)
+values
+expected: nil
+  actual: nil
+
+Ran 1 tests containing 10 assertions.
+2 failures, 0 errors.
+=> {:test 1, :pass 8, :fail 2, :error 0, :type :summary}
+[:once-in :each-in :inner-in [:begin-test-var with-meta-test] [:pass nil] [:end-test-var with-meta-test] :inner-out :each-out :each-in :inner-in [:begin-test-var private-test] [:pass nil] [:end-test-var private-test] :inner-out :each-out :once-out]
+{:name with-meta-test, :slow true, :level 3} clj-test.program true #'clj-test.program/passing true
+{:begin-test-ns 1, :begin-test-var 13, :end-test-ns 1, :end-test-var 13, :error 4, :fail 42, :pass 32, :test 13} false
+(are-test composed erring failing half own-assertions passing passing private-test private-test reported threads with-meta-test)
+(:begin-test-ns :begin-test-var :end-test-ns :end-test-var :error :fail :pass :summary) #{:actual :begin-test-ns :begin-test-var :end-test-ns :end-test-var :error :expected :fail :file :line :message :ns :pass :test :type :var}
+true false 
+[1 [2 :x]] :y

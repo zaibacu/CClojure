@@ -84,9 +84,7 @@
     (nil? v) "NIL"
     (true? v) "TRUE_V"
     (false? v) "FALSE_V"
-    (or (instance? Long v) (instance? Integer v) (instance? Short v) (instance? Byte v)
-        (and (or (instance? clojure.lang.BigInt v) (instance? java.math.BigInteger v))
-             (<= Long/MIN_VALUE v Long/MAX_VALUE)))
+    (or (instance? Long v) (instance? Integer v) (instance? Short v) (instance? Byte v))
     (let [n (long v)]
       (if (<= fix-min n fix-max)
         (str "FIX(" (c-int64 n) ")")
@@ -94,9 +92,13 @@
     (or (instance? Double v) (instance? Float v))
     (add-const! [:double (Double/doubleToLongBits (double v))] (str "rt_from_double(" (c-double (double v)) ")"))
     (ratio? v)
-    (add-const! [:ratio v] (str "rt_div(" (const-expr (numerator v)) ", " (const-expr (denominator v)) ")"))
-    (or (instance? clojure.lang.BigInt v) (instance? java.math.BigInteger v) (decimal? v))
-    (throw (ex-info (str "Unsupported number literal (out of 64-bit range or BigDecimal): " v) {}))
+    (add-const! [:ratio v] (str "rt_div(" (const-expr (num (bigint (numerator v)))) ", " (const-expr (num (bigint (denominator v)))) ")"))
+    (or (instance? clojure.lang.BigInt v) (instance? java.math.BigInteger v))
+    (add-const! [:big (class v) (str v)]
+                (str "rt_big_lit(\"" (str/replace (str v) "-" "") "\", 10, " (if (neg? v) "true" "false") ", "
+                     (if (instance? clojure.lang.BigInt v) "BIG_INT" "BIG_JAVA") ")"))
+    (decimal? v)
+    (add-const! [:decimal (str v)] (str "rt_dec_lit(\"" v "\")"))
     (string? v)
     (add-const! [:string v] (str "rt_str_perm(" (c-string v) ", " (byte-len v) ")"))
     (keyword? v)
@@ -112,6 +114,8 @@
     (instance? java.util.UUID v)
     (add-const! [:uuid v] (str "rt_uuid_new(" (c-int64 (.getMostSignificantBits ^java.util.UUID v)) ", "
                                (c-int64 (.getLeastSignificantBits ^java.util.UUID v)) ")"))
+    (instance? java.util.Date v)
+    (add-const! [:inst v] (str "rt_inst(" (const-expr (.getTime ^java.util.Date v)) ")"))
     (instance? java.util.regex.Pattern v)
     (add-const! [:regex (str v)] (str "rt_re_pattern(" (const-expr (str v)) ")"))
     (and (seq? v) (empty? v)) "EMPTY_V"
@@ -590,7 +594,7 @@
       (emit-body-sections out tops
                           (concat
                            (for [g globals]
-                             (str (if (or entry? (:private g)) "static " "") "V " (:cname g) " = NIL;"))
+                             (str (if (or entry? (and (:private g) (not (:shared g)))) "static " "") "V " (:cname g) " = NIL;"))
                            (map #(str (c-wrapper-proto %) ";") c-defs)
                            (map #(str "extern CallbackTable " (:base %) "__cb;") c-cb-defs)
                            (map #(str (c-invoker-proto %) ";") c-cb-defs)))
@@ -629,7 +633,7 @@
                 (line "#define " guard)
                 (line "#include \"cclj.h\"")
                 (line "")
-                (doseq [g globals :when (not (:private g))] (line "extern V " (:cname g) ";"))
+                (doseq [g globals :when (or (not (:private g)) (:shared g))] (line "extern V " (:cname g) ";"))
                 (doseq [d c-defs] (line (c-wrapper-proto d) ";  /* calls " (:c-name d) " */"))
                 (doseq [d c-cb-defs]
                   (line "extern CallbackTable " (:base d) "__cb;  /* callback type " (:name d) " */")

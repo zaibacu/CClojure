@@ -3,7 +3,8 @@
   iteration macros are implemented here; a whitelist of simple clojure.core
   macros is expanded with the host Clojure's own definitions."
   (:refer-clojure :exclude [destructure])
-  (:require [clojure.walk]))
+  (:require [cclojure.prims :as p]
+            [clojure.walk]))
 
 (defn- core-sym [s] (symbol "clojure.core" (name s)))
 (defn- cc [s] (core-sym s))
@@ -216,16 +217,17 @@
                              (str "Assert failed: " (pr-str x)))))))
 
 (def ^:private instance-preds
-  {"String" 'string? "CharSequence" 'string? "Long" 'integer? "Integer" 'integer?
+  {"String" 'string? "CharSequence" 'string? "Long" 'int? "Integer" 'int?
    "Number" 'number? "Double" 'double? "Float" 'double? "Character" 'char?
    "Boolean" 'boolean? "Keyword" 'keyword? "Symbol" 'symbol?
-   "IPersistentMap" 'map? "PersistentArrayMap" 'map? "PersistentHashMap" 'map? "Map" 'map?
-   "IPersistentVector" 'vector? "PersistentVector" 'vector?
-   "IPersistentSet" 'set? "Set" 'set? "PersistentHashSet" 'set?
+   "IPersistentMap" 'map?
+   "IPersistentVector" 'vector?
+   "IPersistentSet" 'set?
    "ISeq" 'seq? "IPersistentList" 'list? "Sequential" 'sequential?
+   "BigInt" 'bigint?* "BigInteger" 'biginteger?* "BigDecimal" 'decimal?
    "IFn" 'ifn? "Fn" 'fn? "Atom" 'atom? "Ratio" 'ratio?
-   "Collection" 'coll? "IPersistentCollection" 'coll?
-   "StringBuilder" 'string-builder?* "UUID" 'uuid?})
+   "IPersistentCollection" 'coll?
+   "StringBuilder" 'string-builder?* "UUID" 'uuid? "Date" 'date?*})
 
 (defn expand-instance? [[_ cls x]]
   (let [simple (last (clojure.string/split (name cls) #"\."))]
@@ -292,11 +294,26 @@
              "PersistentVector" "IPersistentSet" "APersistentSet" "PersistentHashSet" "IPersistentList"
              "PersistentList" "ISeq" "Sequential" "IPersistentCollection" "Seqable" "Associative"
              "ILookup" "IDeref" "IRef" "IPending" "Atom" "IRecord" "LazySeq" "Cons" "ExceptionInfo"
-             "BigInt"]
-        util ["Map" "List" "Collection" "Set"]]
+             "BigInt" "Counted" "Indexed" "Reversible" "Sorted" "MapEquivalence" "IObj" "IMeta" "IAtom"
+             "IAtom2" "IHashEq" "Agent" "Ref" "Volatile" "Delay" "PersistentQueue"
+             "PersistentTreeMap" "PersistentTreeSet" "IPersistentStack"]
+        math ["BigInteger" "BigDecimal"]
+        util ["Map" "List" "Collection" "Set" "UUID" "Date" "Comparator" "Iterator"]]
     (merge (into {} (for [c lang] [c (str "java.lang." c)]))
            (into {} (for [c clj] [c (str "clojure.lang." c)]))
+           (into {} (for [c math] [c (str "java.math." c)]))
            (into {} (for [c util] [c (str "java.util." c)])))))
+
+(defn class-full-name
+  "The full name, a string, of the JVM class symbol `t` names (String,
+  java.util.UUID), or nil."
+  [t]
+  (let [s (str t)]
+    (cond
+      (namespace t) nil
+      (class-keys s) (class-keys s)
+      (re-find #"^(java|javax|clojure\.lang)\.([a-z]+\.)*[A-Z][\w$]*$" s) s
+      (re-find #"^[A-Z]\w*(Exception|Error)$" s) (get p/exception-classes s (str "java.lang." s)))))
 
 (defn- class-key
   "What identifies type `t` in a protocol's table: 'nil, the full name of a
@@ -311,16 +328,91 @@
     ;; a type of the program (Point, geo/Point, geo.Point) or a JVM class
     :else (list 'clojure.core/class-key* t)))
 
-(def ^:private builtin-interfaces
-  "Interfaces a deftype or reify may implement, as built-in protocols of the
-  runtime (see rt_builtin_protocol)."
-  {"Object" 0 "java.lang.Object" 0 "IDeref" 1 "clojure.lang.IDeref" 1 "IFn" 2 "clojure.lang.IFn" 2})
+(def ^:private interfaces
+  "The Java interfaces a deftype, defrecord or reify may implement: their
+  methods (the runtime calls those it knows, see RT_IMETHODS in cclj.h,
+  and keeps the others unused) and the interfaces they extend."
+  '{java.lang.Object {:methods [toString equals hashCode]}
+    clojure.lang.IDeref {:methods [deref]}
+    clojure.lang.IBlockingDeref {:methods [deref]}
+    clojure.lang.IPending {:methods [isRealized]}
+    clojure.lang.IFn {:methods [invoke applyTo] :extends [java.lang.Runnable java.util.concurrent.Callable]}
+    clojure.lang.Fn {}
+    clojure.lang.ILookup {:methods [valAt]}
+    clojure.lang.Seqable {:methods [seq]}
+    clojure.lang.Counted {:methods [count]}
+    clojure.lang.IPersistentCollection {:methods [count cons empty equiv] :extends [clojure.lang.Seqable]}
+    clojure.lang.Associative {:methods [containsKey entryAt assoc]
+                              :extends [clojure.lang.IPersistentCollection clojure.lang.ILookup]}
+    clojure.lang.IPersistentMap {:methods [assocEx without]
+                                 :extends [clojure.lang.Associative java.lang.Iterable clojure.lang.Counted]}
+    clojure.lang.IPersistentSet {:methods [disjoin contains get]
+                                 :extends [clojure.lang.IPersistentCollection clojure.lang.Counted]}
+    clojure.lang.IPersistentStack {:methods [peek pop] :extends [clojure.lang.IPersistentCollection]}
+    clojure.lang.IPersistentList {:extends [clojure.lang.Sequential clojure.lang.IPersistentStack]}
+    clojure.lang.IPersistentVector {:methods [length assocN]
+                                    :extends [clojure.lang.Associative clojure.lang.Sequential
+                                              clojure.lang.IPersistentStack clojure.lang.Reversible
+                                              clojure.lang.Indexed]}
+    clojure.lang.ISeq {:methods [first next more] :extends [clojure.lang.IPersistentCollection]}
+    clojure.lang.Sequential {}
+    clojure.lang.MapEquivalence {}
+    clojure.lang.Indexed {:methods [nth] :extends [clojure.lang.Counted]}
+    clojure.lang.Reversible {:methods [rseq]}
+    clojure.lang.Sorted {:methods [comparator entryKey seq seqFrom]}
+    clojure.lang.IMeta {:methods [meta]}
+    clojure.lang.IObj {:methods [withMeta] :extends [clojure.lang.IMeta]}
+    clojure.lang.IHashEq {:methods [hasheq]}
+    clojure.lang.IAtom {:methods [swap reset compareAndSet]}
+    clojure.lang.IAtom2 {:methods [swapVals resetVals] :extends [clojure.lang.IAtom]}
+    clojure.lang.IRef {:methods [setValidator getValidator getWatches addWatch removeWatch]
+                       :extends [clojure.lang.IDeref]}
+    clojure.lang.IReduceInit {:methods [reduce]}
+    clojure.lang.IReduce {:methods [reduce] :extends [clojure.lang.IReduceInit]}
+    clojure.lang.IKVReduce {:methods [kvreduce]}
+    clojure.lang.IEditableCollection {:methods [asTransient]}
+    clojure.lang.IMapIterable {:methods [keyIterator valIterator]}
+    clojure.lang.Named {:methods [getName getNamespace]}
+    java.lang.Comparable {:methods [compareTo]}
+    java.lang.Runnable {:methods [run]}
+    java.util.concurrent.Callable {:methods [call]}
+    java.lang.AutoCloseable {:methods [close]}
+    java.io.Closeable {:extends [java.lang.AutoCloseable]}
+    java.lang.Iterable {:methods [iterator forEach spliterator]}
+    java.util.Iterator {:methods [hasNext next remove forEachRemaining]}
+    java.util.Collection {:methods [size isEmpty contains iterator toArray add remove containsAll addAll
+                                    removeAll retainAll clear stream parallelStream removeIf]
+                          :extends [java.lang.Iterable]}
+    java.util.Set {:extends [java.util.Collection]}
+    java.util.List {:methods [get set add remove indexOf lastIndexOf listIterator subList]
+                    :extends [java.util.Collection]}
+    java.util.Map {:methods [size isEmpty containsKey containsValue get put remove putAll clear keySet
+                             values entrySet getOrDefault forEach]}
+    java.util.RandomAccess {}
+    java.io.Serializable {}})
 
-(def ^:private builtin-methods ['toString 'deref 'invoke])
+(def interface-methods
+  "The names of the interfaces' methods: (.valAt x k) calls x's own."
+  (into '#{toString equals hashCode} (mapcat :methods (vals interfaces))))
 
-(defn- interface? [sym]
-  (or (contains? builtin-interfaces (name sym)) (contains? class-keys (name sym))
-      (re-find #"\." (name sym))))
+(defn- interface-name
+  "The full name of the interface `sym` names (ILookup, clojure.lang.ILookup,
+  Comparable), or nil for a protocol."
+  [sym]
+  (let [s (name sym)]
+    (cond
+      (namespace sym) nil
+      (contains? interfaces sym) sym
+      :else (some #(let [full (symbol (str % "." s))] (when (contains? interfaces full) full))
+                  ["java.lang" "clojure.lang" "java.util" "java.io" "java.util.concurrent"]))))
+
+(defn- interface-closure
+  "The interfaces `names` and those they extend."
+  [names]
+  (loop [todo (vec names) seen #{}]
+    (if-let [[n & more] (seq todo)]
+      (if (seen n) (recur (vec more) seen) (recur (into (vec more) (:extends (interfaces n))) (conj seen n)))
+      seen)))
 
 (defn- impl-groups
   "Splits a body of protocol and interface names, each followed by method
@@ -347,32 +439,43 @@
                         arity (if (vector? (first tail)) [tail] tail)]
                     (wrap (first arity) (rest arity))))])))
 
-(defn- protocol-target
-  "The protocol to extend for `p` (with `methods`) in a deftype/reify body."
-  [p methods]
-  (if-let [i (builtin-interfaces (name p))]
-    (do (doseq [[m] methods :when (not= m (builtin-methods i))]
-          (throw (ex-info (str "Method " m " of " p " is not supported (only "
-                               (builtin-methods i) ")")
-                          {})))
-        (list (cc 'builtin-protocol*) i))
-    (if (interface? p)
-      (throw (ex-info (str "Interface " p " is not supported: a type can implement protocols, "
-                           "Object (toString), IDeref (deref) and IFn (invoke)")
-                      {}))
-      p)))
+(defn- split-impls
+  "[[protocol methods] ...] and [interfaces methods] of a type's body: the
+  methods of all its interfaces together, as on the JVM, where a method
+  belongs to the type."
+  [body]
+  (let [groups (impl-groups body)
+        ifaces (for [[p ms] groups :let [full (interface-name p)] :when full] [p full ms])
+        _ (doseq [[p] groups
+                  :when (and (not (interface-name p)) (re-find #"\." (name p)) (not (namespace p)))]
+            (throw (ex-info (str "Interface " p " is not supported (see the interfaces in cclojure.macros)") {})))
+        all (interface-closure (map second ifaces))
+        allowed (into '#{toString equals hashCode} (mapcat #(:methods (interfaces %)) all))]
+    (doseq [[p _ ms] ifaces [m] ms :when (not (allowed m))]
+      (throw (ex-info (str "Method " m " is not in interface " p " (nor in what it extends)") {})))
+    [(for [[p ms] groups :when (not (interface-name p))] [p ms])
+     (sort all)
+     (vec (mapcat #(nth % 2) ifaces))]))
+
+(defn- mentions? [form sym]
+  (some #(= sym %) (tree-seq coll? seq form)))
 
 (defn- field-arity
   "A method arity whose body sees the fields of `this` (its first parameter)
-  as locals."
-  [fields]
+  as locals: those it mentions, and its parameters don't shadow."
+  [fields record?]
   (fn [params body]
     (when (empty? params)
       (throw (ex-info "A method needs a first parameter (the object itself)" {})))
-    (let [t (gensym "this__")]
+    (let [t (gensym "this__")
+          used (keep-indexed (fn [i f] (when (and (mentions? body f) (not (mentions? params f))) [i f])) fields)]
       (list (into [t] (rest params))
             (list* (cc 'let)
-                   (vec (concat (mapcat (fn [f] [f (list (cc 'field*) t (keyword (name f)))]) fields)
+                   (vec (concat (mapcat (fn [[i f]]
+                                          [f (if record?
+                                               (list (cc 'field*) t (keyword (name f)))
+                                               (list (cc 'field-at*) t i))])
+                                        used)
                                 [(first params) t]))
                    body)))))
 
@@ -386,7 +489,9 @@
 (defn- expand-type [kind [_ tname fields & body]]
   (check-fields fields)
   (let [body (drop-while #(or (keyword? %) (map? %)) body)  ; options
-        record? (= kind :record)]
+        record? (= kind :record)
+        [protocols ifaces imethods] (split-impls body)
+        wrap (field-arity fields record?)]
     (list* 'do
            (list 'def tname (list (cc 'make-type*) (list 'clojure.core/qualified-sym* tname)
                                   (mapv #(keyword (name %)) fields) (if record? 0 1)))
@@ -395,22 +500,33 @@
             (when record?
               (let [m (gensym "m__")]
                 [(list (cc 'defn) (symbol (str "map->" tname)) [m] (list (cc 'map->record*) tname m))]))
-            (for [[p methods] (impl-groups body)]
-              (list (cc 'extend*) tname (protocol-target p methods) (method-fns methods (field-arity fields))))
+            (when (seq ifaces)
+              [(list (cc 'implement*) tname (list 'quote (vec ifaces)) (method-fns imethods wrap))])
+            (for [[p methods] protocols]
+              (list (cc 'extend*) tname p (method-fns methods wrap)))
             [tname]))))
 
 (defn expand-defrecord [form] (expand-type :record form))
 (defn expand-deftype [form] (expand-type :deftype form))
 
 (defn expand-reify
-  "A new type for each reify form; its methods are closures, so they are
-  kept in the instance."
-  [[_ & body]]
-  (let [body (drop-while map? body)]
+  "A type for each reify form, made the first time it runs; the methods are
+  closures, so they are kept in the instance. Metadata on the form, but for
+  the reader's own, is the value's, as in Clojure."
+  [[_ & body :as form]]
+  (let [body (drop-while map? body)
+        [protocols ifaces imethods] (split-impls body)
+        form-meta (not-empty (dissoc (meta form) :line :column :end-line :end-column :file))
+        [ifaces imethods] (if (and form-meta (not-any? (comp '#{meta} first) imethods))
+                            [(into (vec ifaces) '[clojure.lang.IObj clojure.lang.IMeta])
+                             (conj (vec imethods) (list 'meta [(gensym "this__")] form-meta))]
+                            [ifaces imethods])
+        plain (fn [params body] (list* params body))]
     (list (cc 'reify*)
-          (list (cc 'make-type*) (list 'clojure.core/qualified-sym* (gensym "reify__")) [] 2)
-          (into {} (for [[p methods] (impl-groups body)]
-                     [(protocol-target p methods) (method-fns methods (fn [params body] (list* params body)))])))))
+          (list (cc 'reify-type*) (list 'clojure.core/qualified-sym* (gensym "reify__"))
+                (list 'quote (vec ifaces)))
+          (into {} (for [[p methods] protocols] [p (method-fns methods plain)]))
+          (method-fns imethods plain))))
 
 (defn expand-extend-type [[_ t & body]]
   (list* 'do
@@ -448,6 +564,14 @@
                 (list* (cc 'hash-map) (mapcat (fn [n [s _]] [(list 'clojure.core/var-key* s) n]) news pairs)))
           (list 'try (list* 'do body)
                 (list 'finally (list (cc 'pop-thread-bindings)))))))
+
+(defn expand-with-precision
+  "(with-precision 10 :rounding FLOOR body...)"
+  [[_ precision & exprs]]
+  (let [rounding? (= :rounding (first exprs))
+        mode (if rounding? (second exprs) 'HALF_UP)]
+    (list* (cc 'binding) [(cc '*math-context*) [precision (list 'quote mode)]]
+           (if rounding? (nnext exprs) exprs))))
 
 (defn expand-with-redefs
   "Sets the roots of the vars, for all threads, and restores them."
@@ -507,6 +631,7 @@
                       (list 'try (list* 'do body) (list 'finally (list 'monitor-exit l))))))
    'binding expand-binding
    'with-redefs expand-with-redefs
+   'with-precision expand-with-precision
    'alter-var-root (fn [[_ v f & args]]
                      (let [sym (var-sym v)]
                        ;; the root, even while this thread has a binding

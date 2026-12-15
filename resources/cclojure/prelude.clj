@@ -482,6 +482,9 @@
                         (mapcat walk (children node))))))]
     (walk root)))
 
+(defn file-seq [dir]
+  ((fn walk [f] (lazy-seq (cons f (mapcat walk (list-files* f))))) dir))
+
 (defn flatten [x]
   (filter (complement sequential?) (rest (tree-seq sequential? seq x))))
 
@@ -631,9 +634,8 @@
 
 ;; ------------------------------------------------- metadata / transients
 
-(defn meta [x] nil)
-(defn with-meta [x m] x)
-(defn vary-meta [x f & args] x)
+;; meta / with-meta are prims: only deftypes implementing IMeta / IObj keep it
+(defn vary-meta [x f & args] (with-meta x (apply f (meta x) args)))
 (defn transient [coll] coll)
 (defn persistent! [coll] coll)
 (defn conj! ([coll] coll) ([coll x] (conj coll x)))
@@ -663,7 +665,27 @@
   (swap! (get @multi-tables multi) assoc dispatch-val f)
   multi)
 
+;; The printer (str.c) looks here for the methods a program adds, and prints
+;; what has none itself.
+(def print-method
+  (let [methods (atom {})
+        f (fn [x w] (print-method* x w))]
+    (swap! multi-tables assoc f methods)
+    (print-table* methods)
+    f))
+;; for code that adds methods to it: *print-dup* is ignored
+(def print-dup (make-multi 'print-dup (fn [x w] (class x)) :default))
+
+(defn multi?* [f] (contains? @multi-tables f))
 (defn methods [multi] @(get @multi-tables multi))
+
+(defn get-method
+  "The method multi has for dispatch-val, else its default's, or nil."
+  [multi dispatch-val]
+  (let [ms (methods multi)]
+    (or (get ms dispatch-val) (get ms :default)
+        ;; the printer's own
+        (when (= multi print-method) (fn [x w] (print-builtin* x w))))))
 
 (defn remove-method [multi dispatch-val]
   (swap! (get @multi-tables multi) dissoc dispatch-val)
@@ -778,12 +800,43 @@
 (defn method-pattern* [x] (if (matcher?* x) (matcher-pattern* x) (str x)))
 (defn method-replace-all* [s re repl] (re-replace-all* (re-pattern re) s repl))
 (defn method-replace-first* [s re repl] (re-replace-first* (re-pattern re) s repl))
+;; String.indexOf takes a string or a character (or its code), List.indexOf
+;; an element; -1 for none
+(defn- needle* [x] (if (integer? x) (char x) x))
+(defn method-index-of*
+  ([x y] (if (string? x)
+           (or (clojure.string/index-of x (needle* y)) -1)
+           (loop [i 0 s (seq x)]
+             (cond (nil? s) -1 (= y (first s)) i :else (recur (inc i) (next s))))))
+  ([x y from] (or (clojure.string/index-of x (needle* y) from) -1)))
+(defn method-last-index-of*
+  ([x y] (if (string? x)
+           (or (clojure.string/last-index-of x (needle* y)) -1)
+           (loop [i 0 s (seq x) found -1]
+             (if s (recur (inc i) (next s) (if (= y (first s)) i found)) found))))
+  ([x y from] (if (neg? from)
+                -1
+                (method-last-index-of* (subs x 0 (min (count x) (+ from (count (str (needle* y)))))) y))))
 (defn method-start*
   ([x] (if (matcher?* x) (matcher-start* x) (thread-start* x)))
   ([m g] (matcher-start* m g)))
 (defn method-reset*
   ([m] (matcher-reset* m))
   ([x v] (if (matcher?* x) (matcher-reset* x v) (reset! x v))))
+
+(defn random-sample
+  ([prob] (filter (fn [_] (< (rand) prob))))
+  ([prob coll] (filter (fn [_] (< (rand) prob)) coll)))
+
+;; instance? of a class that is a value: what (class x) gives
+(defn instance-of-value* [c x]
+  (cond (symbol? c) (class-instance?* c x)
+        (nil? c) (throw (NullPointerException.))
+        :else (instance-of* c x)))
+
+;; a namespace is its name, at run time
+(defn the-ns [x] (if (symbol? x) x (throw (IllegalArgumentException. (str "No namespace: " x " found")))))
+(defn ns-name [ns] (the-ns ns))
 
 ;; clojure.set
 (defn clojure.set/union
@@ -903,3 +956,307 @@
                  (if (nil? x) "nil" (type x)))))))
 
 (defn infinite? [num] (let [d (double num)] (or (== d ##Inf) (== d ##-Inf))))
+
+;; ------------------------------------------------------------ small ones
+
+(defn bit-set [x n] (bit-or x (bit-shift-left 1 n)))
+(defn bit-clear [x n] (bit-and x (bit-not (bit-shift-left 1 n))))
+(defn bit-flip [x n] (bit-xor x (bit-shift-left 1 n)))
+(defn bit-and-not [x y] (bit-and x (bit-not y)))
+(defn vector-of [t & xs] (vec xs))   ; no primitive vectors: a plain one
+(defn clojure-version [] "1.12.0")
+;; printing never truncates; bound by programs that ask it not to
+(def ^:dynamic *print-length* nil)
+(def ^:dynamic *print-level* nil)
+(def ^:dynamic *print-meta* false)
+(def ^:dynamic *print-namespace-maps* false)
+(def ^:dynamic *print-dup* false)
+(def ^:dynamic *print-readably* true)
+
+;; what with-precision binds: [precision rounding-mode]
+(def ^:dynamic *math-context* nil)
+
+;; ----------------------------------------------------- java.util.Date
+
+;; what #inst reads as: a host object holding its milliseconds
+(register-host-class!* "java.util.Date"
+                       {:str inst-str* :print inst-pr* :inst-ms host-payload* :compare
+                        (fn [a b] (compare (host-payload* a) (host-payload* b)))})
+(defn date?* [x] (= "java.util.Date" (host-class* x)))
+
+;; --------------------------------------------------------- clojure.edn
+
+(deftype TaggedLiteral [tag form]
+  clojure.lang.ILookup
+  (valAt [_ k] (case k :tag tag :form form nil))
+  (valAt [_ k nf] (case k :tag tag :form form nf))
+  Object
+  (equals [_ o] (and (instance? TaggedLiteral o) (= tag (:tag o)) (= form (:form o))))
+  (hashCode [_] (+ (* 31 (hash tag)) (hash form))))
+(defn tagged-literal [tag form] (TaggedLiteral. tag form))
+(defn tagged-literal? [x] (instance? TaggedLiteral x))
+
+(defn clojure.edn/read-string
+  "The first form of string s as data. opts: :eof, what to return at the end
+  of s (without it, an error), :readers, {tag fn}, and :default, a function
+  of the tag and the form for other tags."
+  ([s] (clojure.edn/read-string {:eof nil} s))
+  ([opts s] (when s (edn-read-string* opts s))))
+
+(defn clojure.edn/read
+  "The next form of a PushbackReader; opts as for read-string."
+  ([stream] (clojure.edn/read {} stream))
+  ([opts stream] (edn-read* opts stream)))
+
+;; ---------------------------------------------------- sorted collections
+;;
+;; A persistent AVL tree: a node is [key val left right height]. Sorted maps
+;; and sets are deftypes over it, implementing the interfaces of
+;; clojure.lang.PersistentTreeMap / PersistentTreeSet.
+
+(defn- fn->comparator
+  "A comparator of fn f: an int as it is, a boolean (as `<`) by asking both
+  ways, as on the JVM."
+  [f]
+  (fn [a b]
+    (let [r (f a b)]
+      (cond (true? r) -1
+            (or (false? r) (nil? r)) (if (f b a) 1 0)
+            :else r))))
+
+(defn- tree-balance [k v l r]
+  (let [hl (tn-h* l) hr (tn-h* r)]
+    (cond
+      (> hl (inc hr))
+      (let [ll (tn-l* l) lr (tn-r* l)]
+        (if (>= (tn-h* ll) (tn-h* lr))
+          (tnode* (tn-k* l) (tn-v* l) ll (tnode* k v lr r))
+          (tnode* (tn-k* lr) (tn-v* lr)
+                  (tnode* (tn-k* l) (tn-v* l) ll (tn-l* lr))
+                  (tnode* k v (tn-r* lr) r))))
+      (> hr (inc hl))
+      (let [rl (tn-l* r) rr (tn-r* r)]
+        (if (>= (tn-h* rr) (tn-h* rl))
+          (tnode* (tn-k* r) (tn-v* r) (tnode* k v l rl) rr)
+          (tnode* (tn-k* rl) (tn-v* rl)
+                  (tnode* k v l (tn-l* rl))
+                  (tnode* (tn-k* r) (tn-v* r) (tn-r* rl) rr))))
+      :else (tnode* k v l r))))
+
+(defn- tree-find
+  "The node of key k, or nil."
+  [cmp n k]
+  (loop [n n]
+    (when n
+      (let [c (cmp k (tn-k* n))]
+        (cond (neg? c) (recur (tn-l* n))
+              (pos? c) (recur (tn-r* n))
+              :else n)))))
+
+(defn- tree-add
+  "n with k mapped to v; sets volatile `added` when k is new. n itself when
+  k already maps to v."
+  [cmp n k v added]
+  (if (nil? n)
+    (do (vreset! added true) (tnode* k v nil nil))
+    (let [c (cmp k (tn-k* n))]
+      (cond (neg? c) (tree-balance (tn-k* n) (tn-v* n) (tree-add cmp (tn-l* n) k v added) (tn-r* n))
+            (pos? c) (tree-balance (tn-k* n) (tn-v* n) (tn-l* n) (tree-add cmp (tn-r* n) k v added))
+            (identical? v (tn-v* n)) n
+            :else (tnode* (tn-k* n) v (tn-l* n) (tn-r* n))))))
+
+(defn- tree-min [n] (loop [n n] (if-let [l (tn-l* n)] (recur l) n)))
+
+(defn- tree-del-min [n]
+  (if-let [l (tn-l* n)]
+    (tree-balance (tn-k* n) (tn-v* n) (tree-del-min l) (tn-r* n))
+    (tn-r* n)))
+
+(defn- tree-del [cmp n k]
+  (when n
+    (let [c (cmp k (tn-k* n))]
+      (cond (neg? c) (tree-balance (tn-k* n) (tn-v* n) (tree-del cmp (tn-l* n) k) (tn-r* n))
+            (pos? c) (tree-balance (tn-k* n) (tn-v* n) (tn-l* n) (tree-del cmp (tn-r* n) k))
+            :else (let [l (tn-l* n) r (tn-r* n)]
+                    (cond (nil? l) r
+                          (nil? r) l
+                          :else (let [m (tree-min r)]
+                                  (tree-balance (tn-k* m) (tn-v* m) l (tree-del-min r)))))))))
+
+(defn- tree-push
+  "stack with n and its nodes towards the smallest (asc?) or largest key"
+  [stack n asc?]
+  (loop [s stack n n]
+    (if n (recur (cons n s) (if asc? (tn-l* n) (tn-r* n))) s)))
+
+(defn- tree-items [stack asc? f]
+  (lazy-seq
+   (when stack
+     (let [n (first stack)]
+       (cons (f n) (tree-items (tree-push (next stack) (if asc? (tn-r* n) (tn-l* n)) asc?) asc? f))))))
+
+(defn- tree-seq*
+  "The items (f node) in order, or nil."
+  [n asc? f]
+  (when n (tree-items (tree-push nil n asc?) asc? f)))
+
+(defn- tree-seq-from
+  "The items from key k on (asc?: k and greater, else k and smaller), or nil."
+  [cmp n k asc? f]
+  (let [stack (loop [stack nil n n]
+                (if (nil? n)
+                  stack
+                  (let [c (cmp k (tn-k* n))]
+                    (cond (zero? c) (cons n stack)
+                          asc? (if (neg? c) (recur (cons n stack) (tn-l* n)) (recur stack (tn-r* n)))
+                          :else (if (pos? c) (recur (cons n stack) (tn-r* n)) (recur stack (tn-l* n)))))))]
+    (when stack (tree-items stack asc? f))))
+
+(defn- tree-entry [n] (map-entry (tn-k* n) (tn-v* n)))
+(defn- tree-key [n] (tn-k* n))
+
+(defn- tree-reduce
+  "(f acc item) over the items (g node) in order; may return a reduced"
+  [n f acc g]
+  (if (nil? n)
+    acc
+    (let [acc (tree-reduce (tn-l* n) f acc g)]
+      (if (reduced? acc)
+        acc
+        (let [acc (f acc (g n))]
+          (if (reduced? acc) acc (tree-reduce (tn-r* n) f acc g)))))))
+
+(defn- tree-kvreduce [n f acc]
+  (if (nil? n)
+    acc
+    (let [acc (tree-kvreduce (tn-l* n) f acc)]
+      (if (reduced? acc)
+        acc
+        (let [acc (f acc (tn-k* n) (tn-v* n))]
+          (if (reduced? acc) acc (tree-kvreduce (tn-r* n) f acc)))))))
+
+(defn- unreduced* [x] (if (reduced? x) @x x))
+
+(deftype PersistentTreeMap [tree cnt cmp]
+  java.util.Map
+  clojure.lang.IObj
+  clojure.lang.IPersistentMap
+  (valAt [_ k] (when-let [n (tree-find cmp tree k)] (tn-v* n)))
+  (valAt [_ k nf] (if-let [n (tree-find cmp tree k)] (tn-v* n) nf))
+  (count [_] cnt)
+  (seq [_] (tree-seq* tree true tree-entry))
+  (cons [this x]
+    (if (vector? x)
+      (assoc this (nth x 0) (nth x 1))
+      (reduce (fn [m e] (assoc m (key e) (val e))) this x)))
+  (empty [_] (PersistentTreeMap. nil 0 cmp))
+  (containsKey [_ k] (some? (tree-find cmp tree k)))
+  (entryAt [_ k] (when-let [n (tree-find cmp tree k)] (tree-entry n)))
+  (assoc [this k v]
+    (let [added (volatile! false)
+          t (tree-add cmp tree k v added)]
+      (if (identical? t tree) this (PersistentTreeMap. t (if @added (inc cnt) cnt) cmp))))
+  (assocEx [this k v]
+    (if (tree-find cmp tree k)
+      (throw (IllegalArgumentException. "Key already present"))
+      (assoc this k v)))
+  (without [this k]
+    (if (tree-find cmp tree k) (PersistentTreeMap. (tree-del cmp tree k) (dec cnt) cmp) this))
+  clojure.lang.MapEquivalence
+  clojure.lang.IReduceInit
+  (reduce [_ f init] (unreduced* (tree-reduce tree f init tree-entry)))
+  clojure.lang.IKVReduce
+  (kvreduce [_ f init] (unreduced* (tree-kvreduce tree f init)))
+  clojure.lang.IHashEq
+  (hasheq [this] (coll-hash* this))
+  clojure.lang.Sorted
+  (comparator [_] cmp)
+  (entryKey [_ e] (nth e 0))
+  (seq [_ asc?] (tree-seq* tree asc? tree-entry))
+  (seqFrom [_ k asc?] (tree-seq-from cmp tree k asc? tree-entry))
+  clojure.lang.Reversible
+  (rseq [_] (tree-seq* tree false tree-entry))
+  clojure.lang.IFn
+  (invoke [_ k] (when-let [n (tree-find cmp tree k)] (tn-v* n)))
+  (invoke [_ k nf] (if-let [n (tree-find cmp tree k)] (tn-v* n) nf)))
+
+(deftype PersistentTreeSet [tree cnt cmp]
+  clojure.lang.IObj
+  clojure.lang.IPersistentSet
+  (disjoin [this k]
+    (if (tree-find cmp tree k) (PersistentTreeSet. (tree-del cmp tree k) (dec cnt) cmp) this))
+  (contains [_ k] (some? (tree-find cmp tree k)))
+  (get [_ k] (when-let [n (tree-find cmp tree k)] (tn-k* n)))
+  (count [_] cnt)
+  (seq [_] (tree-seq* tree true tree-key))
+  (cons [this k]
+    (let [added (volatile! false)
+          t (tree-add cmp tree k k added)]
+      (if @added (PersistentTreeSet. t (inc cnt) cmp) this)))
+  (empty [_] (PersistentTreeSet. nil 0 cmp))
+  java.util.Set
+  clojure.lang.IReduceInit
+  (reduce [_ f init] (unreduced* (tree-reduce tree f init tree-key)))
+  clojure.lang.IHashEq
+  (hasheq [this] (coll-hash* this))
+  clojure.lang.Sorted
+  (comparator [_] cmp)
+  (entryKey [_ e] e)
+  (seq [_ asc?] (tree-seq* tree asc? tree-key))
+  (seqFrom [_ k asc?] (tree-seq-from cmp tree k asc? tree-key))
+  clojure.lang.Reversible
+  (rseq [_] (tree-seq* tree false tree-key))
+  clojure.lang.IFn
+  (invoke [_ k] (when-let [n (tree-find cmp tree k)] (tn-k* n)))
+  (invoke [_ k nf] (if-let [n (tree-find cmp tree k)] (tn-k* n) nf)))
+
+(defn- tree-map-of [m kvs]
+  (loop [m m s (seq kvs)]
+    (if s
+      (if (next s)
+        (recur (assoc m (first s) (second s)) (nnext s))
+        (throw (IllegalArgumentException. (str "No value supplied for key: " (first s)))))
+      m)))
+
+(defn sorted-map [& kvs] (tree-map-of (PersistentTreeMap. nil 0 compare) kvs))
+(defn sorted-map-by [comparator & kvs] (tree-map-of (PersistentTreeMap. nil 0 (fn->comparator comparator)) kvs))
+(defn sorted-set [& ks] (reduce conj (PersistentTreeSet. nil 0 compare) ks))
+(defn sorted-set-by [comparator & ks] (reduce conj (PersistentTreeSet. nil 0 (fn->comparator comparator)) ks))
+
+(defn- mk-bound-fn [sc test key]
+  (let [cmp (sorted-comparator* sc)]
+    (fn [e] (test (cmp (sorted-entry-key* sc e) key) 0))))
+
+(defn subseq
+  "The entries of sorted collection sc with keys passing test (<, <=, >,
+  >=) against key, ascending."
+  ([sc test key]
+   (let [include (mk-bound-fn sc test key)]
+     (if (test 1 0)                     ; > or >=
+       (when-let [[e :as s] (sorted-seq-from* sc key true)]
+         (if (include e) s (next s)))
+       (take-while include (sorted-seq* sc true)))))
+  ([sc start-test start-key end-test end-key]
+   (when-let [[e :as s] (sorted-seq-from* sc start-key true)]
+     (take-while (mk-bound-fn sc end-test end-key)
+                 (if ((mk-bound-fn sc start-test start-key) e) s (next s))))))
+
+(defn rsubseq
+  "As subseq, descending."
+  ([sc test key]
+   (let [include (mk-bound-fn sc test key)]
+     (if (test -1 0)                    ; < or <=
+       (when-let [[e :as s] (sorted-seq-from* sc key false)]
+         (if (include e) s (next s)))
+       (take-while include (sorted-seq* sc false)))))
+  ([sc start-test start-key end-test end-key]
+   (when-let [[e :as s] (sorted-seq-from* sc end-key false)]
+     (take-while (mk-bound-fn sc start-test start-key)
+                 (if ((mk-bound-fn sc end-test end-key) e) s (next s))))))
+
+(defn iterator-seq
+  "The elements a java.util.Iterator (a deftype or reify) still has, as a
+  lazy seq, or nil."
+  [iter]
+  (when (.hasNext iter)
+    (cons (.next iter) (lazy-seq (iterator-seq iter)))))

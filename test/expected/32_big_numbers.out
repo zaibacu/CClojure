@@ -1,0 +1,502 @@
+1N => 1N
+-5N => -5N
+12345678901234567890N => 12345678901234567890N
+-12345678901234567890N => -12345678901234567890N
+1N => 1N
+4722366482869645213695N => 4722366482869645213695N
+1M => 1M
+-1.50M => -1.50M
+1.5E+3M => 1.5E+3M
+1E-10M => 1E-10M
+0.000001M => 0.000001M
+1E-7M => 1E-7M
+1E+5M => 1E+5M
+0.00M => 0.00M
+0E+10M => 0E+10M
+(str 1N) => "1"
+(str 1.5M) => "1.5"
+(str [1N 1.5M]) => "[1N 1.5M]"
+(class 1N) => clojure.lang.BigInt
+(class 1.5M) => java.math.BigDecimal
+(class (biginteger 5)) => java.math.BigInteger
+(biginteger 5) => 5
+(class 9223372036854775808N) => clojure.lang.BigInt
+(with-out-str (println 1N 2.50M (biginteger 3))) => "1N 2.50M 3\n"
+(hash-map 1N 2M) => {1N 2M}
+(quote (1N 2M)) => (1N 2M)
+#{1N} => #{1N}
+{:a 1.0M} => {:a 1.0M}
+3 3 [6 Long 0 Long 9 Long]
+   [[1 "Long"] [1 "Long"] [0 "Long"] [0 "Long"] [3 "Long"] [3 "Long"]]
+   [true true false true false true 0]
+3 3N [6N BigInt 0N BigInt 9N BigInt]
+   [[1N "BigInt"] [1N "BigInt"] [0N "BigInt"] [0N "BigInt"] [3N "BigInt"] [3N "BigInt"]]
+   [true true false true false true 0]
+3 3 [6N BigInt 0N BigInt 9N BigInt]
+   [[1N "BigInt"] [1N "BigInt"] [0N "BigInt"] [0N "BigInt"] [3 "BigInteger"] [3 "BigInteger"]]
+   [true true false true false true 0]
+3 7/2 [13/2 Ratio -1/2 Ratio 21/2 Ratio]
+   [[6/7 "Ratio"] [0N "BigInt"] [3N "BigInt"] [3N "BigInt"] [7/2 "Ratio"] [3 "Long"]]
+   [false false true true false false -1]
+3 3.5M [6.5M BigDecimal -0.5M BigDecimal 10.5M BigDecimal]
+   [ArithmeticException: Non-terminating decimal expansion; no exact representable decimal result. [0E+1M "BigDecimal"] [3M "BigDecimal"] [3M "BigDecimal"] [3.5M "BigDecimal"] [3 "Long"]]
+   [false false true true false false -1]
+3 2.5 [5.5 Double 0.5 Double 7.5 Double]
+   [[1.2 "Double"] [1.0 "Double"] [0.5 "Double"] [0.5 "Double"] [3 "Long"] [2.5 "Double"]]
+   [false false false false true true 1]
+3N 3 [6N BigInt 0N BigInt 9N BigInt]
+   [[1N "BigInt"] [1N "BigInt"] [0N "BigInt"] [0N "BigInt"] [3 "Long"] [3 "Long"]]
+   [true true false true false true 0]
+3N 3N [6N BigInt 0N BigInt 9N BigInt]
+   [[1N "BigInt"] [1N "BigInt"] [0N "BigInt"] [0N "BigInt"] [3N "BigInt"] [3N "BigInt"]]
+   [true true false true false true 0]
+3N 3 [6N BigInt 0N BigInt 9N BigInt]
+   [[1N "BigInt"] [1N "BigInt"] [0N "BigInt"] [0N "BigInt"] [3 "BigInteger"] [3 "BigInteger"]]
+   [true true false true false true 0]
+3N 7/2 [13/2 Ratio -1/2 Ratio 21/2 Ratio]
+   [[6/7 "Ratio"] [0N "BigInt"] [3N "BigInt"] [3N "BigInt"] [7/2 "Ratio"] [3N "BigInt"]]
+   [false false true true false false -1]
+3N 3.5M [6.5M BigDecimal -0.5M BigDecimal 10.5M BigDecimal]
+   [ArithmeticException: Non-terminating decimal expansion; no exact representable decimal result. [0E+1M "BigDecimal"] [3M "BigDecimal"] [3M "BigDecimal"] [3.5M "BigDecimal"] [3N "BigInt"]]
+   [false false true true false false -1]
+3N 2.5 [5.5 Double 0.5 Double 7.5 Double]
+   [[1.2 "Double"] [1.0 "Double"] [0.5 "Double"] [0.5 "Double"] [3N "BigInt"] [2.5 "Double"]]
+   [false false false false true true 1]
+3 3 [6N BigInt 0N BigInt 9N BigInt]
+   [[1N "BigInt"] [1N "BigInt"] [0N "BigInt"] [0N "BigInt"] [3 "Long"] [3 "Long"]]
+   [true true false true false true 0]
+3 3N [6N BigInt 0N BigInt 9N BigInt]
+   [[1N "BigInt"] [1N "BigInt"] [0N "BigInt"] [0N "BigInt"] [3N "BigInt"] [3N "BigInt"]]
+   [true true false true false true 0]
+3 3 [6N BigInt 0N BigInt 9N BigInt]
+   [[1N "BigInt"] [1N "BigInt"] [0N "BigInt"] [0N "BigInt"] [3 "BigInteger"] [3 "BigInteger"]]
+   [true true false true false true 0]
+3 7/2 [13/2 Ratio -1/2 Ratio 21/2 Ratio]
+   [[6/7 "Ratio"] [0N "BigInt"] [3N "BigInt"] [3N "BigInt"] [7/2 "Ratio"] [3 "BigInteger"]]
+   [false false true true false false -1]
+3 3.5M [6.5M BigDecimal -0.5M BigDecimal 10.5M BigDecimal]
+   [ArithmeticException: Non-terminating decimal expansion; no exact representable decimal result. [0E+1M "BigDecimal"] [3M "BigDecimal"] [3M "BigDecimal"] [3.5M "BigDecimal"] [3 "BigInteger"]]
+   [false false true true false false -1]
+3 2.5 [5.5 Double 0.5 Double 7.5 Double]
+   [[1.2 "Double"] [1.0 "Double"] [0.5 "Double"] [0.5 "Double"] [3 "BigInteger"] [2.5 "Double"]]
+   [false false false false true true 1]
+7/2 3 [13/2 Ratio 1/2 Ratio 21/2 Ratio]
+   [[7/6 "Ratio"] [1N "BigInt"] [1/2 "Ratio"] [1/2 "Ratio"] [7/2 "Ratio"] [3 "Long"]]
+   [false false false false true true 1]
+7/2 3N [13/2 Ratio 1/2 Ratio 21/2 Ratio]
+   [[7/6 "Ratio"] [1N "BigInt"] [1/2 "Ratio"] [1/2 "Ratio"] [7/2 "Ratio"] [3N "BigInt"]]
+   [false false false false true true 1]
+7/2 3 [13/2 Ratio 1/2 Ratio 21/2 Ratio]
+   [[7/6 "Ratio"] [1N "BigInt"] [1/2 "Ratio"] [1/2 "Ratio"] [7/2 "Ratio"] [3 "BigInteger"]]
+   [false false false false true true 1]
+7/2 7/2 [7N BigInt 0N BigInt 49/4 Ratio]
+   [[1N "BigInt"] [1N "BigInt"] [0N "BigInt"] [0N "BigInt"] [7/2 "Ratio"] [7/2 "Ratio"]]
+   [true true false true false true 0]
+7/2 3.5M [7.0M BigDecimal 0.0M BigDecimal 12.25M BigDecimal]
+   [[1M "BigDecimal"] [1M "BigDecimal"] [0.0M "BigDecimal"] [0.0M "BigDecimal"] [3.5M "BigDecimal"] [3.5M "BigDecimal"]]
+   [false true false true false true 0]
+7/2 2.5 [6.0 Double 1.0 Double 8.75 Double]
+   [[1.4 "Double"] [1.0 "Double"] [1.0 "Double"] [1.0 "Double"] [7/2 "Ratio"] [2.5 "Double"]]
+   [false false false false true true 1]
+3.5M 3 [6.5M BigDecimal 0.5M BigDecimal 10.5M BigDecimal]
+   [ArithmeticException: Non-terminating decimal expansion; no exact representable decimal result. [1.0M "BigDecimal"] [0.5M "BigDecimal"] [0.5M "BigDecimal"] [3.5M "BigDecimal"] [3 "Long"]]
+   [false false false false true true 1]
+3.5M 3N [6.5M BigDecimal 0.5M BigDecimal 10.5M BigDecimal]
+   [ArithmeticException: Non-terminating decimal expansion; no exact representable decimal result. [1.0M "BigDecimal"] [0.5M "BigDecimal"] [0.5M "BigDecimal"] [3.5M "BigDecimal"] [3N "BigInt"]]
+   [false false false false true true 1]
+3.5M 3 [6.5M BigDecimal 0.5M BigDecimal 10.5M BigDecimal]
+   [ArithmeticException: Non-terminating decimal expansion; no exact representable decimal result. [1.0M "BigDecimal"] [0.5M "BigDecimal"] [0.5M "BigDecimal"] [3.5M "BigDecimal"] [3 "BigInteger"]]
+   [false false false false true true 1]
+3.5M 7/2 [7.0M BigDecimal 0.0M BigDecimal 12.25M BigDecimal]
+   [[1M "BigDecimal"] [1M "BigDecimal"] [0.0M "BigDecimal"] [0.0M "BigDecimal"] [7/2 "Ratio"] [7/2 "Ratio"]]
+   [false true false true false true 0]
+3.5M 3.5M [7.0M BigDecimal 0.0M BigDecimal 12.25M BigDecimal]
+   [[1M "BigDecimal"] [1M "BigDecimal"] [0.0M "BigDecimal"] [0.0M "BigDecimal"] [3.5M "BigDecimal"] [3.5M "BigDecimal"]]
+   [true true false true false true 0]
+3.5M 2.5 [6.0 Double 1.0 Double 8.75 Double]
+   [[1.4 "Double"] [1.0 "Double"] [1.0 "Double"] [1.0 "Double"] [3.5M "BigDecimal"] [2.5 "Double"]]
+   [false false false false true true 1]
+2.5 3 [5.5 Double -0.5 Double 7.5 Double]
+   [[0.8333333333333334 "Double"] [0.0 "Double"] [2.5 "Double"] [2.5 "Double"] [3 "Long"] [2.5 "Double"]]
+   [false false true true false false -1]
+2.5 3N [5.5 Double -0.5 Double 7.5 Double]
+   [[0.8333333333333334 "Double"] [0.0 "Double"] [2.5 "Double"] [2.5 "Double"] [3N "BigInt"] [2.5 "Double"]]
+   [false false true true false false -1]
+2.5 3 [5.5 Double -0.5 Double 7.5 Double]
+   [[0.8333333333333334 "Double"] [0.0 "Double"] [2.5 "Double"] [2.5 "Double"] [3 "BigInteger"] [2.5 "Double"]]
+   [false false true true false false -1]
+2.5 7/2 [6.0 Double -1.0 Double 8.75 Double]
+   [[0.7142857142857143 "Double"] [0.0 "Double"] [2.5 "Double"] [2.5 "Double"] [7/2 "Ratio"] [2.5 "Double"]]
+   [false false true true false false -1]
+2.5 3.5M [6.0 Double -1.0 Double 8.75 Double]
+   [[0.7142857142857143 "Double"] [0.0 "Double"] [2.5 "Double"] [2.5 "Double"] [3.5M "BigDecimal"] [2.5 "Double"]]
+   [false false true true false false -1]
+2.5 2.5 [5.0 Double 0.0 Double 6.25 Double]
+   [[1.0 "Double"] [1.0 "Double"] [0.0 "Double"] [0.0 "Double"] [2.5 "Double"] [2.5 "Double"]]
+   [true true false true false true 0]
+(+ 1/2 1/2) => 1N
+(* 2 1/2) => 1N
+(/ 4 2) => 2
+(/ 4N 2) => 2N
+(/ 4N 6) => 2/3
+(/ 1N -2) => -1/2
+(- 1/2 1/2) => 0N
+(+ 1/3 1M) => ArithmeticException: Non-terminating decimal expansion; no exact representable decimal result.
+(+ 1/4 1M) => 1.25M
+(/ 1M 3) => ArithmeticException: Non-terminating decimal expansion; no exact representable decimal result.
+(/ 1M 8) => 0.125M
+(/ 10M 4) => 2.5M
+(/ 1 8M) => 0.125M
+(/ 0M 5.000M) => 0E+3M
+(/ 1M 0) => ArithmeticException: Divide by zero
+(/ 1 0N) => ArithmeticException: Divide by zero
+(/ 0M 0M) => ArithmeticException: Divide by zero
+(rem 10M 0) => ArithmeticException: Divide by zero
+(quot 1N 0) => ArithmeticException: Divide by zero
+(mod 5N 0) => ArithmeticException: Divide by zero
+(+ 1.10M 2.205M) => 3.305M
+(* 1.10M 2.0M) => 2.200M
+(- 1.5M) => -1.5M
+(- 5N) => -5N
+(- 7/2) => -7/2
+(inc 1.5M) => 2.5M
+(dec 1N) => 0N
+(inc 1/2) => 3/2
+(abs -5N) => 5N
+(abs -1.50M) => 1.50M
+(abs -7/2) => 7/2
+(quot -7.5M 2) => -3.0M
+(rem -7.5M 2) => -1.5M
+(mod -7.5M 2) => 0.5M
+(mod -7N 3) => 2N
+(rem -7N 3) => -1N
+(quot -7N 3) => -2N
+(mod 7N -3) => -2N
+(quot 100M 7.00M) => 14M
+(quot 1.23E+5M 1E+2M) => 1.23E+3M
+(quot 1M 10M) => 0M
+(rem 1M 0.3M) => 0.1M
+(quot 0M 1.00M) => 0E+2M
+(+ Long/MAX_VALUE 1) => ArithmeticException: long overflow
+(+' Long/MAX_VALUE 1) => 9223372036854775808N
+(inc' Long/MAX_VALUE) => 9223372036854775808N
+(inc Long/MAX_VALUE) => ArithmeticException: long overflow
+(dec' Long/MIN_VALUE) => -9223372036854775809N
+(dec Long/MIN_VALUE) => ArithmeticException: long overflow
+(-' Long/MIN_VALUE) => 9223372036854775808N
+(- Long/MIN_VALUE) => ArithmeticException: long overflow
+(-' Long/MIN_VALUE 1) => -9223372036854775809N
+(*' Long/MAX_VALUE Long/MAX_VALUE) => 85070591730234615847396907784232501249N
+(* Long/MAX_VALUE 2) => ArithmeticException: long overflow
+(+' 1 2) => 3
+(class (+' 1 2)) => java.lang.Long
+(*' 1 2 3) => 6
+(+ Long/MAX_VALUE 1N) => 9223372036854775808N
+(- (+' Long/MAX_VALUE 1) 1) => 9223372036854775807N
+(reduce *' (range 1 30)) => 8841761993739701954543616000000N
+(apply +' (repeat 3 Long/MAX_VALUE)) => 27670116110564327421N
+(unchecked-add Long/MAX_VALUE 1) => -9223372036854775808
+(unchecked-multiply 1N 2) => 2N
+5 [true true true true false false false false false true false] false 5 5 5.0 5N 5 5M 5 5 5
+5N [true true false true false false false false false true false] false 5 5 5.0 5N 5 5M 5N 5 5
+5 [true true false true false false false false false true false] false 5 5 5.0 5N 5 5M 5 5 5
+1/2 [true false false true true false false false false true false] IllegalArgumentException: Argument must be an integer: 1/2 0 0 0.5 0N 0 0.5M 1/2 0 0
+1.5M [true false false true false true false false false true false] IllegalArgumentException: Argument must be an integer: 1.5 1 1 1.5 1N 1 1.5M 3/2 1 1
+2M [true false false true false true false false false true false] IllegalArgumentException: Argument must be an integer: 2 2 2 2.0 2N 2 2M 2N 2 2
+1.5 [true false false false false false true true false true false] IllegalArgumentException: Argument must be an integer: 1.5 1 1 1.5 1N 1 1.5M 3/2 1 1
+0N [true true false true false false false false true false false] true 0 0 0.0 0N 0 0M 0N 0 0
+0M [true false false true false true false false true false false] IllegalArgumentException: Argument must be an integer: 0 0 0 0.0 0N 0 0M 0N 0 0
+0.00M [true false false true false true false false true false false] IllegalArgumentException: Argument must be an integer: 0.00 0 0 0.0 0N 0 0.00M 0N 0 0
+-3N [true true false true false false false false false false true] false -3 -3 -3.0 -3N -3 -3M -3N -3 -3
+-1.5M [true false false true false true false false false false true] IllegalArgumentException: Argument must be an integer: -1.5 -1 -1 -1.5 -1N -1 -1.5M -3/2 -1 -1
+36893488147419103228N [true true false true false false false false false true false] true IllegalArgumentException: Value out of range for long: 36893488147419103228 IllegalArgumentException: Value out of range for long: 36893488147419103228 3.6893488147419103E19 36893488147419103228N 36893488147419103228 36893488147419103228M 36893488147419103228N -4 IllegalArgumentException: Value out of range for long: 36893488147419103228
+(long 99999999999999999999N) => IllegalArgumentException: Value out of range for long: 99999999999999999999
+(long 9007199254740993M) => 9007199254740992
+(unchecked-long 99999999999999999999N) => 7766279631452241919
+(unchecked-int 99999999999999999999N) => 1661992959
+(double 99999999999999999999N) => 1.0E20
+(double 0.1M) => 0.1
+(double 1E+400M) => ##Inf
+(float 1.5M) => 1.5
+(bigint 123) => 123N
+(bigint 12a) => NumberFormatException: For input string: "12a"
+(bigint ) => NumberFormatException: Zero length BigInteger
+(bigint 1.9) => 1N
+(bigint 1.0E30) => 1000000000000000000000000000000N
+(bigint 7/2) => 3N
+(bigint -1.9M) => -1N
+(biginteger -77) => -77
+(biginteger 1.0E20) => 100000000000000000000
+(bigdec 0.1) => 0.1M
+(bigdec 1.0E30) => 1.0E+30M
+(bigdec 1.50) => 1.50M
+(bigdec 1/8) => 0.125M
+(bigdec 1/3) => ArithmeticException: Non-terminating decimal expansion; no exact representable decimal result.
+(bigdec 10N) => 10M
+(bigdec 3) => 3M
+(bigdec x) => NumberFormatException: Character x is neither a decimal digit number, decimal point, nor "e" notation exponential mark.
+(bigdec ##NaN) => NumberFormatException: Character N is neither a decimal digit number, decimal point, nor "e" notation exponential mark.
+(rationalize 1.5) => 3/2
+(rationalize 2.0) => 2N
+(rationalize 1.25M) => 5/4
+(rationalize 3M) => 3N
+(rationalize 1.0E25) => 10000000000000000000000000N
+(numerator 3/2) => 3
+(class (numerator 1/2)) => java.math.BigInteger
+(denominator 3/2) => 2
+(double 1/3) => 0.3333333333333333
+(double 100000000000000000000000/3) => 3.333333333333333E22
+(/ 1 3N) => 1/3
+(+ 1/3 100000000000000000000N) => 300000000000000000001/3
+(* 17636684144620811271604938270N 7) => 123456789012345678901234567890N
+(< 1/3 33333333333333333333/99999999999999999998) => true
+(bit-and 5N 1) => IllegalArgumentException: bit operation not supported for: class clojure.lang.BigInt
+(bit-and 1.5M 1) => IllegalArgumentException: bit operation not supported for: class java.math.BigDecimal
+(nth [1 2 3] 1N) => 2
+(get [1 2 3] 1N) => 2
+([1 2 3] 2N) => 3
+(get {1 :a} 1N) => :a
+(contains? #{1N} 1) => true
+(get {1.0M :a} 1.00M) => :a
+(contains? [1 2] 1N) => true
+(assoc [1 2] 1N 5) => [1 5]
+(= 1 1N) => true
+(= 1N 1.0M) => false
+(== 1N 1.0M 1.0 1) => true
+(= 1.0M 1.00M) => true
+(= 1.5 1.5M) => false
+(= 1N (biginteger 1)) => true
+(= (hash 1) (hash 1N)) => true
+(= (hash 1.0M) (hash 1.00M)) => true
+(= (hash 100M) (hash 1E+2M)) => true
+(= 123456789012345678901N 123456789012345678901N) => true
+(distinct [1 1N 1.0M 1.00M 1.0]) => (1 1.0M 1.0)
+(sort [3N 1 2.5M 1/2 2.25 (biginteger 2)]) => (1/2 1 2 2.25 2.5M 3N)
+(compare 1N 2) => -1
+(compare 2.50M 2.5M) => 0
+(sort-by - [1N 3M 2]) => (3M 2 1N)
+(case 5N 5 :five :no) => :five
+(case 1.5M 1.5M :yes :no) => :yes
+(min 1 1N) => 1N
+(max 1 1N) => 1N
+(min 1.0M 1.00M) => 1.00M
+(max 3N 2.5) => 3N
+(frequencies [1 1N 1M 1.0M]) => {1 2, 1M 2}
+(range 1N 4N) => (1N 2N 3N)
+(range 0 2M 0.5M) => (0 0.5M 1.0M 1.5M)
+(reduce + [0.1M 0.2M 0.3M]) => 0.6M
+(apply max [1N 5M 3/2]) => 5M
+(instance? Number 1N) => true
+(instance? clojure.lang.BigInt 1N) => true
+(instance? java.math.BigInteger 1N) => false
+(instance? BigDecimal 1M) => true
+(instance? BigInteger (biginteger 1)) => true
+(instance? Long 1N) => false
+(instance? Long 1) => true
+(with-precision 5 (/ 1M 3)) => 0.33333M
+(with-precision 5 (/ 2M 3)) => 0.66667M
+(with-precision 5 :rounding DOWN (/ 2M 3)) => 0.66666M
+(with-precision 2 (+ 1.25M 1)) => 2.3M
+(with-precision 2 :rounding HALF_EVEN (* 1.25M 1)) => 1.2M
+(with-precision 10 (/ 1M 8)) => 0.125M
+(with-precision 3 (/ 100M 1)) => 100M
+(with-precision 3 (/ 99999M 1)) => 1.00E+5M
+(with-precision 3 (+ 0M 1.23456M)) => 1.23M
+(with-precision 10 (+ 0.00000M 1.2M)) => 1.20000M
+(with-precision 3 (- 1.23456M)) => -1.23M
+(with-precision 4 (inc 1.23456M)) => 2.235M
+(with-precision 3 (quot 100000M 3)) => ArithmeticException: Division impossible
+(with-precision 10 (quot 100000M 3)) => 33333M
+(with-precision 10 (rem 100000M 3)) => 1M
+(with-precision 3 :rounding UNNECESSARY (/ 1M 3)) => ArithmeticException: Rounding necessary
+(/ 1M 3) => ArithmeticException: Non-terminating decimal expansion; no exact representable decimal result.
+"1" 1M "1" [0 1 1 1 1M]
+"-1.50" -1.50M "-1.50" [2 3 -1 -150 -1.5M]
+"+3" 3M "3" [0 1 1 3 3M]
+"1e3" 1E+3M "1000" [-3 1 1 1 1E+3M]
+"1E-3" 0.001M "0.001" [3 1 1 1 0.001M]
+"1.e2" 1E+2M "100" [-2 1 1 1 1E+2M]
+".5" 0.5M "0.5" [1 1 1 5 0.5M]
+"5." 5M "5" [0 1 1 5 5M]
+"." NumberFormatException: No digits found. NumberFormatException: No digits found. NumberFormatException: No digits found.
+"" NumberFormatException:  NumberFormatException:  NumberFormatException: 
+"-" NumberFormatException: No digits found. NumberFormatException: No digits found. NumberFormatException: No digits found.
+"e5" NumberFormatException: No digits found. NumberFormatException: No digits found. NumberFormatException: No digits found.
+"1e" NumberFormatException:  NumberFormatException:  NumberFormatException: 
+"1e+" NumberFormatException:  NumberFormatException:  NumberFormatException: 
+"1.2.3" NumberFormatException: Character array contains more than one decimal point. NumberFormatException: Character array contains more than one decimal point. NumberFormatException: Character array contains more than one decimal point.
+"1x" NumberFormatException: Character x is neither a decimal digit number, decimal point, nor "e" notation exponential mark. NumberFormatException: Character x is neither a decimal digit number, decimal point, nor "e" notation exponential mark. NumberFormatException: Character x is neither a decimal digit number, decimal point, nor "e" notation exponential mark.
+" 1" NumberFormatException: Character   is neither a decimal digit number, decimal point, nor "e" notation exponential mark. NumberFormatException: Character   is neither a decimal digit number, decimal point, nor "e" notation exponential mark. NumberFormatException: Character   is neither a decimal digit number, decimal point, nor "e" notation exponential mark.
+"1 " NumberFormatException: Character   is neither a decimal digit number, decimal point, nor "e" notation exponential mark. NumberFormatException: Character   is neither a decimal digit number, decimal point, nor "e" notation exponential mark. NumberFormatException: Character   is neither a decimal digit number, decimal point, nor "e" notation exponential mark.
+"0" 0M "0" [0 1 0 0 0M]
+"-0.00" 0.00M "0.00" [2 1 0 0 0M]
+"0e5" 0E+5M "0" [-5 1 0 0 0M]
+"00012.50" 12.50M "12.50" [2 4 1 1250 12.5M]
+"1e99999999999" NumberFormatException: Too many nonzero exponent digits. NumberFormatException: Too many nonzero exponent digits. NumberFormatException: Too many nonzero exponent digits.
+"123456789012345678901234567890.123456789" 123456789012345678901234567890.123456789M "123456789012345678901234567890.123456789" [9 39 1 123456789012345678901234567890123456789 123456789012345678901234567890.123456789M]
+"NaN" NumberFormatException: Character N is neither a decimal digit number, decimal point, nor "e" notation exponential mark. NumberFormatException: Character N is neither a decimal digit number, decimal point, nor "e" notation exponential mark. NumberFormatException: Character N is neither a decimal digit number, decimal point, nor "e" notation exponential mark.
+"1_0" NumberFormatException: Character _ is neither a decimal digit number, decimal point, nor "e" notation exponential mark. NumberFormatException: Character _ is neither a decimal digit number, decimal point, nor "e" notation exponential mark. NumberFormatException: Character _ is neither a decimal digit number, decimal point, nor "e" notation exponential mark.
+"--1" NumberFormatException: Character - is neither a decimal digit number, decimal point, nor "e" notation exponential mark. NumberFormatException: Character - is neither a decimal digit number, decimal point, nor "e" notation exponential mark. NumberFormatException: Character - is neither a decimal digit number, decimal point, nor "e" notation exponential mark.
+"1e2e3" NumberFormatException: Not a digit. NumberFormatException: Not a digit. NumberFormatException: Not a digit.
+"١.٥" 1.5M "1.5" [1 2 1 15 1.5M]
+5.5M [6M 5M 6M 5M 6M 5M 6M ArithmeticException: Rounding necessary] 5.500M 5.5M 1E+1M
+2.5M [3M 2M 3M 2M 3M 2M 2M ArithmeticException: Rounding necessary] 2.500M 2.5M 0E+1M
+1.6M [2M 1M 2M 1M 2M 2M 2M ArithmeticException: Rounding necessary] 1.600M 1.6M 0E+1M
+1.1M [2M 1M 2M 1M 1M 1M 1M ArithmeticException: Rounding necessary] 1.100M 1.1M 0E+1M
+1.0M [1M 1M 1M 1M 1M 1M 1M 1M] 1.000M 1.0M 0E+1M
+-1.0M [-1M -1M -1M -1M -1M -1M -1M -1M] -1.000M -1.0M 0E+1M
+-1.1M [-2M -1M -1M -2M -1M -1M -1M ArithmeticException: Rounding necessary] -1.100M -1.1M 0E+1M
+-1.6M [-2M -1M -1M -2M -2M -2M -2M ArithmeticException: Rounding necessary] -1.600M -1.6M 0E+1M
+-2.5M [-3M -2M -2M -3M -3M -2M -2M ArithmeticException: Rounding necessary] -2.500M -2.5M 0E+1M
+-5.5M [-6M -5M -5M -6M -6M -5M -6M ArithmeticException: Rounding necessary] -5.500M -5.5M -1E+1M
+9.99M [10M 9M 10M 9M 10M 10M 10M ArithmeticException: Rounding necessary] 9.990M ArithmeticException: Rounding necessary 1E+1M
+(.movePointLeft 123456M 2) => 1234.56M
+(.movePointLeft 1E+5M 2) => 1000M
+(.movePointRight 1.5M 3) => 1500M
+(.movePointLeft 5M 8) => 5E-8M
+(.scaleByPowerOfTen 5M 8) => 5E+8M
+(.add 1.5M 2.25M) => 3.75M
+(.subtract 1.5M 2.25M) => -0.75M
+(.multiply 1.5M 2.25M) => 3.375M
+(.divide 1M 8M) => 0.125M
+(.divide 1M 3M) => ArithmeticException: Non-terminating decimal expansion; no exact representable decimal result.
+(.divide 1M 3M 5 RoundingMode/HALF_UP) => 0.33333M
+(.divide 2.00M 3M RoundingMode/HALF_UP) => 0.67M
+(.divide 1M 3M (MathContext. 4)) => 0.3333M
+(.remainder 7.5M 2M) => 1.5M
+(.negate 1.5M) => -1.5M
+(.pow 1.5M 10) => 57.6650390625M
+(.pow 2M -1) => ArithmeticException: Invalid operation
+(.toBigInteger -12.9M) => -12
+(.round 123.456M (MathContext. 4 RoundingMode/DOWN)) => 123.4M
+(.round 9.999M (MathContext. 2)) => 10M
+(.compareTo 1.0M 1.00M) => 0
+(.longValue 12.7M) => 12
+(.intValue 12.7M) => 12
+(.doubleValue 12.7M) => 12.7
+(.abs -1.5M) => 1.5M
+(.toString 1.50M) => "1.50"
+(.stripTrailingZeros 1200M) => 1.2E+3M
+(.stripTrailingZeros 0.000M) => 0M
+(BigDecimal. 0.1) => 0.1000000000000000055511151231257827021181583404541015625M
+(BigDecimal. 3.0) => 3M
+(BigDecimal. (biginteger 12345) 2) => 123.45M
+(BigDecimal/valueOf 12345 2) => 123.45M
+(BigDecimal/valueOf 1.1) => 1.1M
+(BigDecimal/valueOf 5) => 5M
+BigDecimal/ONE => 1M
+BigDecimal/ZERO => 0M
+BigDecimal/TEN => 10M
+(.divideToIntegralValue 7.5M 2M) => 3.0M
+(double 12345678901234567890.12345M) => 1.2345678901234567E19
+(double 4.9E-324M) => 4.9E-324
+(double 2.2250738585072011E-308M) => 2.225073858507201E-308
+(float 0.1M) => 0.1
+"0" 0 [0]
+"-0" 0 [0]
+"+5" 5 [5]
+"007" 7 [7]
+"" NumberFormatException: Zero length BigInteger NumberFormatException: Zero length BigInteger
+"-" NumberFormatException: Zero length BigInteger NumberFormatException: Zero length BigInteger
+"+-1" NumberFormatException: Illegal embedded sign character NumberFormatException: Illegal embedded sign character
+"1-2" NumberFormatException: Illegal embedded sign character NumberFormatException: Illegal embedded sign character
+"12a" NumberFormatException: For input string: "12a" NumberFormatException: For input string: "12a"
+"1234567890123x" NumberFormatException: For input string: "67890123x" NumberFormatException: For input string: "67890123x"
+" 1" NumberFormatException: For input string: " 1" NumberFormatException: For input string: " 1"
+"123456789012345678901234567890" 123456789012345678901234567890 [1 -114 -23 15 -10 -61 115 -32 -18 78 63 10 -46]
+"-123456789012345678901234567890" -123456789012345678901234567890 [-2 113 22 -16 9 60 -116 31 17 -79 -64 -11 46]
+(.add a b) => 123456789999999999999999999999
+(.subtract b a) => -123456788024691357802469135781
+(.multiply a b) => 121932631137021795226076817523485749121223746380010
+(.divide a b) => 124999998
+(.remainder a b) => 850308642085140432108
+(.mod (.negate a) b) => 137345679013625000001
+(.gcd a b) => 9
+(.pow b 5) => 939777062471491767059932765863907121459855263910885423009610756043390138475915548985368981996173798999549
+(.negate a) => -123456789012345678901234567890
+(.signum (.negate a)) => -1
+(.bitLength a) => 97
+(.bitLength (.negate (BigInteger. 256))) => 8
+(.bitCount a) => 54
+(.shiftLeft a 70) => 145752050628652680975897013633443949312730317455360
+(.shiftRight a 70) => 104571967
+(.shiftRight (.negate a) 70) => -104571968
+(.shiftLeft a -3) => 15432098626543209862654320986
+(.testBit a 3) => false
+(.and a b) => 968629985903101607936
+(.or a (.negate b)) => -19024335195663824173
+(.xor (.negate a) b) => -123456788062740028193796784125
+(.not a) => -123456789012345678901234567891
+(.modPow a b (biginteger 1000007)) => 851646
+(.modInverse (biginteger 3) (biginteger 11)) => 4
+(.modInverse (biginteger 2) (biginteger 4)) => ArithmeticException: BigInteger not invertible.
+(.toString a 16) => "18ee90ff6c373e0ee4e3f0ad2"
+(.toString (.negate a) 36) => "-byw97um9s91dlz68tsi"
+(.toString a 2) => "1100011101110100100001111111101101100001101110011111000001110111001001110001111110000101011010010"
+(BigInteger. -ff 16) => -255
+(BigInteger. zz 36) => 1295
+(BigInteger. 12 2) => NumberFormatException: For input string: "12" under radix 2
+(BigInteger. (byte-array [1 0])) => 256
+(BigInteger. (byte-array [-1])) => -1
+(BigInteger. (byte-array [-128 0 0 0 0 0 0 0 0])) => -2361183241434822606848
+(BigInteger. (byte-array 0)) => NumberFormatException: Zero length BigInteger
+(BigInteger. 1 (byte-array [-1 -1])) => 65535
+(.longValue a) => -4362896299872285998
+(.intValue a) => 1312754386
+(.compareTo a b) => 1
+(.divide a (biginteger 0)) => ArithmeticException: BigInteger divide by zero
+(.mod a (biginteger -5)) => ArithmeticException: BigInteger: modulus not positive
+(.pow a -1) => ArithmeticException: Negative exponent
+BigInteger/ONE => 1
+BigInteger/TEN => 10
+BigInteger/ZERO => 0
+(BigInteger/valueOf 7) => 7
+(.abs (.negate a)) => 123456789012345678901234567890
+(class (.add a b)) => java.math.BigInteger
+(class (+ a b)) => clojure.lang.BigInt
+(format %d|%30d|%,d|%+d|%(d|%030d a a a a (.negate a) a) => "123456789012345678901234567890|123456789012345678901234567890|123,456,789,012,345,678,901,234,567,890|+123456789012345678901234567890|(123456789012345678901234567890)|123456789012345678901234567890"
+(format %x %X %o a a a) => "18ee90ff6c373e0ee4e3f0ad2 18EE90FF6C373E0EE4E3F0AD2 143564417755415637016711617605322"
+(format %x (.negate a)) => "-18ee90ff6c373e0ee4e3f0ad2"
+(format %d 5N) => IllegalFormatConversionException: d != clojure.lang.BigInt
+(format %s %s 5N 1.50M) => "5 1.50"
+(format %.2f|%f|%10.1f|%,.3f|%.0f 1.005M 1.5M -2.25M 1234567.8915M 2.5M) => "1.01|1.500000|      -2.3|1,234,567.892|3"
+(format %e %.2e %g %.3g 12345.678M 0.00012345M 0.00012345M 123456M) => "1.234568e+04 1.23e-04 0.000123450 1.23e+05"
+(format %.20f 1.1M) => "1.10000000000000000000"
+(format %.2f 1N) => IllegalFormatConversionException: f != clojure.lang.BigInt
+(format %d 1.5M) => IllegalFormatConversionException: d != java.math.BigDecimal
+(format %.1f 99999999999999999999999.95M) => "100000000000000000000000.0"
+(format %f 0M) => "0.000000"
+(format %(.1f -1.5M) => "(1.5)"
+(format %08.2f -1.5M) => "-0001.50"
+93326215443944152681699238856266700490715968264381621468592963895217599993229915608941463976156518286253697920827223758251185210916864000000000000000000000000N 2568 true
+true 1N true #{850717N 149286N}
+15063255090319832863132951/3230237388259077233637600
+3540M 2.7182818284590452353602874713526624977572470936986M
+139423224561697880139724382870407283950070256587697307264108962948325571622863290691557658876222521294125N
+true true true 24416 7350 true
+true
+1N 1N clojure.lang.BigInt
+-0N 0N clojure.lang.BigInt
+99999999999999999999 99999999999999999999N clojure.lang.BigInt
+-9223372036854775808 -9223372036854775808 java.lang.Long
+-9223372036854775809 -9223372036854775809N clojure.lang.BigInt
+0x1fN 31N clojure.lang.BigInt
+0xffffffffffffffffffff 1208925819614629174706175N clojure.lang.BigInt
+017N 15N clojure.lang.BigInt
+0777777777777777777777777 4722366482869645213695N clojure.lang.BigInt
+36rZZZZZZZZZZZZZZZZZZZZ 13367494538843734067838845976575N clojure.lang.BigInt
+1.50M 1.50M java.math.BigDecimal
+1M 1M java.math.BigDecimal
+1e3M 1E+3M java.math.BigDecimal
+-1.5e-3M -0.0015M java.math.BigDecimal
+1.M 1M java.math.BigDecimal
+1.5N NumberFormatException: Invalid number: 1.5N NumberFormatException: Invalid number: 1.5N
+1/3 1/3 clojure.lang.Ratio
+4/2 2 java.lang.Long
+100000000000000000000/3 100000000000000000000/3 clojure.lang.Ratio
+1/0 ArithmeticException: Divide by zero ArithmeticException: Divide by zero
+08N NumberFormatException: Invalid number: 08N NumberFormatException: Invalid number: 08N
+1MM NumberFormatException: Invalid number: 1MM NumberFormatException: Invalid number: 1MM
+[1N 2M] [1N 2M] clojure.lang.PersistentVector
+(:number :bigint :biginteger :decimal :number :number)
+(:decimal :bigint :other)

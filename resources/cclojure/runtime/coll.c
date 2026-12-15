@@ -6,9 +6,8 @@
 
 static void bad_type(const char *op, V v) __attribute__((noreturn));
 static void bad_type(const char *op, V v) {
-  V t = rt_type_of(v);
   rt_error("java.lang.IllegalArgumentException", "%s not supported on type: %s", op,
-           t ? rt_cstr(((Named *)t)->name) : "nil");
+           v ? rt_type_name(v) : "nil");
 }
 
 /* ------------------------------------------------------------- vectors */
@@ -188,6 +187,7 @@ V rt_realized_p(V d) {
   int t = rt_type(d);
   if (t == T_LAZY || t == T_DELAY) return BOOL(__atomic_load_n(&((Lazy *)d)->realized, __ATOMIC_ACQUIRE) == LAZY_DONE);
   if (t == T_FUTURE) return BOOL(rt_future_realized(d));
+  if (t == T_INSTANCE) return BOOL(TRUTHY(rt_icall(d, IM_isRealized, "clojure.lang.IPending", 0)));
   return TRUE_V;
 }
 
@@ -476,7 +476,14 @@ static V map_dissoc(V m, V k) {
 static V empty_map(void) { return (V)amap_new(0); }
 static int64_t map_count(V m) { return m->tag == T_AMAP ? ((AMap *)m)->count : ((HMap *)m)->count; }
 
-V rt_map_entry(V k, V v) { V kv[2] = {k, v}; return rt_vec_from_array(2, kv); }
+/* a map entry is a 2-vector marked as one (map-entry?, clojure.lang.MapEntry) */
+V rt_map_entry(V k, V v) {
+  V kv[2] = {k, v};
+  V e = rt_vec_from_array(2, kv);
+  e->aux = RT_MAP_ENTRY;
+  return e;
+}
+V rt_map_entry_p(V x) { return BOOL(rt_type(x) == T_VECTOR && x->aux == RT_MAP_ENTRY); }
 
 typedef struct { V *items; int64_t i; } Collect;
 static void collect_entry(void *ctx, V k, V v) { Collect *c = ctx; c->items[c->i++] = rt_map_entry(k, v); }
@@ -554,7 +561,10 @@ V rt_seq(V c) {
   case T_LAZY: return lazy_sval(c);
   case T_VECTOR: return ((Vector *)c)->count ? vseq_make(c, 0, T_VSEQ) : NIL;
   case T_AMAP: case T_HMAP: return map_seq_with(c, collect_entry);
-  case T_INSTANCE: if (rt_is_record(c)) return rt_seq(rt_record_map(c)); break;
+  case T_INSTANCE:
+    if (rt_is_record(c)) return rt_seq(rt_record_map(c));
+    if (rt_imethod(c, IM_seq)) return rt_icall(c, IM_seq, "clojure.lang.Seqable", 0);
+    break;
   case T_SET: return map_seq_with(((Set *)c)->map, collect_key);
   case T_STRING: return string_seq(c);
   case T_ARRAY: {
@@ -562,9 +572,7 @@ V rt_seq(V c) {
     return a->n ? vseq_make(rt_vec_from_array(a->n, a->items), 0, T_VSEQ) : NIL;
   }
   }
-  V t = rt_type_of(c);
-  rt_error("java.lang.IllegalArgumentException", "Don't know how to create ISeq from: %s",
-           rt_cstr(((Named *)t)->name));
+  rt_error("java.lang.IllegalArgumentException", "Don't know how to create ISeq from: %s", rt_type_name(c));
 }
 
 V rt_first(V c) {
@@ -574,6 +582,7 @@ V rt_first(V c) {
   case T_VSEQ: return ((Vector *)((VSeq *)c)->vec)->buf->items[((VSeq *)c)->i];
   case T_RSEQ: return ((Vector *)((VSeq *)c)->vec)->buf->items[((VSeq *)c)->i];
   case T_VECTOR: return ((Vector *)c)->count ? ((Vector *)c)->buf->items[0] : NIL;
+  case T_INSTANCE: if (rt_iflags(c) & IF_SEQ) return rt_icall(c, IM_first, "clojure.lang.ISeq", 0); break;
   }
   V s = rt_seq(c);
   return s ? rt_first(s) : NIL;
@@ -591,6 +600,7 @@ V rt_rest(V c) {
     VSeq *s = (VSeq *)c;
     return s->i > 0 ? vseq_make(s->vec, s->i - 1, T_RSEQ) : EMPTY_V;
   }
+  case T_INSTANCE: if (rt_iflags(c) & IF_SEQ) return rt_icall(c, IM_more, "clojure.lang.ISeq", 0); break;
   }
   V s = rt_seq(c);
   return s ? rt_rest(s) : EMPTY_V;
@@ -603,6 +613,7 @@ V rt_next(V c) {
     VSeq *s = (VSeq *)c;
     return s->i + 1 < ((Vector *)s->vec)->count ? vseq_make(s->vec, s->i + 1, T_VSEQ) : NIL;
   }
+  case T_INSTANCE: if (rt_iflags(c) & IF_SEQ) return rt_icall(c, IM_next, "clojure.lang.ISeq", 0); break;
   }
   return rt_seq(rt_rest(c));
 }
@@ -613,7 +624,11 @@ int64_t rt_count_c(V c) {
   case T_NIL: case T_EMPTY: return 0;
   case T_VECTOR: return ((Vector *)c)->count;
   case T_AMAP: case T_HMAP: return map_count(c);
-  case T_INSTANCE: if (rt_is_record(c)) return map_count(rt_record_map(c)); break;
+  case T_INSTANCE:
+    if (rt_is_record(c)) return map_count(rt_record_map(c));
+    if (rt_imethod(c, IM_count)) return rt_to_i64(rt_icall(c, IM_count, "clojure.lang.Counted", 0));
+    if (!rt_imethod(c, IM_seq)) bad_type("count", c);
+    break;
   case T_SET: return map_count(((Set *)c)->map);
   case T_STRING: {
     Str *s = (Str *)c;
@@ -673,6 +688,12 @@ static V nth_impl(V c, V iv, V nf, bool has_nf) {
              (long long)i, (long long)rt_count_c(c));
   }
   case T_AMAP: case T_HMAP: case T_SET: bad_type("nth", c);
+  case T_INSTANCE:
+    if (rt_imethod(c, IM_nth))
+      return has_nf ? rt_icall(c, IM_nth, "clojure.lang.Indexed", 2, iv, nf)
+                    : rt_icall(c, IM_nth, "clojure.lang.Indexed", 1, iv);
+    if (!(rt_iflags(c) & IF_SEQUENTIAL)) bad_type("nth", c);
+    /* fall through: by its seq */
   default: {
     if (i >= 0) {
       V s = rt_seq(c);
@@ -690,7 +711,9 @@ V rt_nth3(V c, V i, V nf) { return nth_impl(c, i, nf, true); }
 V rt_empty_p(V c) {
   switch (rt_type(c)) {
   case T_VECTOR: case T_AMAP: case T_HMAP: case T_SET: case T_STRING: return BOOL(rt_count_c(c) == 0);
-  case T_INSTANCE: if (rt_is_record(c)) return BOOL(rt_count_c(c) == 0); break;
+  case T_INSTANCE:
+    if (rt_is_record(c) || rt_imethod(c, IM_count)) return BOOL(rt_count_c(c) == 0);
+    break;
   }
   return BOOL(rt_seq(c) == NIL);
 }
@@ -703,7 +726,16 @@ static V queue_make(int64_t count, V front, V rear) {
   q->count = count; q->front = front; q->rear = rear;
   return (V)q;
 }
-V rt_queue_empty(void) { return queue_make(0, NIL, NIL); }
+V rt_queue_empty(void) {                       /* PersistentQueue/EMPTY: one object */
+  static V empty;
+  V q = __atomic_load_n(&empty, __ATOMIC_ACQUIRE);
+  if (q) return q;
+  q = queue_make(0, NIL, NIL);
+  V none = NULL;
+  if (!__atomic_compare_exchange_n(&empty, &none, q, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return none;
+  rt_gc_add_root(&empty, sizeof empty);
+  return q;
+}
 
 static V queue_conj(V c, V x) {
   Queue *q = (Queue *)c;
@@ -748,7 +780,7 @@ V rt_conj(V c, V x) {
   case T_SET: return set_conj(c, x);
   case T_INSTANCE:
     if (rt_is_record(c)) return rt_record_with(c, rt_conj(rt_record_map(c), x));
-    break;
+    return rt_icall(c, IM_cons, "clojure.lang.IPersistentCollection", 1, x);
   case T_AMAP: case T_HMAP: {
     if (x == NIL) return c;
     if (rt_type(x) == T_VECTOR) {
@@ -784,7 +816,12 @@ V rt_vec(V c) {
 V rt_get3(V m, V k, V nf) {
   switch (rt_type(m)) {
   case T_AMAP: case T_HMAP: return map_get(m, k, nf);
-  case T_INSTANCE: if (rt_is_record(m)) return map_get(rt_record_map(m), k, nf); return nf;
+  case T_INSTANCE:
+    if (rt_is_record(m)) return map_get(rt_record_map(m), k, nf);
+    if (rt_imethod(m, IM_valAt)) return rt_icall(m, IM_valAt, "clojure.lang.ILookup", 2, k, nf);
+    if ((rt_iflags(m) & IF_SET) && TRUTHY(rt_icall(m, IM_contains, "clojure.lang.IPersistentSet", 1, k)))
+      return rt_icall(m, IM_get, "clojure.lang.IPersistentSet", 1, k);
+    return nf;
   case T_SET: {
     V mm = ((Set *)m)->map;
     if (mm->tag == T_AMAP) {
@@ -794,23 +831,23 @@ V rt_get3(V m, V k, V nf) {
     return map_get(mm, k, nf);
   }
   case T_VECTOR: {
-    if (rt_type(k) != T_LONG) return nf;
+    if (rt_type(k = rt_num_norm(k)) != T_LONG) return nf;
     int64_t i = rt_to_i64(k);
     Vector *v = (Vector *)m;
     return (i >= 0 && i < v->count) ? v->buf->items[i] : nf;
   }
   case T_STRING: {
-    if (rt_type(k) != T_LONG) return nf;
+    if (rt_type(k = rt_num_norm(k)) != T_LONG) return nf;
     int64_t i = rt_to_i64(k);
     return (i >= 0 && i < rt_count_c(m)) ? rt_nth2(m, k) : nf;
   }
   case T_ARRAY: {
-    if (rt_type(k) != T_LONG) return nf;
+    if (rt_type(k = rt_num_norm(k)) != T_LONG) return nf;
     int64_t i = rt_to_i64(k);
     return (i >= 0 && i < ((Array *)m)->n) ? ((Array *)m)->items[i] : nf;
   }
   case T_PARR: {
-    if (rt_type(k) != T_LONG) return nf;
+    if (rt_type(k = rt_num_norm(k)) != T_LONG) return nf;
     int64_t i = rt_to_i64(k);
     return (i >= 0 && i < ((PArr *)m)->n) ? rt_parr_get(m, i) : nf;
   }
@@ -823,9 +860,11 @@ V rt_assoc(V m, V k, V v) {
   switch (rt_type(m)) {
   case T_NIL: return map_assoc(empty_map(), k, v);
   case T_AMAP: case T_HMAP: return map_assoc(m, k, v);
-  case T_INSTANCE: if (rt_is_record(m)) return rt_record_with(m, map_assoc(rt_record_map(m), k, v)); break;
+  case T_INSTANCE:
+    if (rt_is_record(m)) return rt_record_with(m, map_assoc(rt_record_map(m), k, v));
+    return rt_icall(m, IM_assoc, "clojure.lang.Associative", 2, k, v);
   case T_VECTOR:
-    if (rt_type(k) != T_LONG) rt_error("java.lang.IllegalArgumentException", "Key must be integer");
+    if (rt_type(k = rt_num_norm(k)) != T_LONG) rt_error("java.lang.IllegalArgumentException", "Key must be integer");
     return vec_assoc(m, rt_to_i64(k), v);
   }
   bad_type("assoc", m);
@@ -849,7 +888,7 @@ V rt_dissoc(V m, V k) {
         if (rt_equiv(rt_nth2(basis, FIX(i)), k)) return nm;
       return rt_record_with(m, nm);
     }
-    break;
+    return rt_icall(m, IM_without, "clojure.lang.IPersistentMap", 1, k);
   }
   bad_type("dissoc", m);
 }
@@ -860,6 +899,7 @@ V rt_dissoc_n(int n, V *a) {
 }
 V rt_disj(V s, V k) {
   if (s == NIL) return NIL;
+  if (rt_type(s) == T_INSTANCE) return rt_icall(s, IM_disjoin, "clojure.lang.IPersistentSet", 1, k);
   if (rt_type(s) != T_SET) bad_type("disj", s);
   V m = ((Set *)s)->map;
   V nm = map_dissoc(m, k);
@@ -874,19 +914,24 @@ V rt_contains_p(V m, V k) {
   switch (rt_type(m)) {
   case T_NIL: return FALSE_V;
   case T_AMAP: case T_HMAP: return BOOL(map_has(m, k));
-  case T_INSTANCE: if (rt_is_record(m)) return BOOL(map_has(rt_record_map(m), k)); break;
+  case T_INSTANCE:
+    if (rt_is_record(m)) return BOOL(map_has(rt_record_map(m), k));
+    if (rt_imethod(m, IM_containsKey)) return BOOL(TRUTHY(rt_icall(m, IM_containsKey, "clojure.lang.Associative", 1, k)));
+    if (rt_imethod(m, IM_contains)) return BOOL(TRUTHY(rt_icall(m, IM_contains, "clojure.lang.IPersistentSet", 1, k)));
+    break;
   case T_SET: return BOOL(map_has(((Set *)m)->map, k));
   case T_VECTOR: case T_STRING: case T_ARRAY: case T_PARR: {
-    if (rt_type(k) != T_LONG) return FALSE_V;
+    if (rt_type(k = rt_num_norm(k)) != T_LONG) return FALSE_V;
     int64_t i = rt_to_i64(k);
     return BOOL(i >= 0 && i < rt_count_c(m));
   }
   }
   rt_error("java.lang.IllegalArgumentException", "contains? not supported on type: %s",
-           rt_cstr(((Named *)rt_type_of(m))->name));
+           rt_type_name(m));
 }
 V rt_find(V m, V k) {
   if (rt_is_record(m)) m = rt_record_map(m);
+  else if (rt_type(m) == T_INSTANCE) return rt_icall(m, IM_entryAt, "clojure.lang.Associative", 1, k);
   int t = rt_type(m);
   if ((t == T_AMAP || t == T_HMAP) && map_has(m, k)) return rt_map_entry(k, map_get(m, k, NIL));
   if (t == T_VECTOR && TRUTHY(rt_contains_p(m, k))) return rt_map_entry(k, rt_nth2(m, k));
@@ -932,6 +977,7 @@ V rt_peek(V c) {
   case T_EMPTY: return NIL;
   case T_CONS: return ((Cons *)c)->first;
   case T_QUEUE: return rt_first(((Queue *)c)->front);
+  case T_INSTANCE: return rt_icall(c, IM_peek, "clojure.lang.IPersistentStack", 0);
   }
   bad_type("peek", c);
 }
@@ -946,6 +992,7 @@ V rt_pop(V c) {
   case T_EMPTY: rt_error("java.lang.IllegalStateException", "Can't pop empty list");
   case T_CONS: { V r = ((Cons *)c)->rest; return r ? r : EMPTY_V; }
   case T_QUEUE: return queue_pop(c);
+  case T_INSTANCE: return rt_icall(c, IM_pop, "clojure.lang.IPersistentStack", 0);
   }
   bad_type("pop", c);
 }
@@ -965,6 +1012,7 @@ V rt_empty(V c) {
   case T_INSTANCE:
     if (rt_is_record(c))
       rt_error("java.lang.UnsupportedOperationException", "Can't create empty: %s", rt_instance_class(c));
+    if (rt_imethod(c, IM_empty)) return rt_icall(c, IM_empty, "clojure.lang.IPersistentCollection", 0);
     break;
   case T_SET: return set_make(empty_map());
   case T_QUEUE: return rt_queue_empty();
@@ -973,6 +1021,7 @@ V rt_empty(V c) {
   return NIL;
 }
 V rt_rseq(V c) {
+  if (rt_type(c) == T_INSTANCE) return rt_icall(c, IM_rseq, "clojure.lang.Reversible", 0);
   if (rt_type(c) != T_VECTOR) bad_type("rseq", c);
   int64_t n = ((Vector *)c)->count;
   return n ? vseq_make(c, n - 1, T_RSEQ) : NIL;
@@ -1070,6 +1119,8 @@ V rt_unreduced(V v) { return rt_type(v) == T_REDUCED ? ((Reduced *)v)->val : v; 
 
 V rt_reduce3(V f, V acc, V coll) {
   V args[2];
+  if (rt_type(coll) == T_INSTANCE && rt_imethod(coll, IM_reduce))   /* IReduceInit */
+    return rt_call(rt_imethod(coll, IM_reduce), 3, (V[]){coll, f, acc});
   if (rt_type(coll) == T_VECTOR) {
     Vector *v = (Vector *)coll;
     for (int64_t i = 0; i < v->count; i++) {
@@ -1097,6 +1148,8 @@ V rt_reduce2(V f, V coll) {
 
 V rt_reduce_kv(V f, V acc, V m) {
   if (m == NIL) return acc;
+  if (rt_type(m) == T_INSTANCE && rt_imethod(m, IM_kvreduce))      /* IKVReduce */
+    return rt_call(rt_imethod(m, IM_kvreduce), 3, (V[]){m, f, acc});
   if (rt_type(m) == T_VECTOR) {
     Vector *v = (Vector *)m;
     for (int64_t i = 0; i < v->count; i++) {
@@ -1144,9 +1197,13 @@ V rt_deref(V r) {
   }
   bad_type("deref", r);
 }
-V rt_reset(V a, V v) { Atom *at = as_atom(a); validate(at, v); __atomic_store_n(&at->val, v, __ATOMIC_SEQ_CST); return v; }
+#define IATOM "clojure.lang.IAtom"
+V rt_reset(V a, V v) {
+  if (rt_type(a) == T_INSTANCE) return rt_icall(a, IM_reset, IATOM, 1, v);
+  Atom *at = as_atom(a); validate(at, v); __atomic_store_n(&at->val, v, __ATOMIC_SEQ_CST); return v; }
 V rt_vreset(V a, V v) { as_atom(a)->val = v; return v; }
 V rt_reset_vals(V a, V v) {
+  if (rt_type(a) == T_INSTANCE) return rt_icall(a, IM_resetVals, "clojure.lang.IAtom2", 1, v);
   Atom *at = as_atom(a);
   validate(at, v);
   V old = __atomic_exchange_n(&at->val, v, __ATOMIC_SEQ_CST);
@@ -1164,8 +1221,19 @@ static V swap_compute(int n, V *a, V old) {
 }
 /* swap! retries until no other thread changed the atom meanwhile, so f may
    run more than once (as in Clojure). */
+/* (swap! x f args...) on an IAtom: x.swap(f, a, b, more) as on the JVM */
+static V iatom_swap(int m, int n, V *a) {
+  if (n <= 5) {
+    V f = rt_imethod(a[0], m);
+    if (!f) rt_icall(a[0], m, IATOM, 0);   /* throws */
+    return rt_call(f, n, a);
+  }
+  V more = rt_list_from_array(n - 4, a + 4);
+  return rt_icall(a[0], m, IATOM, 4, a[1], a[2], a[3], more);
+}
 V rt_swap_n(int n, V *a) {
   if (n < 2) rt_error("clojure.lang.ArityException", "Wrong number of args (%d) passed to: clojure.core/swap!", n);
+  if (rt_type(a[0]) == T_INSTANCE) return iatom_swap(IM_swap, n, a);
   Atom *at = as_atom(a[0]);
   for (;;) {
     V old = atom_get(at);
@@ -1176,6 +1244,7 @@ V rt_swap_n(int n, V *a) {
 }
 V rt_swap_vals_n(int n, V *a) {
   if (n < 2) rt_error("clojure.lang.ArityException", "Wrong number of args (%d) passed to: clojure.core/swap-vals!", n);
+  if (rt_type(a[0]) == T_INSTANCE) return iatom_swap(IM_swapVals, n, a);
   Atom *at = as_atom(a[0]);
   for (;;) {
     V old = atom_get(at);
@@ -1184,6 +1253,7 @@ V rt_swap_vals_n(int n, V *a) {
   }
 }
 V rt_cas(V a, V old, V nv) {
+  if (rt_type(a) == T_INSTANCE) return rt_icall(a, IM_compareAndSet, IATOM, 2, old, nv);
   Atom *at = as_atom(a);
   if (atom_get(at) != old) return FALSE_V;
   validate(at, nv);

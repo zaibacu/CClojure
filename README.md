@@ -37,7 +37,7 @@ cclojure takes the opposite approach. It implements a subset of Clojure on
 a small C runtime and turns Clojure code into ordinary C. That makes
 possible what native-image is bad at:
 
-- **Tiny binaries.** `(println "hi")` builds to about 70 KB, and a program
+- **Tiny binaries.** `(println "hi")` builds to about 130 KB, and a program
   contains only the library code it can reach.
 - **Fast builds.** A few seconds, most of it the compiler's JVM starting.
 - **Living inside C projects.** `cclj lib` builds a static or shared library
@@ -54,7 +54,7 @@ will not compile, and a few behaviours differ.
 
 | | GraalVM native-image | cclojure |
 | --- | --- | --- |
-| Language | All of Clojure: protocols, `deftype`, BigInt, sorted collections | A subset: ~300 core functions, protocols, records, `deftype` and `reify`; no BigInt or Java interfaces beyond a few (see [Not supported](#not-supported)) |
+| Language | All of Clojure: protocols, `deftype`, BigInt, sorted collections | A subset: ~300 core functions, protocols, records, `deftype` and `reify` with Clojure's collection interfaces, sorted collections; BigInt and BigDecimal (see [Not supported](#not-supported)) |
 | Libraries | Most of the Clojure and Java ecosystem, with some configuration | Your own Clojure code, plus C libraries |
 | Threads | Real JVM threads: futures, agents, refs, core.async | Real POSIX threads: futures, promises, `pmap`, agents, `locking`, refs (with a global transaction lock); no core.async |
 | Binary size | Tens of MB | 70–100 KB for small programs |
@@ -86,6 +86,7 @@ APIs, and for targets where only a C compiler is available.
 bin/cclj build   prog.clj [-o prog] [--src DIR] [--cc clang] [--keep-c]   # native executable
 bin/cclj compile prog.clj [-o prog.c] [--src DIR]                        # C source only
 bin/cclj run     prog.clj [--src DIR] [args...]                          # build in a temp dir and run
+bin/cclj test    [file|dir...] [-n NS]                                    # build and run clojure.test tests
 bin/cclj lib     a.clj... [-o libx.a|libx.so|libx.dylib] [--prefix x] [--src DIR]   # C library + x.h
 bin/cclj runtime DIR                                                     # copy the runtime sources
 ```
@@ -158,7 +159,7 @@ location with `CCLJ_CACHE`).
 Every library function is its own statically initialized object, compiled
 with `-ffunction-sections -fdata-sections`, and programs are linked with dead
 stripping. An executable therefore contains only the library functions it can
-reach: `(println "hi")` builds to about 70 KB, and `examples/hello.clj`, which
+reach: `(println "hi")` builds to about 130 KB, and `examples/hello.clj`, which
 uses `map`, links 14 of the library's 229 functions.
 
 A program runs its top-level forms in order. If it defines `-main`, `-main` is
@@ -202,9 +203,9 @@ cd my-app && cclj build src/app/main.clj -o app
   zlib with `(c/link "z")` needs nothing from its users.
 - **What compiles**: libraries go through the same compiler as programs, so
   only those within the [supported subset](#what-is-supported) work: no
-  Java interop beyond the common cases, and types implement protocols but
-  only three Java interfaces. Most Clojars libraries go beyond that and
-  won't compile. Libraries written for
+  Java interop beyond the common cases, and types implement protocols and
+  Clojure's own interfaces but no other Java ones. Most Clojars libraries
+  go beyond that and won't compile. Libraries written for
   cclojure, or `.cljc` code with a `:cclj` branch, do.
 - **Launcher**: `bin/cclj` runs the compiler on its own classpath, so the
   project's `deps.edn` decides what the program is built from, never what
@@ -511,16 +512,75 @@ clojure -M -m cclojure.main run examples/threads.clj
   `clojure.lang.ISeq`, `java.util.Map`, `clojure.lang.Atom` and exception
   classes. Dispatch tries the value's own class, then its interfaces, then
   `Object`, as on the JVM. `satisfies?` and `extends?` work.
-- **Java interfaces**: types can implement `Object` (`toString`, used by
-  `str`), `clojure.lang.IDeref` (`deref`, so `@x` works) and
-  `clojure.lang.IFn` (`invoke`, so the object can be called). Others are a
-  compile error.
+- **Java interfaces**: a `deftype`, `defrecord` or `reify` can implement
+  the interfaces Clojure's own collections and references are built on,
+  and the core functions call their methods, as on the JVM:
+  - `ILookup` (`valAt`), `Counted`, `Seqable`, `IPersistentCollection`
+    (`cons`, `empty`, `equiv`), `Associative`, `IPersistentMap`
+    (`assocEx`, `without`), `IPersistentSet` (`disjoin`, `contains`,
+    `get`), `IPersistentStack`, `IPersistentVector`, `IPersistentList`,
+    `ISeq` (`first`, `next`, `more`), `Indexed`, `Reversible`, `Sorted`
+    (`subseq` and `rsubseq` work on the type), `Sequential` and
+    `MapEquivalence`.
+  - `IFn`, `IDeref`, `IPending`, `IAtom`/`IAtom2` (`swap!`, `reset!` and
+    `compare-and-set!` call them), `IMeta`/`IObj`, `IHashEq`,
+    `IReduceInit`/`IKVReduce` (`reduce` and `reduce-kv` call them),
+    `Comparable` (`compare`, `sort`), and `Object` (`toString`, `equals`,
+    `hashCode`).
+  - `java.util.Map`, `Set`, `List`, `Collection`, `Iterable` and
+    `Iterator` are accepted, and their methods kept but unused.
+
+  Interfaces may be named in full or by their simple name. `map?`, `set?`,
+  `sorted?`, `seq?`, `counted?` and the other predicates follow from them.
+  A map or set type prints as Clojure's do. A type with no `equiv` or
+  `equals` is compared as the map, set or sequence it is.
+  `(.valAt x k)` and the other interface methods can be called directly.
+  An interface not in this list is a compile error.
 - **Dispatch** is cached per protocol and type. A call costs about 6–8 ns;
   a plain function call with a map lookup costs about 5 ns, and the JVM
   2–3 ns. Extending a protocol while other threads call it is safe.
 
-`test/programs/22_protocols.clj` covers all of this and prints the same as
-JVM Clojure.
+`test/programs/22_protocols.clj` and `23_collection_types.clj` cover all
+of this and print the same as JVM Clojure.
+
+**Sorted collections** (`sorted-map`, `sorted-map-by`, `sorted-set`,
+`sorted-set-by`, `subseq`, `rsubseq`) are deftypes over a persistent AVL
+tree, written in the prelude with the interfaces above. They are
+`clojure.lang.PersistentTreeMap` and `PersistentTreeSet`, `=` to hash maps
+and sets with the same contents, and hash as those do. A comparator may
+return a number or a boolean, as on the JVM. They are 2–3× slower than
+the JVM's. Building a 200,000-entry map takes 215 ms there and 100 ms on
+the JVM; reading it all back takes 54 ms and 50 ms.
+
+## Testing with clojure.test
+
+```
+bin/cclj test                          # the *_test.clj and *_test.cljc files under test/
+bin/cclj test test/app/core_test.clj   # one file
+bin/cclj test -n app.core-test         # one namespace
+```
+
+This compiles the test namespaces, and what they require, into one native
+program and runs it; the exit status is 1 if a test fails. Sources are found
+as for `build`: `--src DIR`, or `deps.edn` (with `-A:alias` for the aliases
+tests need).
+
+`clojure.test` is available to any program: `deftest`, `is` (with `thrown?`,
+`thrown-with-msg?`, `instance?`), `are`, `testing`, `use-fixtures`,
+`with-test`, `test-ns-hook`, `run-tests` and the other functions that run
+tests, `report` and `do-report`, and assertions of your own as methods of
+`assert-expr` (evaluated by the compiler, like macros). The reports read as
+on the JVM. The differences:
+
+- There are no vars at run time: a test is a value that runs when called,
+  `#'a-test` is that value, and its `meta` has `:name`, `:ns` (a symbol),
+  `:file`, `:line`, `:test` and the metadata of the name. `test-vars` and
+  `report`'s `:var` work with it.
+- The tests of a namespace run in the order they are defined.
+- An error shows the exception, its data and its causes, without a stack
+  trace. Its line is the assertion's or, for an exception outside any
+  assertion, the `deftest`'s.
+- One namespace that does not compile stops them all; `-n` picks others.
 
 ## What is supported
 
@@ -538,13 +598,27 @@ JVM Clojure.
   `defmulti`/`defmethod`, and protocols and types (see
   [Protocols and types](#protocols-and-types)).
 - Data: 63-bit integers (fixnums) with boxed 64-bit overflow, and
-  `ArithmeticException` on overflow just like Clojure; doubles; ratios;
+  `ArithmeticException` on overflow just like Clojure; BigInt and BigInteger
+  (`1N`, `+'`, `*'`, ...), BigDecimal (`1.5M`, `with-precision`), their
+  arithmetic methods; doubles; ratios;
   strings (UTF-8); characters; keywords; symbols; lists; vectors; hash maps
   (small array maps keep insertion order, larger ones are a HAMT); hash sets;
   lazy sequences; atoms; volatiles; delays; transducers; futures, promises,
   agents and refs (see [Threads](#threads)).
 - About 300 `clojure.core` functions, plus `clojure.string`, `clojure.set`,
-  `clojure.walk` and most of `clojure.java.io`.
+  `clojure.walk`, `clojure.edn` and most of `clojure.java.io`.
+- `clojure.edn/read-string` and `read` (from a `PushbackReader`, one form at
+  a time), with `:readers`, `:default` and `:eof`, `#inst`, `#uuid` and the
+  JVM reader's error messages. `1N`, `1.5M` and integers
+  beyond 64 bits read as BigInt and BigDecimal.
+- `print-method`: methods for your own types, built-in classes and
+  interfaces are used by everything that prints, at any depth.
+- Class names as values: `(= String (class x))`, `(defmethod size String
+  [s] ...)`. As on the JVM, they are what `class` returns; here that is a
+  symbol, and multimethods don't look at superclasses (`print-method`
+  does).
+- `java.util.Date` as what `#inst` reads: `(Date.)`, `(Date. ms)`,
+  `.getTime`, `inst?`, `inst-ms`, printing and comparing.
 - Regular expressions with `java.util.regex`'s syntax and matching rules,
   by the runtime's own backtracking engine (`regex.c`): lazy and possessive
   quantifiers, atomic groups, lookahead and lookbehind, backreferences, named
@@ -556,7 +630,8 @@ JVM Clojure.
 - Primitive arrays: `byte-array` … `double-array`, `aget`/`aset`/`alength`,
   `aclone`, `areduce`/`amap`, `System/arraycopy`, `java.util.Arrays`'
   `copyOf`/`copyOfRange`/`fill`/`equals`. `byte`, `short`, `int`, `char` and
-  `float` check their range as Clojure does; `unchecked-*` wrap.
+  `float` check their range as Clojure does; `unchecked-*` wrap, at 64 bits
+  and (`unchecked-add-int`, ...) at 32.
 - I/O as `java.io` has it: input and output streams, readers and writers
   (UTF-8, ISO-8859-1, US-ASCII), `File`, `FileInputStream`,
   `ByteArrayOutputStream`, `StringWriter`, buffered and pushback streams;
@@ -575,10 +650,12 @@ JVM Clojure.
   class with an `=` payload, hashes and `compare`s by the payload, and
   `(register-host-class!* cls {:str f :print f :compare f :inst-ms f})`
   gives its class `str`, printing, a comparator and `inst?`/`inst-ms`.
-- Java interop for the common cases: `Math/*`, `System/*`,
-  `Integer/parseInt` and friends, string methods such as `.toUpperCase`,
+- Java interop for the common cases: `Math/*` (the last digit of `sin`,
+  `cbrt` and the like is the C library's; `StrictMath/log` is Java's),
+  `System/*`, the statics of `Long`, `Integer`, `Double` and `Character` for
+  parsing, bits and digits, string methods such as `.toUpperCase`,
   exception constructors (`(Exception. "msg")`, `(Exception. "msg" cause)`),
-  `ex-info`, `instance?` on common classes, `StringBuilder` (`.append`,
+  `ex-info`, `instance?` on common classes and interfaces, `StringBuilder` (`.append`,
   `.length`, `.setLength`, `.toString`, `str`), and `line-seq` over `*in*`
   or a `clojure.java.io/reader`.
 - Exceptions are named by their JVM classes, and `catch` follows the JVM's
@@ -594,7 +671,9 @@ JVM Clojure.
 
 Printing follows Clojure: `pr`, `prn`, `println`, `str` and `format` produce
 the same text the JVM does (double formatting, `##Inf`, string escapes, map
-punctuation). The test suite checks this.
+punctuation). The test suite checks this. `format` has the conversions `d f e g x o s c b n`
+with their flags, widths, precisions and argument indexes (`%2$s`, `%<s`),
+and rounds as `java.util.Formatter` does; no dates (`%t`).
 
 ### Macros
 
@@ -612,15 +691,23 @@ with `*out*` and `*err*` discarded and an empty `*in*`.
 
 - General Java interop (C interop is the native equivalent; see "Calling
   C"), including Java interfaces in `deftype`, `defrecord` and `reify`
-  beyond `Object` (`toString`), `IDeref` and `IFn`; `definterface`,
-  `proxy`, `gen-class`.
+  beyond Clojure's own (see [Protocols and types](#protocols-and-types));
+  `definterface`, `proxy`, `gen-class`.
 - Mutable `deftype` fields (`^:volatile-mutable`); use an atom.
 - core.async, executors and the rest of `java.util.concurrent`.
-- `eval` and `read-string` at runtime.
-- BigInt/BigDecimal (`1N`, `1M`); integer overflow throws instead.
-- Sorted collections (`sorted-map`, `sorted-set`), `vector-of`.
-- `clojure.test`.
-- Metadata: it is accepted and ignored, except `^:private`.
+- `eval`, and `clojure.core/read-string` at runtime (`clojure.edn/read-string`
+  works).
+- Parts of `java.math`: prime tests and random BigIntegers, `sqrt`, the
+  `...ValueExact` methods. A `RoundingMode` is a symbol (`'HALF_UP`) and a
+  `MathContext` a vector (`[10 HALF_UP]`), though both are written as on the
+  JVM.
+- Primitive vectors: `vector-of` makes a plain vector.
+- `clojure.test.junit` and `clojure.test.tap`; stack traces, so also in test
+  reports (see [Testing with clojure.test](#testing-with-clojuretest)).
+- Metadata: it is accepted and ignored, except `^:private`. Only types
+  implementing `IMeta`/`IObj` keep it (`meta` and `with-meta` call them).
+- `*print-length*`, `*print-level*`, `*print-meta*` and friends can be
+  bound, but printing ignores them.
 - Loading code at runtime: `require` and `use` must be top-level forms with
   quoted literal specs, and are resolved at compile time; `load`,
   `load-file` and `in-ns` are not supported.
@@ -633,6 +720,8 @@ Behavioural differences from the JVM:
   units, so results differ only for characters outside the BMP. Regex match
   offsets count code points too, and an empty match never falls between
   the two halves of a surrogate pair.
+- A namespace is its name, a symbol: `*ns*` is the one the code is in, and
+  `ns-name` and `the-ns` return the symbol.
 - Thread-local bindings are keyed by the var's name: `get-thread-bindings`
   returns a map of symbols, and `with-bindings` takes such a map (not one
   keyed by `#'vars`).
@@ -664,7 +753,8 @@ source ──read──▶ forms ──macroexpand──▶ ──analyze──�
 | `src/cclojure/emit.clj` | AST → C, one module (and header) per namespace |
 | `src/cclojure/prims.clj` | the core functions implemented in C, with their arities |
 | `resources/cclojure/prelude.clj` | the rest of `clojure.core` (and `clojure.set`, `clojure.walk`, ...), written in Clojure; compiled into `clojure_core.c`/`.h` etc. |
-| `resources/cclojure/runtime/` | the C runtime: `cclj.h`, `gc.c` (collector, thread registry), `core.c`, `coll.c`, `str.c`, `ffi.c` (C interop), `thread.c` (futures, agents, refs, bindings) |
+| `resources/cclojure/lib/` | namespaces compiled only into programs that require them: `clojure.test`, whose macros are in `src/cclojure/test_macros.clj` |
+| `resources/cclojure/runtime/` | the C runtime: `cclj.h`, `gc.c` (collector, thread registry), `core.c`, `num.c` (the numeric tower: longs, ratios, BigInt, BigDecimal), `coll.c`, `str.c`, `ffi.c` (C interop), `thread.c` (futures, agents, refs, bindings), `proto.c` (protocols, types), `edn.c` (the EDN reader, dates), `jdk.c` (statics of `Math`, `Long`, `Double`, `Character`, Base64) |
 
 Key design points:
 

@@ -47,6 +47,8 @@ enum {
   T_TYPE,      /* a defrecord / deftype / reify type (proto.c) */
   T_INSTANCE,  /* an instance of one */
   T_PROTOCOL,
+  T_BIG,       /* clojure.lang.BigInt, java.math.BigInteger (num.c) */
+  T_DEC,       /* java.math.BigDecimal */
   T_NTYPES
 };
 
@@ -76,7 +78,12 @@ static inline int rt_type(V v) {
 
 typedef struct { Obj h; int64_t v; } Long;
 typedef struct { Obj h; double d; } Double;
-typedef struct { Obj h; int64_t num, den; } Ratio;
+typedef struct { Obj h; V num, den; } Ratio;        /* longs, or T_BIG beyond them; den > 1 */
+/* clojure.lang.BigInt or java.math.BigInteger (aux): a sign and a magnitude
+   in 32-bit limbs, the least first (num.c) */
+enum { BIG_INT, BIG_JAVA };
+typedef struct { Obj h; int64_t sign, n; uint32_t d[]; } Big;
+typedef struct { Obj h; V unscaled; int64_t scale; } Dec;   /* java.math.BigDecimal */
 typedef struct { Obj h; uint32_t cp; } Char;
 typedef struct { Obj h; int64_t len; int64_t ncp; char data[]; } Str;   /* ncp<0: unknown */
 typedef struct { Obj h; V ns; V name; } Named;                          /* keyword / symbol */
@@ -239,7 +246,7 @@ int rt_main(int argc, char **argv, void (*program)(void));
 void rt_exit(int code) __attribute__((noreturn));
 extern V rt_command_line_args;
 
-typedef struct rt_handler { jmp_buf jb; struct rt_handler *prev; int out_depth; int realizing; } rt_handler;
+typedef struct rt_handler { jmp_buf jb; struct rt_handler *prev; int out_depth; int realizing; V bindings, binding_stack; } rt_handler;
 
 /* ------------------------------------------------------------------ */
 /* Threads (gc.c, thread.c)                                            */
@@ -330,11 +337,14 @@ void rt_thread_resume(void *stack_bottom);
 #define RT_SETJMP(b) _setjmp(b)
 static inline void rt_push_handler(rt_handler *h) {
   rt_thread *t = rt_self;
-  h->prev = t->handlers; h->out_depth = t->out_depth; h->realizing = t->nrealizing; t->handlers = h;
+  h->prev = t->handlers; h->out_depth = t->out_depth; h->realizing = t->nrealizing;
+  h->bindings = t->bindings; h->binding_stack = t->binding_stack; t->handlers = h;
 }
 static inline void rt_pop_handler(rt_handler *h) { rt_handlers = h->prev; }
 void rt_throw(V e) __attribute__((noreturn));
 void rt_error(const char *cls, const char *fmt, ...) __attribute__((noreturn));
+#define ARITY_ATLEAST(n, k, name) \
+  if ((n) < (k)) rt_error("clojure.lang.ArityException", "Wrong number of args (%d) passed to: clojure.core/" name, n)
 V rt_ex_info(V msg, V data);
 V rt_ex_info3(V msg, V data, V cause);
 V rt_make_exception(const char *cls, V msg);
@@ -343,6 +353,10 @@ V rt_ex_data(V e);
 V rt_ex_cause(V e);
 bool rt_exc_matches(V e, const char *cls);
 V rt_exc_instance_p(V e, V cls);
+void rt_exc_text(Buf *b, V e);                   /* Throwable.toString: "class: message" */
+static inline bool rt_exc_is(V x, const char *cls) {   /* x is an exception, of that class */
+  return rt_type(x) == T_EXC && rt_exc_matches(x, cls);
+}
 V rt_make_exception3(V cls, V msg, V cause);
 V rt_exc_class(V e);
 
@@ -386,6 +400,26 @@ static inline V rt_sub(V a, V b) {
 }
 static inline V rt_inc(V a) { return rt_add(a, FIX(1)); }
 static inline V rt_dec(V a) { return rt_sub(a, FIX(1)); }
+/* unchecked-add &c.: two longs wrap around; anything else as the checked one */
+static inline V rt_wrap_add(V a, V b) {
+  intptr_t r;
+  if (IS_FIX(a) && IS_FIX(b) && !__builtin_add_overflow((intptr_t)a, (intptr_t)b - 1, &r)) return (V)r;
+  if (rt_type(a) == T_LONG && rt_type(b) == T_LONG)
+    return rt_from_i64((int64_t)((uint64_t)rt_to_i64(a) + (uint64_t)rt_to_i64(b)));
+  return rt_add(a, b);
+}
+static inline V rt_wrap_sub(V a, V b) {
+  intptr_t r;
+  if (IS_FIX(a) && IS_FIX(b) && !__builtin_sub_overflow((intptr_t)a, (intptr_t)b - 1, &r)) return (V)r;
+  if (rt_type(a) == T_LONG && rt_type(b) == T_LONG)
+    return rt_from_i64((int64_t)((uint64_t)rt_to_i64(a) - (uint64_t)rt_to_i64(b)));
+  return rt_sub(a, b);
+}
+static inline V rt_wrap_mul(V a, V b) {
+  if (rt_type(a) == T_LONG && rt_type(b) == T_LONG)
+    return rt_from_i64((int64_t)((uint64_t)rt_to_i64(a) * (uint64_t)rt_to_i64(b)));
+  return rt_mul(a, b);
+}
 static inline int rt_numcmp(V a, V b) {
   if (IS_FIX(a) && IS_FIX(b)) { intptr_t x = (intptr_t)a, y = (intptr_t)b; return (x > y) - (x < y); }
   return rt_numcmp_slow(a, b);
@@ -418,6 +452,9 @@ V rt_odd_p(V a);
 V rt_abs(V a);
 V rt_number_p(V a);
 V rt_integer_p(V a);
+V rt_int_p(V a);                       /* a long */
+V rt_decimal_p(V a);
+V rt_big_p(V kind, V a);
 V rt_double_p(V a);
 V rt_ratio_p(V a);
 V rt_rational_p(V a);
@@ -426,6 +463,39 @@ V rt_to_long(V a);
 V rt_to_dbl(V a);
 V rt_numerator(V a);
 V rt_denominator(V a);
+/* +' -' *': a BigInt where a long overflows */
+V rt_add_p(V a, V b);
+V rt_sub_p(V a, V b);
+V rt_mul_p(V a, V b);
+V rt_neg_p_(V a);
+V rt_add_p_n(int n, V *a);
+V rt_sub_p_n(int n, V *a);
+V rt_mul_p_n(int n, V *a);
+bool rt_is_num(V a);
+bool rt_num_equiv(V a, V b);
+uint32_t rt_num_hash(V v);
+V rt_num_norm(V v);                    /* a big integer that fits as the long it is */
+bool rt_long_fits(V v, int64_t *out);
+V rt_big_lit(const char *digits, int radix, bool neg, int kind);   /* kind -1: a long if it fits */
+V rt_dec_lit(const char *s);
+V rt_bigint(V x);
+V rt_biginteger(V x);
+V rt_bigdec(V x);
+V rt_rationalize(V x);
+V rt_new_decimal(V x, V scale);
+V rt_decimal_value_of(V x, V scale);
+V rt_new_biginteger(V x, V y);
+V rt_big_bytes(V x);
+void rt_big_text(Buf *b, V v);
+void rt_dec_text(Buf *b, V v);
+char *rt_big_digits(V v, int radix);             /* malloc'ed, as the next */
+char *rt_dec_digits(V v, int64_t *point);
+bool rt_dec_negative(V v);
+enum { BN_ADD, BN_SUB, BN_MUL, BN_DIV, BN_REM, BN_QUOT, BN_MOD, BN_GCD, BN_AND, BN_OR, BN_XOR, BN_NOT, BN_MODPOW,
+       BN_MODINV, BN_SHL, BN_SHR, BN_BITLEN, BN_BITCOUNT, BN_TESTBIT, BN_TEXT, BN_POW, BN_NEG, BN_ABS, BN_SIGNUM,
+       BN_SCALE, BN_PRECISION, BN_UNSCALED, BN_SETSCALE, BN_STRIP, BN_PLAIN, BN_POINTLEFT, BN_POINTRIGHT,
+       BN_SCALE10, BN_ROUND, BN_TOBIG };
+V rt_bn(int op, V a, V b, V c, V d);
 V rt_bit_and(V a, V b);
 V rt_bit_or(V a, V b);
 V rt_bit_xor(V a, V b);
@@ -441,6 +511,35 @@ V rt_math1(V which, V x);
 V rt_math_pow(V a, V b);
 V rt_math_atan2(V a, V b);
 V rt_math_round(V a);
+/* jdk.c */
+V rt_math2(V which, V x);
+V rt_math_hypot(V a, V b);
+V rt_math_scalb(V a, V n);
+V rt_math_exponent(V a);
+V rt_infinite_p(V x);
+V rt_finite_p(V x);
+V rt_double_bits(V x);
+V rt_bits_double(V x);
+V rt_float_bits(V x);
+V rt_strict_log(V x);
+V rt_bits_float(V x);
+V rt_int_bits(V which, V bits, V x);
+V rt_int_digits(V shift, V bits, V x);
+V rt_long_compare(V a, V b);
+V rt_parse_radix(V s, V radix, V bits);
+V rt_char_type(V c);
+V rt_char_space_p(V c);
+V rt_char_control_p(V c);
+V rt_char_digit(V c, V radix);
+V rt_code_point_str(V n);
+V rt_bytes_get(V b, V i, V n, V little);
+V rt_bytes_put(V b, V i, V n, V little, V x);
+V rt_utf8_error(V b);
+V rt_base64_encode(V b, V url, V pad);
+V rt_base64_decode(V s, V url);
+V rt_str_region_matches(V s, V i, V other, V j, V n);
+V rt_chars_str(V chars, V off, V len);
+V rt_identity_hash(V x);
 V rt_floor_div(V a, V b);
 V rt_parse_long(V s);
 V rt_parse_double(V s);
@@ -485,6 +584,12 @@ V rt_coll_p(V v);
 V rt_sequential_p(V v);
 V rt_associative_p(V v);
 V rt_counted_p(V v);
+V rt_sorted_p(V v);
+V rt_reversible_p(V v);
+V rt_indexed_p(V v);
+V rt_class_p(V v);
+V rt_meta(V x);
+V rt_with_meta(V x, V m);
 V rt_seqable_p(V v);
 V rt_atom_p(V v);
 V rt_type_of(V v);
@@ -514,6 +619,7 @@ V rt_char_code(V v);
 V rt_format_n(int n, V *a);
 V rt_str_upper(V s);
 V rt_str_lower(V s);
+V rt_char_case(V c, V upper);
 V rt_str_trim(V s);
 V rt_str_triml(V s);
 V rt_str_trimr(V s);
@@ -559,6 +665,7 @@ int rt_uc_prop(uint32_t cp);
 int rt_uc_category(uint32_t cp);
 uint32_t rt_uc_lower(uint32_t cp);
 uint32_t rt_uc_upper(uint32_t cp);
+int rt_uc_upper_full(uint32_t cp, uint32_t out[3]);
 V rt_re_pattern2(V s, V flags);
 V rt_re_flags(V re);
 V rt_re_quote(V s);
@@ -733,6 +840,7 @@ V rt_str_get_bytes(V s, V cs);
 V rt_bytes_to_str(V arr, V cs);
 V rt_file_new(V path);
 V rt_file_p(V x);
+V rt_file_list(V dir);
 V rt_file_path(V x);
 V rt_reduce_kv(V f, V init, V m);
 V rt_reduce3(V f, V init, V coll);
@@ -756,6 +864,18 @@ void buf_put(Buf *b, const char *s, size_t n);
 void buf_puts(Buf *b, const char *s);
 void buf_putc(Buf *b, char c);
 void rt_print_to(Buf *b, V v, bool readably);
+void rt_print_plain(Buf *b, V v, bool readably);   /* without v's own print-method */
+V rt_print_table(V methods);             /* the atom of print-method's methods */
+V rt_print_method(V x, V w);             /* (print-method x w) */
+V rt_print_builtin(V x, V w);            /* ... without x's own method */
+V rt_class_method(V methods, V x, bool objects);
+V rt_class_instance_p(V cls, V x);
+V rt_edn_read_string(V opts, V s);       /* edn.c */
+V rt_edn_read(V opts, V in);
+V rt_inst(V ms);                         /* java.util.Date */
+V rt_inst_read(V s);
+V rt_inst_pr(V x);
+V rt_inst_str(V x);
 V rt_println_n(int n, V *a);
 V rt_print_n(int n, V *a);
 V rt_prn_n(int n, V *a);
@@ -805,6 +925,7 @@ V rt_await_n(int n, V *agents);
 V rt_agent_error(V a);
 V rt_restart_agent(V a, V state);
 V rt_monitor_enter(V x);
+V rt_monitor_held_p(V x);
 V rt_monitor_exit(V x);
 V rt_monitor_wait(V x, V ms);
 V rt_monitor_notify(V x);
@@ -834,35 +955,99 @@ void rt_print_future(Buf *b, V v);
 /* Records, deftype, reify and protocols (proto.c)                     */
 /* ------------------------------------------------------------------ */
 enum { TYPE_RECORD, TYPE_DEFTYPE, TYPE_REIFY };
-typedef struct { Obj h; V name; V basis; int64_t kind; const char *cname; } TypeObj;
+
+/* The methods of the Java interfaces a deftype / reify may implement, by
+   name; the core functions call them (see rt_imethod). Names shared by
+   several interfaces (count, seq, cons, ...) are one method. */
+#define RT_IMETHODS(X) \
+  X(toString) X(equals) X(hashCode) X(hasheq) X(deref) X(isRealized) X(invoke) X(applyTo) \
+  X(valAt) X(count) X(seq) X(cons) X(empty) X(equiv) X(containsKey) X(entryAt) X(assoc) \
+  X(assocEx) X(without) X(disjoin) X(contains) X(get) X(peek) X(pop) X(nth) X(rseq) \
+  X(comparator) X(entryKey) X(seqFrom) X(meta) X(withMeta) X(swap) X(reset) X(compareAndSet) \
+  X(swapVals) X(resetVals) X(compareTo) X(close) X(run) X(call) X(first) X(next) X(more) \
+  X(reduce) X(kvreduce) X(hasNext) X(iterator) X(size) X(isEmpty) X(containsValue) X(keySet) \
+  X(values) X(entrySet) X(toArray) X(containsAll) X(remove)
+#define RT_IM_ENUM(n) IM_##n,
+enum { RT_IMETHODS(RT_IM_ENUM) IM_N };
+
+/* What a type is, from the interfaces it implements: what the predicates
+   (map?, sorted?, ...) answer, and how it prints, compares and hashes when
+   it does not say itself. */
+enum {
+  IF_LOOKUP = 1 << 0, IF_COUNTED = 1 << 1, IF_SEQABLE = 1 << 2, IF_COLL = 1 << 3, IF_ASSOC = 1 << 4,
+  IF_MAP = 1 << 5, IF_MAPEQUIV = 1 << 6, IF_SET = 1 << 7, IF_STACK = 1 << 8, IF_INDEXED = 1 << 9,
+  IF_REVERSIBLE = 1 << 10, IF_SORTED = 1 << 11, IF_FN = 1 << 12, IF_DEREF = 1 << 13, IF_SEQUENTIAL = 1 << 14,
+  IF_SEQ = 1 << 15, IF_LIST = 1 << 16, IF_VECTOR = 1 << 17, IF_ATOM = 1 << 18, IF_PENDING = 1 << 19,
+  IF_JSET = 1 << 20, IF_JMAP = 1 << 21, IF_COMPARABLE = 1 << 22
+};
+
+typedef struct { Obj h; V m[IM_N]; } IMethods;   /* fn or NIL, by IM_ */
+/* ifaces: the full names (symbols) of the interfaces it implements, for
+   protocol dispatch; methods: their implementations; flags: IF_ */
+typedef struct {
+  Obj h; V name; V basis; int64_t kind; const char *cname;
+  IMethods *methods; V ifaces; int64_t flags;
+} TypeObj;
 /* data: the map of a record, the field values (a vector) of a deftype;
-   impls: a reify's own methods, {protocol [fn ...]} */
-typedef struct { Obj h; V type; V impls; V data; } Instance;
+   impls: a reify's own protocol methods, {protocol [fn ...]}; methods: a
+   reify's own interface methods (else its type's) */
+typedef struct { Obj h; V type; V impls; V data; IMethods *methods; } Instance;
 #define RT_PROTO_CACHE 16
 typedef struct { Obj h; V name; V methods; V impls; V cache[RT_PROTO_CACHE]; } Protocol;
 static inline bool rt_is_record(V v) {
   return rt_type(v) == T_INSTANCE && ((TypeObj *)((Instance *)v)->type)->kind == TYPE_RECORD;
 }
+static inline TypeObj *rt_itype(V v) { return (TypeObj *)((Instance *)v)->type; }
+/* the interface flags of x (0 when not a deftype / reify / record) */
+static inline int64_t rt_iflags(V v) { return rt_type(v) == T_INSTANCE ? rt_itype(v)->flags : 0; }
+/* instance x's implementation of interface method m, or NIL */
+static inline V rt_imethod(V x, int m) {
+  IMethods *ms = ((Instance *)x)->methods;
+  if (!ms) ms = rt_itype(x)->methods;
+  return ms ? ms->m[m] : NIL;
+}
+V rt_icall(V x, int m, const char *iface, int argc, ...);   /* (m x args...); throws if missing */
 static inline V rt_record_map(V v) { return ((Instance *)v)->data; }
 V rt_record_with(V r, V map);            /* r's type with another map (map ops) */
 const char *rt_instance_class(V v);
 V rt_make_type(V name, V basis, V kind);
+V rt_reify_type(V name, V ifaces);       /* the type of a reify form, made once */
+V rt_implement(V type, V ifaces, V fns); /* interfaces and their {:method fn} */
 V rt_new_n(int n, V *a);                 /* (new* Type args...) */
 V rt_map_to_record(V type, V m);
 V rt_record_p(V v);
 V rt_instance_of(V type, V x);
 V rt_field(V x, V k);
-V rt_reify(V type, V impls);
+V rt_field_at(V x, V i);                 /* a deftype's i-th field */
+V rt_reify(V type, V impls, V fns);
 V rt_make_protocol(V name, V methods);
 V rt_extend(V key, V proto, V fns);
 V rt_protocol_fn(V proto, V idx, V x);
 V rt_satisfies_p(V proto, V x);
 V rt_extends_p(V proto, V key);
-V rt_object_protocol(void);
-V rt_builtin_protocol(V which);          /* 0 Object, 1 IDeref, 2 IFn */
 V rt_instance_deref(V x);
 V rt_instance_invoke(V x, int argc, V *argv);
 V rt_instance_to_string(V x);            /* Object/toString, or NIL */
 void rt_print_instance(Buf *b, V v, bool readably);
+void rt_str_instance(Buf *b, V v);
+uint32_t rt_instance_hash(V v);
+V rt_coll_hash(V v);
+#define RT_MAP_ENTRY 1   /* h.aux of a vector that is a map entry */
+V rt_map_entry_p(V x);
+V rt_hash_ordered(V c);
+V rt_host_equals(V a, V b);
+V rt_hash_unordered(V c);
+V rt_tnode(V k, V v, V l, V r);
+static inline V rt_tn_h(V n) { return n ? ((Array *)n)->items[4] : FIX(0); }
+int rt_instance_compare(V a, V b);
+bool rt_map_equiv(V a, V b);             /* = of a map and anything */
+bool rt_set_equiv(V a, V b);
+bool rt_seq_equiv(V a, V b);
+V rt_sorted_seq(V sc, V asc);            /* Sorted's methods, for subseq */
+V rt_sorted_seq_from(V sc, V k, V asc);
+V rt_sorted_entry_key(V sc, V e);
+V rt_sorted_comparator(V sc);
+V rt_next_method(V x);                    /* (.next x): an iterator's, or a seq's */
+V rt_imethod_call(V x, V name, V args);  /* (.method x args...) on a deftype / reify */
 bool rt_instance_equiv(V a, V b);
 #endif

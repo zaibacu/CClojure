@@ -240,6 +240,10 @@ static const struct { const char *cls, *parent; } exc_classes[] = {
   {"java.lang.ClassNotFoundException", "ReflectiveOperationException"},
   {"java.lang.InterruptedException", "Exception"},
   {"java.lang.IllegalThreadStateException", "IllegalArgumentException"},
+  {"java.util.IllegalFormatException", "IllegalArgumentException"},
+  {"java.util.IllegalFormatConversionException", "IllegalFormatException"},
+  {"java.util.MissingFormatArgumentException", "IllegalFormatException"},
+  {"java.util.UnknownFormatConversionException", "IllegalFormatException"},
   {"java.lang.VirtualMachineError", "Error"},
   {"java.lang.StackOverflowError", "VirtualMachineError"},
   {"java.lang.OutOfMemoryError", "VirtualMachineError"},
@@ -250,6 +254,7 @@ static const struct { const char *cls, *parent; } exc_classes[] = {
   {"java.io.IOException", "Exception"},
   {"java.io.EOFException", "IOException"},
   {"java.io.FileNotFoundException", "IOException"},
+  {"java.io.UnsupportedEncodingException", "IOException"},
   {"java.io.InterruptedIOException", "IOException"},
   {"java.io.UncheckedIOException", "RuntimeException"},
   {"java.util.zip.ZipException", "IOException"},
@@ -282,6 +287,14 @@ static const struct { const char *cls, *parent; } exc_classes[] = {
   {"java.lang.IllegalMonitorStateException", "RuntimeException"},
   {"java.net.SocketException", "IOException"},
   {"java.net.ConnectException", "SocketException"},
+  {"java.net.BindException", "SocketException"},
+  {"java.net.NoRouteToHostException", "SocketException"},
+  {"java.net.ProtocolException", "IOException"},
+  {"javax.net.ssl.SSLException", "IOException"},
+  {"javax.net.ssl.SSLHandshakeException", "SSLException"},
+  {"javax.naming.NamingException", "Exception"},
+  {"javax.naming.NameNotFoundException", "NamingException"},
+  {"javax.naming.CommunicationException", "NamingException"},
   {"java.net.SocketTimeoutException", "InterruptedIOException"},
   {"java.net.UnknownHostException", "IOException"},
   {"java.net.URISyntaxException", "Exception"},
@@ -303,6 +316,9 @@ static const struct { const char *cls, *parent; } exc_classes[] = {
   {"java.security.NoSuchAlgorithmException", "GeneralSecurityException"},
   {"java.security.KeyException", "GeneralSecurityException"},
   {"java.security.InvalidKeyException", "KeyException"},
+  {"java.security.KeyStoreException", "GeneralSecurityException"},
+  {"java.security.UnrecoverableKeyException", "GeneralSecurityException"},
+  {"java.security.cert.CertificateException", "GeneralSecurityException"},
   {"java.security.InvalidAlgorithmParameterException", "GeneralSecurityException"},
   {"java.security.InvalidParameterException", "IllegalArgumentException"},
   {"javax.crypto.AEADBadTagException", "BadPaddingException"},
@@ -382,11 +398,11 @@ V rt_exc_class(V e) {
 }
 
 /* "class: message data" of a thrown value, as the JVM prints it. */
-static void describe_exception(Buf *b, V e) {
+void rt_exc_text(Buf *b, V e) {
   if (rt_type(e) == T_EXC) {
     Exc *x = (Exc *)e;
     buf_puts(b, x->cls);
-    if (x->msg) { buf_puts(b, ": "); rt_print_to(b, x->msg, false); }
+    if (x->msg) { buf_puts(b, ": "); rt_print_plain(b, x->msg, false); }
     if (x->data && !strcmp(x->cls, "clojure.lang.ExceptionInfo")) { buf_puts(b, " "); rt_print_to(b, x->data, true); }
   } else {
     buf_puts(b, "(thrown value) ");
@@ -395,10 +411,13 @@ static void describe_exception(Buf *b, V e) {
 }
 
 static void print_uncaught(V e) {
+  static __thread bool printing;
+  if (printing) rt_print_table(NIL);     /* a print-method threw in here */
+  printing = true;
   rt_flush_all();
   Buf b = {0};
   buf_puts(&b, "Exception in thread \"main\" ");
-  describe_exception(&b, e);
+  rt_exc_text(&b, e);
   buf_putc(&b, '\n');
   fwrite(b.data, 1, b.len, stderr);
   free(b.data);
@@ -434,7 +453,7 @@ static char *copy_buf(Buf *b) {
 
 char *rt_describe_exception(V e) {
   Buf b = {0};
-  describe_exception(&b, e);
+  rt_exc_text(&b, e);
   return copy_buf(&b);
 }
 
@@ -510,7 +529,7 @@ int32_t rt_lib_to_i32(V v) {
   int64_t n = rt_to_i64(v);
   if (n < INT32_MIN || n > INT32_MAX) {
     Buf b = {0};
-    rt_print_to(&b, v, false);
+    rt_print_plain(&b, v, false);
     char *s = copy_buf(&b);
     char msg[128];
     snprintf(msg, sizeof msg, "Value out of range for int: %s", s);
@@ -534,6 +553,7 @@ void rt_throw(V e) {
   rt_handlers = h->prev;
   while (rt_out_depth > h->out_depth) rt_pop_out();
   rt_release_realizing(h->realizing);
+  rt_self->bindings = h->bindings; rt_self->binding_stack = h->binding_stack;
   _longjmp(h->jb, 1);
 }
 
@@ -567,11 +587,13 @@ const char *rt_type_name(V v) {
     "clojure.lang.Reduced", "[Ljava.lang.Object;", "cclojure.c.Pointer",
     "clojure.core$future_call$reify", "clojure.lang.Agent", "clojure.lang.Ref",
     "java.lang.StringBuilder", "clojure.lang.PersistentQueue", "[?", "java.io.Stream", "java.io.File", "java.util.regex.Matcher", "?", "java.util.UUID",
-    "java.lang.Class", "?", "clojure.lang.PersistentArrayMap"};
+    "java.lang.Class", "?", "clojure.lang.PersistentArrayMap", "clojure.lang.BigInt", "java.math.BigDecimal"};
   int t = rt_type(v);
   if (t == T_CONS && ((Cons *)v)->count < 0) return "clojure.lang.Cons";
+  if (t == T_BIG && v->aux == BIG_JAVA) return "java.math.BigInteger";
   if (t == T_EXC) return ((Exc *)v)->cls;
   if (t == T_INSTANCE) return rt_instance_class(v);
+  if (t == T_VECTOR && v->aux == RT_MAP_ENTRY) return "clojure.lang.MapEntry";
   if (t == T_PARR) return rt_parr_sig(v);
   if (t == T_STREAM) return ((Stream *)v)->cls;
   if (t == T_HOBJ) return rt_cstr(((HObj *)v)->cls);
@@ -592,13 +614,13 @@ void rt_arity_error(V f, int argc) {
 V rt_call_other(V f, int argc, V *argv) {
   switch (rt_type(f)) {
   case T_INSTANCE:
-    if (!rt_is_record(f)) {
+    if (rt_imethod(f, IM_invoke)) {
       /* the callee owns argv (the shared argument buffer): copy it out */
       V *args = rt_alloc(sizeof(V) * (size_t)(argc ? argc : 1));
       for (int i = 0; i < argc; i++) { args[i] = argv[i]; argv[i] = NIL; }
       return rt_instance_invoke(f, argc, args);
     }
-    break;
+    rt_error("java.lang.ClassCastException", "class %s cannot be cast to class clojure.lang.IFn", rt_type_name(f));
   case T_KEYWORD:
     if (argc == 1) return rt_get2(argv[0], f);
     if (argc == 2) return rt_get3(argv[0], f, argv[1]);
@@ -616,7 +638,7 @@ V rt_call_other(V f, int argc, V *argv) {
     break;
   default: {
     Buf b = {0};
-    rt_print_to(&b, f, true);
+    rt_print_plain(&b, f, true);
     buf_putc(&b, 0);
     rt_error("java.lang.ClassCastException", "%s cannot be cast to clojure.lang.IFn: %s", rt_type_name(f), b.data);
   }
@@ -662,277 +684,6 @@ V rt_from_double(double d) {
   return (V)x;
 }
 
-static int64_t gcd64(int64_t a, int64_t b) {
-  if (a < 0) a = -a;
-  if (b < 0) b = -b;
-  while (b) { int64_t t = a % b; a = b; b = t; }
-  return a;
-}
-static V make_ratio(int64_t n, int64_t d) {
-  if (d == 0) rt_error("java.lang.ArithmeticException", "Divide by zero");
-  if (d < 0) { n = -n; d = -d; }
-  int64_t g = gcd64(n, d);
-  if (g > 1) { n /= g; d /= g; }
-  if (d == 1) return rt_from_i64(n);
-  Ratio *r = NEW(Ratio, T_RATIO);
-  r->num = n; r->den = d;
-  return (V)r;
-}
-
-static void not_number(V v) __attribute__((noreturn));
-static void not_number(V v) {
-  Buf b = {0};
-  rt_print_to(&b, v, true);
-  buf_putc(&b, 0);
-  rt_error("java.lang.ClassCastException", "%s cannot be cast to java.lang.Number: %s", rt_type_name(v), b.data);
-}
-
-/* numeric category: 0 long, 1 ratio, 2 double */
-static inline int ncat(V v) {
-  if (IS_FIX(v)) return 0;
-  switch (rt_type(v)) {
-  case T_LONG: return 0;
-  case T_RATIO: return 1;
-  case T_DOUBLE: return 2;
-  }
-  not_number(v);
-}
-
-int64_t rt_to_i64(V v) {
-  if (IS_FIX(v)) return FIXVAL(v);
-  switch (rt_type(v)) {
-  case T_LONG: return ((Long *)v)->v;
-  case T_DOUBLE: return (int64_t)((Double *)v)->d;
-  case T_RATIO: return ((Ratio *)v)->num / ((Ratio *)v)->den;
-  case T_CHAR: return ((Char *)v)->cp;
-  }
-  not_number(v);
-}
-double rt_to_double(V v) {
-  if (IS_FIX(v)) return (double)FIXVAL(v);
-  switch (rt_type(v)) {
-  case T_LONG: return (double)((Long *)v)->v;
-  case T_DOUBLE: return ((Double *)v)->d;
-  case T_RATIO: return (double)((Ratio *)v)->num / (double)((Ratio *)v)->den;
-  }
-  not_number(v);
-}
-static void ratio_parts(V v, int64_t *n, int64_t *d) {
-  if (rt_type(v) == T_RATIO) { *n = ((Ratio *)v)->num; *d = ((Ratio *)v)->den; }
-  else { *n = rt_to_i64(v); *d = 1; }
-}
-static void overflow(void) __attribute__((noreturn));
-static void overflow(void) { rt_error("java.lang.ArithmeticException", "long overflow"); }
-
-#define CHK(e) do { if (e) overflow(); } while (0)
-
-V rt_add_slow(V a, V b) {
-  int c = ncat(a) > ncat(b) ? ncat(a) : ncat(b);
-  if (c == 2) return rt_from_double(rt_to_double(a) + rt_to_double(b));
-  if (c == 0) { int64_t r; CHK(__builtin_add_overflow(rt_to_i64(a), rt_to_i64(b), &r)); return rt_from_i64(r); }
-  int64_t an, ad, bn, bd, x, y, n, d;
-  ratio_parts(a, &an, &ad); ratio_parts(b, &bn, &bd);
-  CHK(__builtin_mul_overflow(an, bd, &x)); CHK(__builtin_mul_overflow(bn, ad, &y));
-  CHK(__builtin_add_overflow(x, y, &n)); CHK(__builtin_mul_overflow(ad, bd, &d));
-  return make_ratio(n, d);
-}
-V rt_neg(V a) {
-  switch (ncat(a)) {
-  case 2: return rt_from_double(-rt_to_double(a));
-  case 1: return make_ratio(-((Ratio *)a)->num, ((Ratio *)a)->den);
-  default: { int64_t v = rt_to_i64(a); CHK(v == INT64_MIN); return rt_from_i64(-v); }
-  }
-}
-V rt_sub_slow(V a, V b) {
-  int c = ncat(a) > ncat(b) ? ncat(a) : ncat(b);
-  if (c == 2) return rt_from_double(rt_to_double(a) - rt_to_double(b));
-  if (c == 0) { int64_t r; CHK(__builtin_sub_overflow(rt_to_i64(a), rt_to_i64(b), &r)); return rt_from_i64(r); }
-  return rt_add_slow(a, rt_neg(b));
-}
-V rt_mul(V a, V b) {
-  int c = ncat(a) > ncat(b) ? ncat(a) : ncat(b);
-  if (c == 2) return rt_from_double(rt_to_double(a) * rt_to_double(b));
-  if (c == 0) { int64_t r; CHK(__builtin_mul_overflow(rt_to_i64(a), rt_to_i64(b), &r)); return rt_from_i64(r); }
-  int64_t an, ad, bn, bd, n, d;
-  ratio_parts(a, &an, &ad); ratio_parts(b, &bn, &bd);
-  int64_t g1 = gcd64(an, bd), g2 = gcd64(bn, ad);
-  if (g1 > 1) { an /= g1; bd /= g1; }
-  if (g2 > 1) { bn /= g2; ad /= g2; }
-  CHK(__builtin_mul_overflow(an, bn, &n)); CHK(__builtin_mul_overflow(ad, bd, &d));
-  return make_ratio(n, d);
-}
-V rt_div(V a, V b) {
-  int c = ncat(a) > ncat(b) ? ncat(a) : ncat(b);
-  if (c == 2) {
-    double y = rt_to_double(b);
-    if (y == 0.0 && ncat(b) != 2) rt_error("java.lang.ArithmeticException", "Divide by zero");
-    return rt_from_double(rt_to_double(a) / y);
-  }
-  int64_t an, ad, bn, bd, n, d;
-  ratio_parts(a, &an, &ad); ratio_parts(b, &bn, &bd);
-  if (bn == 0) rt_error("java.lang.ArithmeticException", "Divide by zero");
-  CHK(__builtin_mul_overflow(an, bd, &n)); CHK(__builtin_mul_overflow(ad, bn, &d));
-  return make_ratio(n, d);
-}
-
-int rt_numcmp_slow(V a, V b) {
-  int c = ncat(a) > ncat(b) ? ncat(a) : ncat(b);
-  if (c == 0) { int64_t x = rt_to_i64(a), y = rt_to_i64(b); return (x > y) - (x < y); }
-  if (c == 1) {
-    int64_t an, ad, bn, bd;
-    ratio_parts(a, &an, &ad); ratio_parts(b, &bn, &bd);
-    __int128 x = (__int128)an * bd, y = (__int128)bn * ad;
-    return (x > y) - (x < y);
-  }
-  double x = rt_to_double(a), y = rt_to_double(b);
-  return (x > y) - (x < y);
-}
-V rt_numeq(V a, V b) {
-  if (ncat(a) == 2 || ncat(b) == 2) return BOOL(rt_to_double(a) == rt_to_double(b));
-  return BOOL(rt_numcmp(a, b) == 0);
-}
-
-#define ARITY_ATLEAST(n, k, name) \
-  if ((n) < (k)) rt_error("clojure.lang.ArityException", "Wrong number of args (%d) passed to: clojure.core/" name, n)
-
-V rt_add_n(int n, V *a) { V r = FIX(0); for (int i = 0; i < n; i++) r = rt_add(r, a[i]); if (n == 1) ncat(a[0]); return r; }
-V rt_mul_n(int n, V *a) { V r = FIX(1); for (int i = 0; i < n; i++) r = rt_mul(r, a[i]); return r; }
-V rt_sub_n(int n, V *a) {
-  ARITY_ATLEAST(n, 1, "-");
-  if (n == 1) return rt_neg(a[0]);
-  V r = a[0];
-  for (int i = 1; i < n; i++) r = rt_sub(r, a[i]);
-  return r;
-}
-V rt_div_n(int n, V *a) {
-  ARITY_ATLEAST(n, 1, "/");
-  if (n == 1) return rt_div(FIX(1), a[0]);
-  V r = a[0];
-  for (int i = 1; i < n; i++) r = rt_div(r, a[i]);
-  return r;
-}
-#define CMP_N(fname, op, nm)                                          \
-  V fname(int n, V *a) {                                              \
-    ARITY_ATLEAST(n, 1, nm);                                          \
-    if (n == 1) { ncat(a[0]); return TRUE_V; }                        \
-    for (int i = 0; i + 1 < n; i++)                                   \
-      if (!(rt_numcmp(a[i], a[i + 1]) op 0)) return FALSE_V;          \
-    return TRUE_V;                                                    \
-  }
-CMP_N(rt_lt_n, <, "<")
-CMP_N(rt_gt_n, >, ">")
-CMP_N(rt_lte_n, <=, "<=")
-CMP_N(rt_gte_n, >=, ">=")
-V rt_numeq_n(int n, V *a) {
-  ARITY_ATLEAST(n, 1, "==");
-  for (int i = 0; i + 1 < n; i++) if (!TRUTHY(rt_numeq(a[i], a[i + 1]))) return FALSE_V;
-  return TRUE_V;
-}
-V rt_max_n(int n, V *a) {
-  ARITY_ATLEAST(n, 1, "max");
-  V r = a[0];
-  for (int i = 1; i < n; i++) {
-    if (ncat(a[i]) == 2 && isnan(rt_to_double(a[i]))) return a[i];
-    if (rt_numcmp(a[i], r) > 0) r = a[i];
-  }
-  return r;
-}
-V rt_min_n(int n, V *a) {
-  ARITY_ATLEAST(n, 1, "min");
-  V r = a[0];
-  for (int i = 1; i < n; i++) {
-    if (ncat(a[i]) == 2 && isnan(rt_to_double(a[i]))) return a[i];
-    if (rt_numcmp(a[i], r) < 0) r = a[i];
-  }
-  return r;
-}
-
-static void need_int(V a, const char *op) {
-  if (ncat(a) != 0) rt_error("java.lang.IllegalArgumentException", "%s requires integer arguments", op);
-}
-V rt_quot(V a, V b) {
-  if (ncat(a) == 2 || ncat(b) == 2) {
-    double y = rt_to_double(b);
-    if (y == 0) rt_error("java.lang.ArithmeticException", "Divide by zero");
-    return rt_from_double(trunc(rt_to_double(a) / y));
-  }
-  need_int(a, "quot"); need_int(b, "quot");
-  int64_t y = rt_to_i64(b);
-  if (y == 0) rt_error("java.lang.ArithmeticException", "Divide by zero");
-  int64_t x = rt_to_i64(a);
-  if (x == INT64_MIN && y == -1) overflow();
-  return rt_from_i64(x / y);
-}
-V rt_rem(V a, V b) {
-  if (ncat(a) == 2 || ncat(b) == 2) {
-    double y = rt_to_double(b);
-    if (y == 0) rt_error("java.lang.ArithmeticException", "Divide by zero");
-    return rt_from_double(fmod(rt_to_double(a), y));
-  }
-  need_int(a, "rem"); need_int(b, "rem");
-  int64_t y = rt_to_i64(b);
-  if (y == 0) rt_error("java.lang.ArithmeticException", "Divide by zero");
-  if (y == -1) return FIX(0);
-  return rt_from_i64(rt_to_i64(a) % y);
-}
-V rt_mod(V a, V b) {
-  if (ncat(a) == 2 || ncat(b) == 2) {
-    double x = rt_to_double(a), y = rt_to_double(b);
-    if (y == 0) rt_error("java.lang.ArithmeticException", "Divide by zero");
-    double m = fmod(x, y);
-    if (m != 0 && ((m < 0) != (y < 0))) m += y;
-    return rt_from_double(m);
-  }
-  need_int(a, "mod"); need_int(b, "mod");
-  int64_t y = rt_to_i64(b);
-  if (y == 0) rt_error("java.lang.ArithmeticException", "Divide by zero");
-  if (y == -1) return FIX(0);
-  int64_t m = rt_to_i64(a) % y;
-  if (m != 0 && ((m < 0) != (y < 0))) m += y;
-  return rt_from_i64(m);
-}
-V rt_zero_p(V a) { return BOOL(rt_numcmp(a, FIX(0)) == 0 && !(ncat(a) == 2 && isnan(rt_to_double(a)))); }
-V rt_pos_p(V a) { return BOOL(rt_numcmp(a, FIX(0)) > 0); }
-V rt_neg_p(V a) { return BOOL(rt_numcmp(a, FIX(0)) < 0); }
-V rt_even_p(V a) {
-  if (ncat(a) != 0) rt_error("java.lang.IllegalArgumentException", "Argument must be an integer");
-  return BOOL((rt_to_i64(a) & 1) == 0);
-}
-V rt_odd_p(V a) { return BOOL(!TRUTHY(rt_even_p(a))); }
-V rt_abs(V a) { return rt_numcmp(a, FIX(0)) < 0 ? rt_neg(a) : a; }
-V rt_number_p(V a) { int t = rt_type(a); return BOOL(t == T_LONG || t == T_DOUBLE || t == T_RATIO); }
-V rt_integer_p(V a) { return BOOL(rt_type(a) == T_LONG); }
-V rt_double_p(V a) { return BOOL(rt_type(a) == T_DOUBLE); }
-V rt_ratio_p(V a) { return BOOL(rt_type(a) == T_RATIO); }
-V rt_rational_p(V a) { return BOOL(rt_type(a) == T_RATIO || rt_type(a) == T_LONG); }
-V rt_nan_p(V a) { return BOOL(isnan(rt_to_double(a))); }
-V rt_to_long(V a) {
-  if (rt_type(a) == T_DOUBLE) {
-    double d = ((Double *)a)->d;
-    if (isnan(d)) return FIX(0);
-    if (d >= 9.2233720368547758e18) return rt_from_i64(INT64_MAX);
-    if (d <= -9.2233720368547758e18) return rt_from_i64(INT64_MIN);
-  }
-  if (rt_type(a) == T_CHAR) return FIX(((Char *)a)->cp);
-  return rt_from_i64(rt_to_i64(a));
-}
-V rt_to_dbl(V a) { return rt_type(a) == T_DOUBLE ? a : rt_from_double(rt_to_double(a)); }
-V rt_numerator(V a) { int64_t n, d; ratio_parts(a, &n, &d); return rt_from_i64(n); }
-V rt_denominator(V a) { int64_t n, d; ratio_parts(a, &n, &d); return rt_from_i64(d); }
-
-static int64_t bits(V a) {
-  if (ncat(a) != 0) rt_error("java.lang.IllegalArgumentException", "bit operation not supported for: %s", rt_type_name(a));
-  return rt_to_i64(a);
-}
-V rt_bit_and(V a, V b) { return rt_from_i64(bits(a) & bits(b)); }
-V rt_bit_or(V a, V b) { return rt_from_i64(bits(a) | bits(b)); }
-V rt_bit_xor(V a, V b) { return rt_from_i64(bits(a) ^ bits(b)); }
-V rt_bit_not(V a) { return rt_from_i64(~bits(a)); }
-V rt_bit_shl(V a, V b) { return rt_from_i64((int64_t)((uint64_t)bits(a) << (bits(b) & 63))); }
-V rt_bit_shr(V a, V b) { return rt_from_i64(bits(a) >> (bits(b) & 63)); }
-V rt_ubit_shr(V a, V b) { return rt_from_i64((int64_t)((uint64_t)bits(a) >> (bits(b) & 63))); }
-V rt_bit_test(V a, V b) { return BOOL((bits(a) >> (bits(b) & 63)) & 1); }
-
 V rt_rand0(void) { return rt_from_double(erand48(rt_self->rand_state)); }
 V rt_rand1(V n) { return rt_from_double(erand48(rt_self->rand_state) * rt_to_double(n)); }
 V rt_rand_int(V n) { return rt_from_i64((int64_t)(erand48(rt_self->rand_state) * rt_to_double(n))); }
@@ -955,7 +706,7 @@ V rt_math1(V which, V x) {
   case 12: r = acos(d); break;
   case 13: r = cbrt(d); break;
   case 14: r = rint(d); break;
-  case 15: r = (d > 0) - (d < 0); break;
+  case 15: r = d > 0 ? 1 : d < 0 ? -1 : d; break;     /* -0.0 and NaN as they are */
   default: r = d;
   }
   return rt_from_double(r);
@@ -963,8 +714,13 @@ V rt_math1(V which, V x) {
 V rt_math_pow(V a, V b) { return rt_from_double(pow(rt_to_double(a), rt_to_double(b))); }
 V rt_math_atan2(V a, V b) { return rt_from_double(atan2(rt_to_double(a), rt_to_double(b))); }
 V rt_math_round(V a) {
-  if (ncat(a) == 0) return a;
-  return rt_from_i64((int64_t)floor(rt_to_double(a) + 0.5));
+  if (rt_type(a) == T_LONG) return a;
+  double d = rt_to_double(a), f = floor(d);
+  if (isnan(d)) return FIX(0);
+  if (d - f >= 0.5) f += 1;                /* not floor(d + 0.5): that sum rounds */
+  if (f >= 9223372036854775807.0) return rt_from_i64(INT64_MAX);
+  if (f <= -9223372036854775808.0) return rt_from_i64(INT64_MIN);
+  return rt_from_i64((int64_t)f);
 }
 
 static bool parse_i64(const char *s, int64_t *out) {
@@ -982,8 +738,10 @@ static bool parse_i64(const char *s, int64_t *out) {
 }
 static bool parse_dbl(const char *s, double *out) {
   if (!*s) return false;
-  for (const char *q = s; *q; q++)
-    if (!strchr("0123456789+-.eE", *q) && strncmp(q, "Infinity", 8) && strncmp(q, "NaN", 3)) return false;
+  const char *word = s + (*s == '+' || *s == '-');
+  if (strcmp(word, "Infinity") && strcmp(word, "NaN"))
+    for (const char *q = s; *q; q++)
+      if (!strchr("0123456789+-.eE", *q)) return false;
   char *end;
   double d = strtod(s, &end);
   if (*end) return false;
@@ -1020,10 +778,42 @@ V rt_parse_double_strict(V s) {
 static bool is_sequential(V v) {
   switch (rt_type(v)) {
   case T_EMPTY: case T_CONS: case T_LAZY: case T_VECTOR: case T_VSEQ: case T_RSEQ: case T_QUEUE: return true;
+  case T_INSTANCE: return (rt_iflags(v) & IF_SEQUENTIAL) != 0;
   }
   return false;
 }
 static bool is_map(V v) { int t = rt_type(v); return t == T_AMAP || t == T_HMAP; }
+
+/* = of map a and b: b a map (a deftype one only if it holds itself equal
+   to maps, MapEquivalence, as on the JVM) with the same entries */
+bool rt_map_equiv(V a, V b) {
+  int64_t fb = rt_iflags(b);
+  if (!(is_map(b) || (fb & IF_MAPEQUIV) || ((fb & IF_JMAP) && !(fb & IF_MAP)))) return false;
+  if (rt_count_c(a) != rt_count_c(b)) return false;
+  static Obj sentinel = {T_FALSE, 1};
+  for (V s = rt_seq(a); s; s = rt_next(s)) {
+    V e = rt_first(s);
+    V bv = rt_get3(b, rt_key(e), (V)&sentinel);
+    if (bv == (V)&sentinel || !rt_equiv(rt_val(e), bv)) return false;
+  }
+  return true;
+}
+bool rt_set_equiv(V a, V b) {
+  if (!(rt_type(b) == T_SET || (rt_iflags(b) & (IF_SET | IF_JSET)))) return false;
+  if (rt_count_c(a) != rt_count_c(b)) return false;
+  for (V s = rt_seq(a); s; s = rt_next(s))
+    if (!TRUTHY(rt_contains_p(b, rt_first(s)))) return false;
+  return true;
+}
+bool rt_seq_equiv(V a, V b) {
+  if (!is_sequential(b)) return false;
+  V sa = rt_seq(a), sb = rt_seq(b);
+  while (sa && sb) {
+    if (!rt_equiv(rt_first(sa), rt_first(sb))) return false;
+    sa = rt_next(sa); sb = rt_next(sb);
+  }
+  return sa == NIL && sb == NIL;
+}
 
 bool rt_equiv(V a, V b) {
   if (a == b) return true;
@@ -1031,11 +821,12 @@ bool rt_equiv(V a, V b) {
   if (ta == T_NIL || tb == T_NIL) return false;
   switch (ta) {
   case T_LONG:
-    return tb == T_LONG && rt_to_i64(a) == rt_to_i64(b);
+    if (tb == T_LONG) return rt_to_i64(a) == rt_to_i64(b);
+    return tb == T_BIG && rt_num_equiv(a, b);
   case T_DOUBLE:
     return tb == T_DOUBLE && ((Double *)a)->d == ((Double *)b)->d;
-  case T_RATIO:
-    return tb == T_RATIO && ((Ratio *)a)->num == ((Ratio *)b)->num && ((Ratio *)a)->den == ((Ratio *)b)->den;
+  case T_RATIO: case T_BIG: case T_DEC:
+    return rt_is_num(b) && rt_num_equiv(a, b);
   case T_CHAR:
     return tb == T_CHAR && ((Char *)a)->cp == ((Char *)b)->cp;
   case T_FILE:
@@ -1051,22 +842,8 @@ bool rt_equiv(V a, V b) {
            !memcmp(((Str *)a)->data, ((Str *)b)->data, (size_t)((Str *)a)->len);
   case T_KEYWORD: case T_SYMBOL:
     return ta == tb && rt_equiv(((Named *)a)->ns, ((Named *)b)->ns) && rt_equiv(((Named *)a)->name, ((Named *)b)->name);
-  case T_SET: {
-    if (tb != T_SET || rt_count_c(a) != rt_count_c(b)) return false;
-    for (V s = rt_seq(a); s; s = rt_next(s))
-      if (!TRUTHY(rt_contains_p(b, rt_first(s)))) return false;
-    return true;
-  }
-  case T_AMAP: case T_HMAP: {
-    if (!is_map(b) || rt_count_c(a) != rt_count_c(b)) return false;
-    static Obj sentinel = {T_FALSE, 1};
-    for (V s = rt_seq(a); s; s = rt_next(s)) {
-      V e = rt_first(s);
-      V bv = rt_get3(b, rt_key(e), (V)&sentinel);
-      if (bv == (V)&sentinel || !rt_equiv(rt_val(e), bv)) return false;
-    }
-    return true;
-  }
+  case T_SET: return rt_set_equiv(a, b);
+  case T_AMAP: case T_HMAP: return rt_map_equiv(a, b);
   case T_POINTER:
     return tb == T_POINTER && ((Pointer *)a)->p == ((Pointer *)b)->p;
   case T_EXC: case T_FN: case T_ATOM: case T_VOLATILE: case T_REGEX: case T_MATCHER: case T_DELAY:
@@ -1081,12 +858,7 @@ bool rt_equiv(V a, V b) {
         if (!rt_equiv(x->buf->items[i], y->buf->items[i])) return false;
       return true;
     }
-    V sa = rt_seq(a), sb = rt_seq(b);
-    while (sa && sb) {
-      if (!rt_equiv(rt_first(sa), rt_first(sb))) return false;
-      sa = rt_next(sa); sb = rt_next(sb);
-    }
-    return sa == NIL && sb == NIL;
+    return rt_seq_equiv(a, b);
   }
   return false;
 }
@@ -1120,14 +892,12 @@ uint32_t rt_hash32(V v) {
     uint64_t u; memcpy(&u, &d, 8);
     return mix64(u ^ 0x5bd1e995u);
   }
-  case T_RATIO: return mix64((uint64_t)((Ratio *)v)->num * 31 + (uint64_t)((Ratio *)v)->den);
+  case T_RATIO: case T_BIG: case T_DEC: return rt_num_hash(v);
   case T_CHAR: return mix64(((Char *)v)->cp + 0x10000u);
   case T_POINTER: return mix64((uint64_t)(uintptr_t)((Pointer *)v)->p ^ 0x9e3779b9u);
   case T_FILE: return rt_hash32(((File *)v)->path) ^ 1234321u;
   case T_HOBJ: return rt_hash32(((HObj *)v)->payload) * 31u + rt_hash32(((HObj *)v)->cls);
-  case T_INSTANCE:
-    if (rt_is_record(v)) return rt_hash32(rt_record_map(v)) * 31u + rt_hash32(((TypeObj *)((Instance *)v)->type)->name);
-    return mix64((uint64_t)(uintptr_t)v);
+  case T_INSTANCE: return rt_instance_hash(v);
   case T_TYPE: case T_PROTOCOL: return mix64((uint64_t)(uintptr_t)v);
   case T_UUID: {  /* UUID.hashCode */
     uint64_t x = (uint64_t)(((Uuid *)v)->msb ^ ((Uuid *)v)->lsb);
@@ -1152,7 +922,7 @@ uint32_t rt_hash32(V v) {
     uint32_t h = 0;
     for (V s = rt_seq(v); s; s = rt_next(s)) {
       V e = rt_first(s);
-      h += rt_hash32(rt_key(e)) ^ rt_hash32(rt_val(e));
+      h += 31u * (31u + rt_hash32(rt_key(e))) + rt_hash32(rt_val(e));   /* the entry as a vector */
     }
     return h;
   }
@@ -1186,7 +956,7 @@ int rt_compare_c(V a, V b) {
   if (a == NIL) return -1;
   if (b == NIL) return 1;
   int ta = rt_type(a), tb = rt_type(b);
-  if ((ta == T_LONG || ta == T_DOUBLE || ta == T_RATIO) && (tb == T_LONG || tb == T_DOUBLE || tb == T_RATIO))
+  if (rt_is_num(a) && rt_is_num(b))
     return rt_numcmp(a, b);
   if (ta == T_STRING && tb == T_STRING) return cmp_str(a, b);
   if ((ta == T_KEYWORD || ta == T_SYMBOL) && ta == tb) {
@@ -1225,6 +995,7 @@ int rt_compare_c(V a, V b) {
   }
   if (ta == T_HOBJ && tb == T_HOBJ)
     rt_error("java.lang.ClassCastException", "class %s cannot be cast to class %s", rt_type_name(b), rt_type_name(a));
+  if (ta == T_INSTANCE) return rt_instance_compare(a, b);
   rt_error("java.lang.ClassCastException", "%s cannot be cast to java.lang.Comparable", rt_type_name(ta == tb ? a : b));
 }
 
@@ -1396,23 +1167,47 @@ V rt_boolean_p(V v) { return BOOL(v == TRUE_V || v == FALSE_V); }
 V rt_fn_p(V v) { return BOOL(rt_type(v) == T_FN); }
 V rt_ifn_p(V v) {
   int t = rt_type(v);
-  return BOOL(t == T_FN || t == T_KEYWORD || t == T_SYMBOL || t == T_AMAP || t == T_HMAP || t == T_SET || t == T_VECTOR);
+  return BOOL(t == T_FN || t == T_KEYWORD || t == T_SYMBOL || t == T_AMAP || t == T_HMAP || t == T_SET || t == T_VECTOR ||
+              (rt_iflags(v) & IF_FN));
 }
-V rt_map_p(V v) { return BOOL(is_map(v) || rt_is_record(v)); }
-V rt_vector_p(V v) { return BOOL(rt_type(v) == T_VECTOR); }
-V rt_list_p(V v) { int t = rt_type(v); return BOOL(t == T_EMPTY || (t == T_CONS && ((Cons *)v)->count > 0)); }
+V rt_map_p(V v) { return BOOL(is_map(v) || rt_is_record(v) || (rt_iflags(v) & IF_MAP)); }
+V rt_vector_p(V v) { return BOOL(rt_type(v) == T_VECTOR || (rt_iflags(v) & IF_VECTOR)); }
+V rt_list_p(V v) {
+  int t = rt_type(v);
+  return BOOL(t == T_EMPTY || (t == T_CONS && ((Cons *)v)->count > 0) || (rt_iflags(v) & IF_LIST));
+}
 V rt_seq_p(V v) {
   int t = rt_type(v);
-  return BOOL(t == T_EMPTY || t == T_CONS || t == T_LAZY || t == T_VSEQ || t == T_RSEQ);
+  return BOOL(t == T_EMPTY || t == T_CONS || t == T_LAZY || t == T_VSEQ || t == T_RSEQ || (rt_iflags(v) & IF_SEQ));
 }
-V rt_set_p(V v) { return BOOL(rt_type(v) == T_SET); }
-V rt_coll_p(V v) { return BOOL(is_sequential(v) || is_map(v) || rt_is_record(v) || rt_type(v) == T_SET); }
+V rt_set_p(V v) { return BOOL(rt_type(v) == T_SET || (rt_iflags(v) & IF_SET)); }
+V rt_coll_p(V v) {
+  return BOOL(is_sequential(v) || is_map(v) || rt_is_record(v) || rt_type(v) == T_SET || (rt_iflags(v) & IF_COLL));
+}
 V rt_sequential_p(V v) { return BOOL(is_sequential(v)); }
-V rt_associative_p(V v) { return BOOL(is_map(v) || rt_is_record(v) || rt_type(v) == T_VECTOR); }
+V rt_associative_p(V v) {
+  return BOOL(is_map(v) || rt_is_record(v) || rt_type(v) == T_VECTOR || (rt_iflags(v) & IF_ASSOC));
+}
 V rt_counted_p(V v) {
   int t = rt_type(v);
   return BOOL(t == T_VECTOR || is_map(v) || rt_is_record(v) || t == T_SET || t == T_EMPTY || t == T_QUEUE ||
-              (t == T_CONS && ((Cons *)v)->count > 0));
+              (t == T_CONS && ((Cons *)v)->count > 0) || (rt_iflags(v) & IF_COUNTED));
+}
+V rt_sorted_p(V v) { return BOOL(rt_iflags(v) & IF_SORTED); }
+V rt_reversible_p(V v) { return BOOL(rt_type(v) == T_VECTOR || (rt_iflags(v) & IF_REVERSIBLE)); }
+V rt_indexed_p(V v) { return BOOL(rt_type(v) == T_VECTOR || (rt_iflags(v) & IF_INDEXED)); }
+/* a class: a type, or the symbol (class x) gives for a built-in value */
+V rt_class_p(V v) {
+  if (rt_type(v) == T_TYPE) return TRUE_V;
+  return BOOL(rt_type(v) == T_SYMBOL && !((Named *)v)->ns && strchr(rt_cstr(((Named *)v)->name), '.'));
+}
+V rt_meta(V x) {
+  V f = rt_type(x) == T_INSTANCE ? rt_imethod(x, IM_meta) : NIL;
+  return f ? rt_call(f, 1, &x) : NIL;
+}
+V rt_with_meta(V x, V m) {
+  V f = rt_type(x) == T_INSTANCE ? rt_imethod(x, IM_withMeta) : NIL;
+  return f ? rt_call(f, 2, (V[]){x, m}) : x;
 }
 V rt_seqable_p(V v) {
   int t = rt_type(v);

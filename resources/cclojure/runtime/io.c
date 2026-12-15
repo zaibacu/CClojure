@@ -15,6 +15,7 @@
  *   SK_FN      a stream of Clojure functions {:read :write :flush :close :available}
  *
  * Buffers are byte arrays (PArr) of the collector, held by the stream. */
+#include <dirent.h>
 #include "cclj.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -315,6 +316,7 @@ V rt_io_sink(V cap, V writer) {
   return (V)s;
 }
 V rt_io_sink_bytes(V x) {
+  if (rt_type(x) == T_BIG) return rt_big_bytes(x);     /* (.toByteArray x) */
   Stream *s = as_stream(x, S_OUT | S_WRITER, "ByteArrayOutputStream");
   V a = rt_parr_new(PA_BYTE, s->lim);
   memcpy(bytes_of(a), bytes_of(s->arr), (size_t)s->lim);
@@ -584,7 +586,7 @@ V rt_io_write_str(V w, V x) {
   if (rt_type(x) == T_STRING) { rt_io_write_utf8(w, ((Str *)x)->data, (size_t)((Str *)x)->len); return NIL; }
   Buf b = {0};
   if (rt_type(x) == T_LONG) put_utf8(&b, (uint32_t)rt_to_i64(x));
-  else rt_print_to(&b, x, false);
+  else rt_print_plain(&b, x, false);
   rt_io_write_utf8(w, b.data, b.len);
   free(b.data);
   return NIL;
@@ -704,6 +706,29 @@ V rt_file_new(V path) {
   f->path = path;
   return (V)f;
 }
+/* (list-files* dir): the files in a directory as files under it, in no
+   certain order; nil for what is no directory or cannot be read */
+V rt_file_list(V dir) {
+  const char *path = path_of(dir);
+  DIR *d = opendir(path);
+  if (!d) return NIL;
+  size_t n = strlen(path);
+  V out = rt_vector_n(0, NULL);
+  struct dirent *e;
+  while ((e = readdir(d))) {
+    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+    size_t k = strlen(e->d_name);
+    char *p = malloc(n + k + 2);
+    if (!p) abort();
+    snprintf(p, n + k + 2, "%s%s%s", path, n && path[n - 1] == '/' ? "" : "/", e->d_name);
+    V f = rt_file_new(rt_str_cstr(p));
+    free(p);
+    out = rt_conj(out, f);
+  }
+  closedir(d);
+  return out;
+}
+
 V rt_file_p(V x) { return BOOL(rt_type(x) == T_FILE); }
 V rt_file_path(V x) {
   if (rt_type(x) != T_FILE) rt_error("java.lang.ClassCastException", "not a java.io.File");

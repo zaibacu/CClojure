@@ -452,7 +452,7 @@ static void scan_range(void *lo, void *hi) {
 static void drain(void) {
   while (msp) {
     char *o = mstack[--msp];
-    if (((Obj *)o)->tag == T_PARR) continue;   /* holds no pointers */
+    if (((Obj *)o)->tag == T_PARR || ((Obj *)o)->tag == T_BIG) continue;   /* holds no pointers */
     Page *p = pt_lookup(PKEY(o));
     scan_range(o, o + p->objsize);
   }

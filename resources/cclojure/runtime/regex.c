@@ -37,6 +37,19 @@ uint32_t rt_uc_upper(uint32_t cp) {
   return cp > 0x10FFFF ? cp : (uint32_t)((int32_t)cp + rt_ucase_delta[range_index(rt_ucase_start, RT_UCASE_N, cp)]);
 }
 
+/* The upper case of cp, at out; its length. One character but for a few: ß is SS. */
+int rt_uc_upper_full(uint32_t cp, uint32_t out[3]) {
+  if (cp >= 0xDF)
+    for (size_t i = 0; i < sizeof rt_upper_special / sizeof *rt_upper_special && rt_upper_special[i][0] <= cp; i++)
+      if (rt_upper_special[i][0] == cp) {
+        int n = 0;
+        while (n < 3 && rt_upper_special[i][n + 1]) { out[n] = rt_upper_special[i][n + 1]; n++; }
+        return n;
+      }
+  out[0] = rt_uc_upper(cp);
+  return 1;
+}
+
 /* Character.getType constants */
 enum { UNASSIGNED = 0, UPPERCASE_LETTER, LOWERCASE_LETTER, TITLECASE_LETTER, MODIFIER_LETTER, OTHER_LETTER,
        NON_SPACING_MARK, ENCLOSING_MARK, COMBINING_SPACING_MARK, DECIMAL_DIGIT_NUMBER, LETTER_NUMBER,

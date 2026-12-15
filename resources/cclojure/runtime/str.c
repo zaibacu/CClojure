@@ -1,5 +1,6 @@
 /* str.c - strings, symbols, keywords, chars, regex, printing and IO. */
 #include "cclj.h"
+#include <float.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,8 +52,9 @@ V rt_str_perm(const char *p, int64_t len) {
 static Str *as_str(V v, const char *op) {
   if (rt_type(v) != T_STRING) {
     Buf b = {0};
-    rt_print_to(&b, v, true);
-    rt_error("java.lang.ClassCastException", "%s: expected a string, got %s", op, b.data ? b.data : "nil");
+    rt_print_plain(&b, v, true);
+    buf_putc(&b, 0);
+    rt_error("java.lang.ClassCastException", "%s: expected a string, got %s", op, b.data);
   }
   return (Str *)v;
 }
@@ -151,6 +153,10 @@ V rt_name(V a) {
   if (t == T_STRING) return a;
   if (t == T_KEYWORD || t == T_SYMBOL) return ((Named *)a)->name;
   if (t == T_FUTURE) return rt_thread_name(a);       /* (.getName thread) */
+  if (t == T_FILE) {                                 /* (.getName file) */
+    const char *path = rt_cstr(((File *)a)->path), *slash = strrchr(path, '/');
+    return slash ? rt_str_cstr(slash + 1) : ((File *)a)->path;
+  }
   rt_error("java.lang.ClassCastException", "name: not a named thing");
 }
 V rt_namespace(V a) {
@@ -201,12 +207,19 @@ V rt_char_is(V which, V c) {
   uint32_t cp = ((Char *)c)->cp;
   bool r = false;
   switch (FIXVAL(which)) {
-  case 0: r = cp < 128 && isdigit((int)cp); break;
-  case 1: r = cp < 128 ? isalpha((int)cp) : cp > 0xBF; break;
-  case 2: r = cp < 128 && (isspace((int)cp) || (cp >= 0x1C && cp <= 0x1F)); break;
-  case 3: r = cp < 128 ? isupper((int)cp) : false; break;
-  case 4: r = cp < 128 ? islower((int)cp) : false; break;
-  case 5: r = cp < 128 ? isalnum((int)cp) : cp > 0xBF; break;
+  /* beyond ASCII, by the tables of unicode.h */
+  case 0: r = cp < 128 ? isdigit((int)cp) : rt_uc_category(cp) == 9; break;
+  case 1: r = cp < 128 ? isalpha((int)cp) : rt_uc_category(cp) >= 1 && rt_uc_category(cp) <= 5; break;
+  case 2:
+    r = cp < 128 ? isspace((int)cp) || (cp >= 0x1C && cp <= 0x1F) : (rt_uc_prop(cp) & 128) != 0;
+    break;
+  case 3: r = cp < 128 ? isupper((int)cp) : (rt_uc_prop(cp) & 32) != 0; break;
+  case 4: r = cp < 128 ? islower((int)cp) : (rt_uc_prop(cp) & 64) != 0; break;
+  case 5: {
+    int c = cp < 128 ? 0 : rt_uc_category(cp);
+    r = cp < 128 ? isalnum((int)cp) : (c >= 1 && c <= 5) || c == 9;
+    break;
+  }
   }
   return BOOL(r);
 }
@@ -273,7 +286,7 @@ static void to_string(Buf *b, V v) {
   case T_FILE: { Str *p = (Str *)((File *)v)->path; buf_put(b, p->data, (size_t)p->len); return; }
   case T_HOBJ: {
     V f = rt_hobj_opt(((HObj *)v)->cls, rt_keyword(NULL, "str"));
-    if (f) { V r = rt_call(f, 1, &v); rt_print_to(b, r, false); return; }
+    if (f) { V r = rt_call(f, 1, &v); rt_print_plain(b, r, false); return; }
     char q[200]; snprintf(q, sizeof q, "%s@%x", rt_cstr(((HObj *)v)->cls), (unsigned)rt_hash32(v)); buf_puts(b, q);
     return;
   }
@@ -288,11 +301,14 @@ static void to_string(Buf *b, V v) {
   case T_REGEX: { Str *src = (Str *)((Regex *)v)->src; buf_put(b, src->data, (size_t)src->len); return; }
   case T_FUTURE: if (rt_thread_text(b, v)) return; rt_print_to(b, v, true); return;
   case T_UUID: { char t[37]; rt_uuid_text(v, t); buf_puts(b, t); return; }
-  case T_INSTANCE: rt_print_instance(b, v, false); return;
+  case T_INSTANCE: rt_str_instance(b, v); return;
   case T_TYPE: buf_puts(b, ((TypeObj *)v)->cname); return;
-  case T_STRING: case T_CHAR: case T_EXC: case T_NIL: case T_TRUE: case T_FALSE: case T_LONG:
+  case T_EXC: rt_exc_text(b, v); return;
+  case T_STRING: case T_CHAR: case T_NIL: case T_TRUE: case T_FALSE: case T_LONG:
   case T_RATIO: case T_KEYWORD: case T_SYMBOL:
-    rt_print_to(b, v, false); return;
+    rt_print_plain(b, v, false); return;
+  case T_BIG: rt_big_text(b, v); return;
+  case T_DEC: rt_dec_text(b, v); return;
   default: rt_print_to(b, v, true); return;
   }
 }
@@ -333,7 +349,81 @@ static void print_seq(Buf *b, V s, bool r, const char *open, const char *close) 
   buf_puts(b, close);
 }
 
+/* ------------------------------------------------------- print-method */
+
+/* The methods programs add to print-method: an atom of {class method}.
+   Without any, printing doesn't look further than its count. */
+static V print_table;
+V rt_print_table(V methods) {
+  if (!print_table) rt_gc_add_root(&print_table, sizeof print_table);
+  __atomic_store_n(&print_table, methods, __ATOMIC_RELEASE);
+  return NIL;
+}
+
+/* does v print as #object[...]? Those take a method for Object, :default. */
+static bool prints_as_object(V v) {
+  switch (rt_type(v)) {
+  case T_INSTANCE:
+    return !rt_is_record(v) &&
+           !(rt_iflags(v) & (IF_MAP | IF_JMAP | IF_SET | IF_JSET | IF_VECTOR | IF_SEQ | IF_LIST));
+  case T_FN: case T_ATOM: case T_VOLATILE: case T_REF: case T_AGENT: case T_DELAY: case T_FUTURE: case T_ARRAY:
+  case T_PARR: case T_STREAM: case T_FILE: case T_MATCHER: case T_POINTER: case T_SBUF: case T_QUEUE: return true;
+  case T_HOBJ: return rt_hobj_opt(((HObj *)v)->cls, rt_keyword(NULL, "print")) == NIL;
+  }
+  return false;
+}
+
+static V print_method_of(V v) {
+  V t = __atomic_load_n(&print_table, __ATOMIC_ACQUIRE);
+  if (!t) return NIL;
+  V ms = rt_deref(t);
+  if (rt_count_c(ms) == 0) return NIL;
+  return rt_class_method(ms, v, prints_as_object(v));
+}
+
+/* *print-readably*, which only a binding changes */
+static V readably_var(void) {
+  static V sym;
+  V s = __atomic_load_n(&sym, __ATOMIC_ACQUIRE);
+  if (s) return s;
+  s = rt_symbol("clojure.core", "*print-readably*");
+  rt_gc_add_root(&sym, sizeof sym);
+  __atomic_store_n(&sym, s, __ATOMIC_RELEASE);
+  return s;
+}
+static bool print_readably(void) {
+  V bs = rt_self->bindings;
+  return bs == NIL || TRUTHY(rt_get3(bs, readably_var(), TRUE_V));
+}
+
 void rt_print_to(Buf *b, V v, bool r) {
+  V f = print_method_of(v);
+  if (!f) { rt_print_plain(b, v, r); return; }
+  /* the method writes to a writer of its own */
+  V w = rt_io_sink(FIX(64), TRUE_V);
+  bool rebind = r != print_readably();
+  if (rebind) rt_push_bindings(rt_hash_map_n(2, (V[]){readably_var(), BOOL(r)}));
+  rt_call(f, 2, (V[]){v, w});
+  if (rebind) rt_pop_bindings();
+  Str *s = (Str *)rt_io_sink_string((Stream *)w);
+  buf_put(b, s->data, (size_t)s->len);
+}
+
+V rt_print_builtin(V x, V w) {
+  Buf b = {0};
+  rt_print_plain(&b, x, print_readably());
+  rt_io_write_utf8(w, b.data, b.len);
+  free(b.data);
+  return NIL;
+}
+V rt_print_method(V x, V w) {
+  V f = print_method_of(x);
+  if (!f) return rt_print_builtin(x, w);
+  rt_call(f, 2, (V[]){x, w});
+  return NIL;
+}
+
+void rt_print_plain(Buf *b, V v, bool r) {
   char tmp[64];
   switch (rt_type(v)) {
   case T_NIL: buf_puts(b, "nil"); return;
@@ -342,9 +432,12 @@ void rt_print_to(Buf *b, V v, bool r) {
   case T_LONG: snprintf(tmp, sizeof tmp, "%lld", (long long)rt_to_i64(v)); buf_puts(b, tmp); return;
   case T_DOUBLE: print_double(b, ((Double *)v)->d); return;
   case T_RATIO:
-    snprintf(tmp, sizeof tmp, "%lld/%lld", (long long)((Ratio *)v)->num, (long long)((Ratio *)v)->den);
-    buf_puts(b, tmp);
+    rt_big_text(b, ((Ratio *)v)->num);
+    buf_putc(b, '/');
+    rt_big_text(b, ((Ratio *)v)->den);
     return;
+  case T_BIG: rt_big_text(b, v); if (v->aux == BIG_INT) buf_putc(b, 'N'); return;
+  case T_DEC: rt_dec_text(b, v); buf_putc(b, 'M'); return;
   case T_CHAR: {
     uint32_t cp = ((Char *)v)->cp;
     if (!r) { put_utf8(b, cp); return; }
@@ -380,19 +473,19 @@ void rt_print_to(Buf *b, V v, bool r) {
   }
   case T_HOBJ: {
     V f = rt_hobj_opt(((HObj *)v)->cls, rt_keyword(NULL, "print"));
-    if (f) { V r = rt_call(f, 1, &v); rt_print_to(b, r, false); return; }
+    if (f) { V r = rt_call(f, 1, &v); rt_print_plain(b, r, false); return; }
     char q[60];
     buf_puts(b, "#object[");
     buf_puts(b, rt_cstr(((HObj *)v)->cls));
     snprintf(q, sizeof q, " %p ", (void *)v); buf_puts(b, q);
-    rt_print_to(b, rt_str_n(1, &v), true);
+    rt_print_plain(b, rt_str_n(1, &v), true);
     buf_puts(b, "]");
     return;
   }
   case T_FILE: {
     buf_puts(b, "#object[java.io.File ");
     char q[40]; snprintf(q, sizeof q, "%p ", (void *)v); buf_puts(b, q);
-    rt_print_to(b, ((File *)v)->path, true);
+    rt_print_plain(b, ((File *)v)->path, true);
     buf_puts(b, "]");
     return;
   }
@@ -503,7 +596,7 @@ void rt_print_to(Buf *b, V v, bool r) {
   case T_EXC: {
     Exc *e = (Exc *)v;
     buf_puts(b, "#error {:cause ");
-    rt_print_to(b, e->msg, true);
+    rt_print_plain(b, e->msg, true);
     if (e->data) { buf_puts(b, ", :data "); rt_print_to(b, e->data, true); }
     buf_puts(b, ", :via [{:type ");
     buf_puts(b, e->cls);
@@ -563,8 +656,8 @@ static V emit_args(int n, V *a, bool r, bool nl) {
 }
 V rt_println_n(int n, V *a) { return emit_args(n, a, false, true); }
 V rt_print_n(int n, V *a) { return emit_args(n, a, false, false); }
-V rt_prn_n(int n, V *a) { return emit_args(n, a, true, true); }
-V rt_pr_n(int n, V *a) { return emit_args(n, a, true, false); }
+V rt_prn_n(int n, V *a) { return emit_args(n, a, print_readably(), true); }
+V rt_pr_n(int n, V *a) { return emit_args(n, a, print_readably(), false); }
 V rt_newline(void) { out_write("\n", 1); return NIL; }
 V rt_flush(void) {
   if (rt_out_depth) return NIL;
@@ -588,8 +681,8 @@ static V args_str(int n, V *a, bool r, bool nl) {
   if (nl) buf_putc(&b, '\n');
   return buf_to_str(&b);
 }
-V rt_pr_str_n(int n, V *a) { return args_str(n, a, true, false); }
-V rt_prn_str_n(int n, V *a) { return args_str(n, a, true, true); }
+V rt_pr_str_n(int n, V *a) { return args_str(n, a, print_readably(), false); }
+V rt_prn_str_n(int n, V *a) { return args_str(n, a, print_readably(), true); }
 V rt_print_str_n(int n, V *a) { return args_str(n, a, false, false); }
 V rt_println_str_n(int n, V *a) { return args_str(n, a, false, true); }
 
@@ -650,14 +743,101 @@ static void group_digits(Buf *b, const char *num) {
   if (dot) buf_puts(b, dot);
 }
 
+/* The digits of a finite x >= 0, as few as tell it from its neighbours:
+   x = 0.d1d2d3... * 10^*point. Their number, 0 for zero. */
+static int shortest_digits(double x, char digits[24], int *point) {
+  char t[40];
+  *point = 0;
+  if (x == 0) return 0;
+  for (int p = x < DBL_MIN ? 2 : 15; p <= 17; p++) {
+    snprintf(t, sizeof t, "%.*e", p - 1, x);
+    if (p == 17 || strtod(t, NULL) == x) break;
+  }
+  int n = 0;
+  const char *q = t;
+  for (; *q && *q != 'e'; q++) if (*q != '.') digits[n++] = *q;
+  *point = atoi(q + 1) + 1;
+  while (n > 1 && digits[n - 1] == '0') n--;
+  return n;
+}
+
+/* Keeps `keep` of the n digits, rounded half up, as java.util.Formatter
+   does: from the decimal digits, not the binary value. How many are left. */
+static int round_digits(char *digits, int n, int keep, int *point) {
+  if (keep >= n) return n;
+  if (keep < 0) return 0;
+  bool up = digits[keep] >= '5';
+  n = keep;
+  while (up && n > 0 && digits[n - 1] == '9') n--;
+  if (up && n > 0) digits[n - 1]++;
+  else if (up) { digits[0] = '1'; n = 1; ++*point; }
+  return n;
+}
+
+/* %f, %e and %g of 0.ddd * 10^point, with n digits */
+static void format_digits(Buf *b, char *digits, int n, int point, char conv, int prec, bool point_anyway) {
+  if (conv == 'g' || conv == 'G') {
+    if (prec == 0) prec = 1;
+    n = round_digits(digits, n, prec, &point);
+    if (n == 0) { conv = 'f'; prec = prec - 1; }
+    else if (point - 1 >= -4 && point - 1 < prec) { conv = 'f'; prec = prec - point; }
+    else { conv = 'e'; prec--; }
+  }
+  bool fixed = conv == 'f';
+  n = round_digits(digits, n, fixed ? point + prec : prec + 1, &point);
+  int at = fixed ? point : 1;                      /* digits before the point */
+  if (at <= 0 || n == 0) buf_putc(b, '0');
+  else for (int i = 0; i < at; i++) buf_putc(b, i < n ? digits[i] : '0');
+  if (prec > 0 || point_anyway) buf_putc(b, '.');
+  for (int i = 0; i < prec; i++) buf_putc(b, n && at + i >= 0 && at + i < n ? digits[at + i] : '0');
+  if (!fixed) {
+    char e[16];
+    snprintf(e, sizeof e, "e%+03d", n ? point - 1 : 0);
+    buf_puts(b, e);
+  }
+}
+
+static void format_double(Buf *b, double x, char conv, int prec, bool point_anyway) {
+  char digits[24];
+  int point, n = shortest_digits(x, digits, &point);
+  format_digits(b, digits, n, point, conv, prec, point_anyway);
+}
+static void format_decimal(Buf *b, V x, char conv, int prec, bool point_anyway) {
+  int64_t point;
+  char *digits = rt_dec_digits(x, &point);
+  if (*digits == '0' && conv != 'f' && !(point == 1 && tolower(conv) == 'g')) {
+    /* zero keeps its scale as the exponent, as Java has it */
+    if (tolower(conv) == 'g') prec = prec ? prec - 1 : 0;
+    char e[32];
+    free(digits);
+    buf_putc(b, '0');
+    if (prec > 0 || point_anyway) buf_putc(b, '.');
+    while (prec-- > 0) buf_putc(b, '0');
+    snprintf(e, sizeof e, "e%+03lld", (long long)(point - 1));
+    buf_puts(b, e);
+    return;
+  }
+  int n = *digits == '0' ? 0 : (int)strlen(digits);
+  if (point > 100000000 || point < -100000000) { free(digits); rt_error("java.lang.OutOfMemoryError", "Java heap space"); }
+  format_digits(b, digits, n, n ? (int)point : 0, conv, prec, point_anyway);
+  free(digits);
+}
+static bool is_biginteger(V x) { return rt_type(x) == T_BIG && x->aux == BIG_JAVA; }
+
 V rt_format_n(int n, V *a) {
   if (n < 1) rt_error("clojure.lang.ArityException", "Wrong number of args (0) passed to: clojure.core/format");
   const char *f = rt_cstr(a[0]);
   Buf b = {0};
-  int ai = 1;
+  int ai = 1, last = 0;                      /* the next argument, the one used last */
   for (const char *p = f; *p; p++) {
     if (*p != '%') { buf_putc(&b, *p); continue; }
     p++;
+    int index = 0;                           /* %2$s; %<s is the last one again */
+    const char *q = p;
+    while (isdigit((unsigned char)*q) && index < 1000000) index = index * 10 + (*q++ - '0');
+    if (q > p && *q == '$' && *p != '0') p = q + 1; else index = 0;
+    bool again = *p == '<';
+    if (again) p++;
     char flags[8] = {0};
     int nf = 0;
     while (*p && strchr("-+ 0,#(", *p) && nf < 7) flags[nf++] = *p++;
@@ -668,34 +848,78 @@ V rt_format_n(int n, V *a) {
     if (!conv) break;
     if (conv == '%') { buf_putc(&b, '%'); continue; }
     if (conv == 'n') { buf_putc(&b, '\n'); continue; }
-    if (ai >= n) rt_error("java.util.MissingFormatArgumentException", "Format specifier '%%%c'", conv);
-    V arg = a[ai++];
+    int at = again ? last : index ? index : ai++;
+    if (at < 1 || at >= n) rt_error("java.util.MissingFormatArgumentException", "Format specifier '%%%c'", conv);
+    V arg = a[last = at];
     bool comma = strchr(flags, ',') != NULL;
     char cflags[8] = {0};
     int ncf = 0;
     for (int i = 0; i < nf; i++) if (flags[i] != ',' && flags[i] != '(') cflags[ncf++] = flags[i];
-    char spec[48], out[512];
     Buf piece = {0};
-    switch (conv) {
+    int lead = 0, tail = 0;                  /* a number's sign, drawn around its zeros */
+    bool number = false;                     /* digits: may be filled with zeros */
+    bool negative = false, sign = false;
+    if (arg == NIL && conv != 'b' && conv != 'B' && strchr("dfeEgGxXocsS", conv)) {
+      buf_puts(&piece, "null");
+      if (prec >= 0 && prec < 4) piece.data[piece.len = (size_t)prec] = 0;
+    } else switch (conv) {
     case 'd': {
-      if (rt_type(arg) != T_LONG) rt_error("java.util.IllegalFormatConversionException", "d != %s", rt_cstr(((Named *)rt_type_of(arg))->name));
-      snprintf(out, sizeof out, "%lld", (long long)rt_to_i64(arg));
-      if (comma) { group_digits(&piece, out); } else buf_puts(&piece, out);
-      if (strchr(cflags, '+') && rt_to_i64(arg) >= 0) { Buf t = {0}; buf_putc(&t, '+'); buf_puts(&t, piece.data); free(piece.data); piece = t; }
+      if (rt_type(arg) != T_LONG && !is_biginteger(arg))
+        rt_error("java.util.IllegalFormatConversionException", "d != %s", rt_type_name(arg));
+      char *out = rt_big_digits(arg, 10);
+      negative = out[0] == '-';
+      number = sign = true;
+      if (comma) group_digits(&piece, out + negative); else buf_puts(&piece, out + negative);
+      free(out);
       break;
     }
     case 'f': case 'e': case 'g': case 'E': case 'G': {
-      if (rt_type(arg) == T_LONG) rt_error("java.util.IllegalFormatConversionException", "%c != java.lang.Long", conv);
-      snprintf(spec, sizeof spec, "%%%s.%d%c", strchr(cflags, '+') ? "+" : "", prec < 0 ? 6 : prec, conv);
-      snprintf(out, sizeof out, spec, rt_to_double(arg));
-      if (comma) group_digits(&piece, out); else buf_puts(&piece, out);
+      if (rt_type(arg) == T_DEC) {
+        negative = rt_dec_negative(arg);
+        sign = number = true;
+        Buf plain = {0};
+        format_decimal(&plain, arg, conv, prec < 0 ? 6 : prec, strchr(cflags, '#') != NULL);
+        if (comma) group_digits(&piece, plain.data); else buf_puts(&piece, plain.data);
+        free(plain.data);
+        if (conv == 'E' || conv == 'G') for (char *q = piece.data; *q; q++) *q = (char)toupper((unsigned char)*q);
+        break;
+      }
+      if (rt_type(arg) != T_DOUBLE) rt_error("java.util.IllegalFormatConversionException", "%c != %s", conv, rt_type_name(arg));
+      double d = rt_to_double(arg);
+      negative = signbit(d) && !isnan(d);
+      sign = !isnan(d);
+      number = isfinite(d);
+      if (isnan(d)) buf_puts(&piece, "NaN");
+      else if (isinf(d)) buf_puts(&piece, "Infinity");
+      else {
+        Buf plain = {0};
+        format_double(&plain, fabs(d), conv, prec < 0 ? 6 : prec, strchr(cflags, '#') != NULL);
+        if (comma) group_digits(&piece, plain.data); else buf_puts(&piece, plain.data);
+        free(plain.data);
+      }
+      if (conv == 'E' || conv == 'G') for (char *q = piece.data; *q; q++) *q = (char)toupper((unsigned char)*q);
       break;
     }
-    case 'x': case 'X': case 'o':
+    case 'x': case 'X': case 'o': {
+      char spec[8], out[32];
+      if (is_biginteger(arg)) {                  /* with its sign, not as two's complement */
+        char *t = rt_big_digits(arg, conv == 'o' ? 8 : 16);
+        negative = *t == '-';
+        number = sign = true;
+        if (strchr(cflags, '#')) buf_puts(&piece, conv == 'o' ? "0" : conv == 'x' ? "0x" : "0X");
+        if (conv == 'X') for (char *q = t; *q; q++) *q = (char)toupper((unsigned char)*q);
+        buf_puts(&piece, t + negative);
+        free(t);
+        break;
+      }
+      if (rt_type(arg) != T_LONG) rt_error("java.util.IllegalFormatConversionException", "%c != %s", conv, rt_type_name(arg));
       snprintf(spec, sizeof spec, "%%ll%c", conv);
       snprintf(out, sizeof out, spec, (long long)rt_to_i64(arg));
+      number = true;
+      if (strchr(cflags, '#')) buf_puts(&piece, conv == 'o' ? "0" : conv == 'x' ? "0x" : "0X");
       buf_puts(&piece, out);
       break;
+    }
     case 'c':
       put_utf8(&piece, ((Char *)rt_to_char(arg))->cp);
       break;
@@ -703,27 +927,39 @@ V rt_format_n(int n, V *a) {
       buf_puts(&piece, arg == NIL || arg == FALSE_V ? "false" : "true");
       break;
     case 's': case 'S':
-      if (arg == NIL) buf_puts(&piece, "null");
-      else to_string(&piece, arg);
-      if (prec >= 0 && piece.len > (size_t)prec) { piece.len = (size_t)prec; piece.data[prec] = 0; }
-      if (conv == 'S') for (size_t i = 0; i < piece.len; i++) piece.data[i] = (char)toupper((unsigned char)piece.data[i]);
+      to_string(&piece, arg);
+      if (prec >= 0 && piece.data) {                   /* that many characters */
+        size_t q = 0;
+        for (int left = prec; q < piece.len; q++)
+          if ((piece.data[q] & 0xC0) != 0x80 && left-- == 0) break;
+        piece.data[piece.len = q] = 0;
+      }
       break;
     default:
       rt_error("java.util.UnknownFormatConversionException", "Conversion = '%c'", conv);
     }
+    if ((conv == 'S' || conv == 'B') && piece.data) {
+      Str *up = (Str *)rt_str_upper(rt_str_cstr(piece.data));
+      piece.len = 0;
+      buf_put(&piece, up->data, (size_t)up->len);
+    }
+    if (sign) {
+      if (negative && strchr(flags, '(')) { lead = '('; tail = ')'; }
+      else if (negative) lead = '-';
+      else if (strchr(cflags, '+')) lead = '+';
+      else if (strchr(cflags, ' ')) lead = ' ';
+    }
     const char *body = piece.data ? piece.data : "";
-    int len = (int)strlen(body);
-    if (width > len) {
-      bool left = strchr(cflags, '-') != NULL;
-      bool zero = strchr(cflags, '0') != NULL && !left && strchr("dfeEgGxXo", conv);
-      if (left) { buf_puts(&b, body); for (int i = len; i < width; i++) buf_putc(&b, ' '); }
-      else if (zero) {
-        const char *q = body;
-        if (*q == '-' || *q == '+') buf_putc(&b, *q++);
-        for (int i = len; i < width; i++) buf_putc(&b, '0');
-        buf_puts(&b, q);
-      } else { for (int i = len; i < width; i++) buf_putc(&b, ' '); buf_puts(&b, body); }
-    } else buf_puts(&b, body);
+    int len = (lead != 0) + (tail != 0), fill;
+    for (const char *q = body; *q; q++) len += (*q & 0xC0) != 0x80;
+    fill = width > len ? width - len : 0;
+    bool left = strchr(cflags, '-') != NULL, zero = !left && number && strchr(cflags, '0') != NULL;
+    if (!left && !zero) for (; fill > 0; fill--) buf_putc(&b, ' ');
+    if (lead) buf_putc(&b, (char)lead);
+    if (zero) for (; fill > 0; fill--) buf_putc(&b, '0');
+    buf_puts(&b, body);
+    if (tail) buf_putc(&b, (char)tail);
+    for (; fill > 0; fill--) buf_putc(&b, ' ');
     free(piece.data);
   }
   return buf_to_str(&b);
@@ -830,21 +1066,76 @@ V rt_subs3(V sv, V start, V end) {
 }
 V rt_subs2(V s, V start) { return rt_subs3(s, start, rt_count(s)); }
 
-static V map_bytes(V sv, int (*f)(int)) {
-  Str *s = as_str(sv, "case");
-  Str *r = (Str *)rt_str_from(s->data, s->len);
-  for (int64_t i = 0; i < r->len; i++)
-    if (!(r->data[i] & 0x80)) r->data[i] = (char)f((unsigned char)r->data[i]);
-  return (V)r;
+static uint32_t cp_at(const Str *s, int64_t *i) {       /* and step over it */
+  const unsigned char *p = (const unsigned char *)s->data + *i;
+  int n = p[0] < 0x80 ? 1 : p[0] < 0xE0 ? 2 : p[0] < 0xF0 ? 3 : 4;
+  uint32_t cp = n == 1 ? p[0] : p[0] & (0xFF >> (n + 1));
+  for (int k = 1; k < n; k++) cp = cp << 6 | (p[k] & 0x3F);
+  *i += n;
+  return cp;
 }
-V rt_str_upper(V s) { return map_bytes(s, toupper); }
-V rt_str_lower(V s) { return map_bytes(s, tolower); }
+static bool uc_cased(uint32_t cp) { return (rt_uc_prop(cp) & (32 | 64)) || rt_uc_category(cp) == 3; }
+static bool uc_mark(uint32_t cp) {                      /* looked past, around a sigma */
+  int c = rt_uc_category(cp);
+  return c == 6 || c == 7 || c == 4 || c == 16 || c == 27 || cp == '\'' || cp == '.' || cp == ':' || cp == 0xB7 || cp == 0x2019;
+}
+/* Whether the sigma before byte i of s, with a cased letter before it or
+   not, ends its word. */
+static bool final_sigma(const Str *s, int64_t i, bool after_cased) {
+  if (!after_cased) return false;
+  while (i < s->len) {
+    uint32_t cp = cp_at(s, &i);
+    if (uc_mark(cp)) continue;
+    return !uc_cased(cp);
+  }
+  return true;
+}
+/* The characters of s from byte `from` on, in upper or lower case, added to b */
+static void put_case(Buf *b, const Str *s, int64_t from, int64_t to, bool upper) {
+  bool after_cased = false;
+  for (int64_t i = from; i < to; ) {
+    uint32_t cp = cp_at(s, &i);
+    if (upper) {
+      uint32_t u[3];
+      int n = rt_uc_upper_full(cp, u);
+      for (int k = 0; k < n; k++) put_utf8(b, u[k]);
+      continue;
+    }
+    if (cp == 0x130) { put_utf8(b, 'i'); put_utf8(b, 0x307); }
+    else put_utf8(b, cp == 0x3A3 && final_sigma(s, i, after_cased) ? 0x3C2 : rt_uc_lower(cp));
+    if (!uc_mark(cp)) after_cased = uc_cased(cp);
+  }
+}
+static bool all_ascii(const Str *s) {
+  for (int64_t i = 0; i < s->len; i++) if (s->data[i] & 0x80) return false;
+  return true;
+}
+static V str_case(V sv, bool upper) {
+  Str *s = as_str(sv, "case");
+  if (all_ascii(s)) {
+    Str *r = (Str *)rt_str_from(s->data, s->len);
+    for (int64_t i = 0; i < r->len; i++) r->data[i] = (char)(upper ? toupper(r->data[i]) : tolower(r->data[i]));
+    return (V)r;
+  }
+  Buf b = {0};
+  put_case(&b, s, 0, s->len, upper);
+  return buf_to_str(&b);
+}
+V rt_str_upper(V s) { return str_case(s, true); }
+V rt_str_lower(V s) { return str_case(s, false); }
 V rt_str_capitalize(V sv) {
   Str *s = as_str(sv, "capitalize");
   if (s->len == 0) return sv;
-  Str *r = (Str *)rt_str_lower(sv);
-  if (!(r->data[0] & 0x80)) r->data[0] = (char)toupper((unsigned char)r->data[0]);
-  return (V)r;
+  Buf b = {0};
+  int64_t first = 0;
+  cp_at(s, &first);
+  put_case(&b, s, 0, first, true);
+  put_case(&b, s, first, s->len, false);
+  return buf_to_str(&b);
+}
+V rt_char_case(V c, V upper) {
+  uint32_t cp = ((Char *)rt_to_char(c))->cp;
+  return rt_char(upper == TRUE_V ? rt_uc_upper(cp) : rt_uc_lower(cp));
 }
 static bool ws(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' || (c >= 0x1c && c <= 0x1f); }
 V rt_str_trim(V sv) {

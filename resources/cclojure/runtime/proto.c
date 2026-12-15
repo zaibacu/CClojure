@@ -12,10 +12,20 @@
  * class or interface (java.lang.String, clojure.lang.IPersistentMap, ...), or
  * the symbol nil. Dispatch looks at the value's own class, then the classes
  * and interfaces it has on the JVM, then java.lang.Object; the result is
- * cached per type. */
+ * cached per type.
+ *
+ * A deftype or reify may also implement Java interfaces (ILookup,
+ * IPersistentMap, Sorted, IFn, Object, ...). Their methods are kept by name
+ * (IMethods, see RT_IMETHODS), and the core functions call them: get calls
+ * valAt, conj calls cons, and so on. The interfaces also say what the type
+ * is (map?, sorted?, ...), and so how it prints, compares and hashes when
+ * it doesn't say itself. */
 #include "cclj.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
+#include <pthread.h>
 
 static V impl_vector(Protocol *p, V fns);
 static Protocol *as_protocol(V p, const char *op);
@@ -23,10 +33,12 @@ static V lookup(Protocol *p, V x);
 
 /* -------------------------------------------------------------- types */
 
-/* the JVM class name: my-app.core/Point -> my_app.core.Point */
+/* the JVM class name: my-app.core/Point -> my_app.core.Point. The types
+   of clojure.core itself (sorted maps, ...) are clojure.lang's. */
 static const char *class_name_of(V name) {
   Named *n = (Named *)name;
   const char *ns = n->ns ? rt_cstr(n->ns) : "user";
+  if (!strcmp(ns, "clojure.core")) ns = "clojure.lang";
   const char *nm = rt_cstr(n->name);
   size_t len = strlen(ns) + strlen(nm) + 2;
   char *s = rt_alloc_perm(len);
@@ -44,6 +56,124 @@ V rt_make_type(V name, V basis, V kind) {
   return (V)t;
 }
 
+/* -------------------------------------------------- Java interfaces */
+
+static const char *const imethod_names[IM_N] = {
+#define RT_IM_NAME(n) #n,
+  RT_IMETHODS(RT_IM_NAME)
+};
+
+static const struct { const char *name; int64_t flags; } iface_flags[] = {
+  {"clojure.lang.ILookup", IF_LOOKUP}, {"clojure.lang.Counted", IF_COUNTED},
+  {"clojure.lang.Seqable", IF_SEQABLE}, {"clojure.lang.IPersistentCollection", IF_COLL | IF_SEQABLE},
+  {"clojure.lang.Associative", IF_ASSOC}, {"clojure.lang.IPersistentMap", IF_MAP},
+  {"clojure.lang.MapEquivalence", IF_MAPEQUIV}, {"clojure.lang.IPersistentSet", IF_SET},
+  {"clojure.lang.IPersistentStack", IF_STACK}, {"clojure.lang.Indexed", IF_INDEXED},
+  {"clojure.lang.Reversible", IF_REVERSIBLE}, {"clojure.lang.Sorted", IF_SORTED},
+  {"clojure.lang.IFn", IF_FN}, {"clojure.lang.IDeref", IF_DEREF}, {"clojure.lang.Sequential", IF_SEQUENTIAL},
+  {"clojure.lang.ISeq", IF_SEQ}, {"clojure.lang.IPersistentList", IF_LIST},
+  {"clojure.lang.IPersistentVector", IF_VECTOR}, {"clojure.lang.IAtom", IF_ATOM},
+  {"clojure.lang.IPending", IF_PENDING}, {"java.util.Set", IF_JSET}, {"java.util.Map", IF_JMAP},
+  {"java.lang.Comparable", IF_COMPARABLE},
+};
+
+static int imethod_index(V k) {
+  if (rt_type(k) != T_KEYWORD && rt_type(k) != T_SYMBOL) return -1;
+  const char *nm = rt_cstr(((Named *)k)->name);
+  for (int i = 0; i < IM_N; i++) if (!strcmp(nm, imethod_names[i])) return i;
+  return -1;
+}
+
+/* {:method fn} as IMethods; methods neither the core functions nor
+   (.method x ...) are to find (spliterator, putAll, ...) are dropped */
+static IMethods *imethods_of(V fns, IMethods *base) {
+  IMethods *ms = NEW(IMethods, T_VBUF);
+  if (base) memcpy(ms->m, base->m, sizeof ms->m);
+  for (V s = rt_seq(fns); s; s = rt_next(s)) {
+    V e = rt_first(s);
+    int i = imethod_index(rt_key(e));
+    if (i >= 0) ms->m[i] = rt_val(e);
+  }
+  return ms;
+}
+
+static void set_ifaces(TypeObj *t, V ifaces) {
+  int64_t flags = 0;
+  V all = t->ifaces ? t->ifaces : rt_vector_n(0, NULL);
+  for (V s = rt_seq(ifaces); s; s = rt_next(s)) {
+    V i = rt_first(s);
+    const char *nm = rt_cstr(((Named *)i)->name);
+    for (size_t j = 0; j < sizeof iface_flags / sizeof *iface_flags; j++)
+      if (!strcmp(nm, iface_flags[j].name)) flags |= iface_flags[j].flags;
+    all = rt_conj(all, rt_symbol(NULL, nm));
+  }
+  t->ifaces = all;
+  t->flags |= flags;
+}
+
+/* (implement* Type '[interfaces...] {:method fn}): interfaces are full
+   names, with those they extend */
+V rt_implement(V type, V ifaces, V fns) {
+  TypeObj *t = (TypeObj *)type;
+  set_ifaces(t, ifaces);
+  t->methods = imethods_of(fns, t->methods);
+  return NIL;
+}
+
+/* A reify form's type: made the first time the form runs. */
+static V reify_types;   /* {name type} */
+static pthread_mutex_t reify_lock = PTHREAD_MUTEX_INITIALIZER;
+V rt_reify_type(V name, V ifaces) {
+  V types = __atomic_load_n(&reify_types, __ATOMIC_ACQUIRE);
+  V t = types ? rt_get3(types, name, NIL) : NIL;
+  if (t) return t;
+  pthread_mutex_lock(&reify_lock);
+  if (!reify_types) { rt_gc_add_root(&reify_types, sizeof reify_types); reify_types = rt_hash_map_n(0, NULL); }
+  t = rt_get3(reify_types, name, NIL);
+  if (!t) {
+    t = rt_make_type(name, rt_vector_n(0, NULL), FIX(TYPE_REIFY));
+    set_ifaces((TypeObj *)t, ifaces);
+    __atomic_store_n(&reify_types, rt_assoc(reify_types, name, t), __ATOMIC_RELEASE);
+  }
+  pthread_mutex_unlock(&reify_lock);
+  return t;
+}
+
+/* (m x args...) on instance x, which must implement m (of interface iface) */
+V rt_icall(V x, int m, const char *iface, int argc, ...) {
+  V f = rt_imethod(x, m);
+  if (!f)
+    rt_error("java.lang.ClassCastException", "class %s cannot be cast to class %s (no method %s)",
+             rt_instance_class(x), iface, imethod_names[m]);
+  V args[8];
+  args[0] = x;
+  va_list ap;
+  va_start(ap, argc);
+  for (int i = 0; i < argc && i < 7; i++) args[i + 1] = va_arg(ap, V);
+  va_end(ap);
+  return rt_call(f, argc + 1, args);
+}
+
+/* (.method x args...) */
+V rt_imethod_call(V x, V name, V args) {
+  int i = imethod_index(name);
+  V f = (rt_type(x) == T_INSTANCE && i >= 0) ? rt_imethod(x, i) : NIL;
+  if (!f)
+    rt_error("java.lang.IllegalArgumentException", "No matching method %s found for class %s",
+             rt_cstr(((Named *)name)->name), x == NIL ? "nil" : rt_type_name(x));
+  return rt_apply_n(3, (V[]){f, x, args});
+}
+
+V rt_next_method(V x) {
+  V f = rt_type(x) == T_INSTANCE ? rt_imethod(x, IM_next) : NIL;
+  return f ? rt_call(f, 1, (V[]){x}) : rt_next(x);
+}
+
+V rt_sorted_seq(V sc, V asc) { return rt_icall(sc, IM_seq, "clojure.lang.Sorted", 1, asc); }
+V rt_sorted_seq_from(V sc, V k, V asc) { return rt_icall(sc, IM_seqFrom, "clojure.lang.Sorted", 2, k, asc); }
+V rt_sorted_entry_key(V sc, V e) { return rt_icall(sc, IM_entryKey, "clojure.lang.Sorted", 1, e); }
+V rt_sorted_comparator(V sc) { return rt_icall(sc, IM_comparator, "clojure.lang.Sorted", 0); }
+
 static TypeObj *as_type(V t, const char *op) {
   if (rt_type(t) != T_TYPE) rt_error("java.lang.ClassCastException", "%s: not a record or type", op);
   return (TypeObj *)t;
@@ -58,6 +188,8 @@ static V make_instance(V type, V data, V impls) {
   i->impls = impls;
   return (V)i;
 }
+
+V rt_field_at(V x, V i) { return ((Vector *)((Instance *)x)->data)->buf->items[FIXVAL(i)]; }
 
 V rt_record_with(V r, V map) { return make_instance(((Instance *)r)->type, map, NIL); }
 
@@ -113,28 +245,83 @@ V rt_field(V x, V k) {
   return rt_get2(x, k);
 }
 
-/* impls: {protocol {:method fn}} */
-V rt_reify(V type, V impls) {
-  V own = rt_hash_map_n(0, NULL);
-  for (V s = rt_seq(impls); s; s = rt_next(s)) {
-    V e = rt_first(s);
-    own = rt_assoc(own, rt_key(e), impl_vector(as_protocol(rt_key(e), "reify"), rt_val(e)));
+/* impls: {protocol {:method fn}}; fns: the interface methods {:method fn} */
+V rt_reify(V type, V impls, V fns) {
+  V own = NIL;
+  if (rt_seq(impls)) {
+    own = rt_hash_map_n(0, NULL);
+    for (V s = rt_seq(impls); s; s = rt_next(s)) {
+      V e = rt_first(s);
+      own = rt_assoc(own, rt_key(e), impl_vector(as_protocol(rt_key(e), "reify"), rt_val(e)));
+    }
   }
-  return make_instance(type, NIL, own);
+  Instance *i = (Instance *)make_instance(type, NIL, own);
+  if (rt_seq(fns)) i->methods = imethods_of(fns, NULL);
+  return (V)i;
 }
 
+/* = on a deftype / reify: its own equiv (a collection) or equals, else by
+   what it is (a map, a set, a sequence), else identity */
 bool rt_instance_equiv(V a, V b) {
-  if (rt_type(b) != T_INSTANCE || ((Instance *)a)->type != ((Instance *)b)->type) return false;
-  if (!rt_is_record(a)) return a == b;
-  return rt_equiv(((Instance *)a)->data, ((Instance *)b)->data);
+  if (rt_is_record(a)) {
+    if (rt_type(b) != T_INSTANCE || ((Instance *)a)->type != ((Instance *)b)->type) return false;
+    return rt_equiv(((Instance *)a)->data, ((Instance *)b)->data);
+  }
+  int64_t f = rt_itype(a)->flags;
+  V m = (f & IF_COLL) ? rt_imethod(a, IM_equiv) : NIL;
+  if (!m) m = rt_imethod(a, IM_equals);
+  if (m) return TRUTHY(rt_call(m, 2, (V[]){a, b}));
+  if (f & (IF_MAP | IF_JMAP)) return rt_map_equiv(a, b);
+  if (f & (IF_SET | IF_JSET)) return rt_set_equiv(a, b);
+  if (f & IF_SEQUENTIAL) return rt_seq_equiv(a, b);
+  return a == b;
+}
+
+static uint32_t mix_ptr(V v) {
+  uint64_t x = (uint64_t)(uintptr_t)v;
+  x ^= x >> 33; x *= 0xff51afd7ed558ccdull; x ^= x >> 33;
+  return (uint32_t)x;
+}
+
+uint32_t rt_instance_hash(V v) {
+  if (rt_is_record(v)) return rt_hash32(rt_record_map(v)) * 31u + rt_hash32(rt_itype(v)->name);
+  V m = rt_imethod(v, IM_hasheq);
+  if (!m) m = rt_imethod(v, IM_hashCode);
+  if (m) return (uint32_t)rt_to_i64(rt_call(m, 1, &v));
+  return mix_ptr(v);   /* Object.hashCode, as on the JVM */
+}
+
+/* (coll-hash* x): the hash Clojure's own maps, sets and sequences with
+   x's entries / elements have: a collection type's hasheq */
+V rt_coll_hash(V v) {
+  int64_t f = rt_iflags(v);
+  uint32_t h;
+  if (f & (IF_MAP | IF_JMAP)) {          /* as a hash map */
+    h = 0;
+    for (V s = rt_seq(v); s; s = rt_next(s)) {
+      V e = rt_first(s);
+      h += 31u * (31u + rt_hash32(rt_key(e))) + rt_hash32(rt_val(e));
+    }
+  } else if (f & (IF_SET | IF_JSET)) {
+    h = 0;
+    for (V s = rt_seq(v); s; s = rt_next(s)) h += rt_hash32(rt_first(s));
+  } else if (f & IF_SEQUENTIAL) {
+    h = 1;
+    for (V s = rt_seq(v); s; s = rt_next(s)) h = 31 * h + rt_hash32(rt_first(s));
+  } else h = mix_ptr(v);
+  return FIX((int32_t)h);
+}
+
+int rt_instance_compare(V a, V b) {
+  if (rt_type(a) == T_INSTANCE) {
+    V m = rt_imethod(a, IM_compareTo);
+    if (m) return (int)rt_to_i64(rt_call(m, 2, (V[]){a, b}));
+  }
+  rt_error("java.lang.ClassCastException", "class %s cannot be cast to class java.lang.Comparable",
+           rt_type_name(a));
 }
 
 /* ---------------------------------------------------------- protocols */
-
-/* Built-in protocols standing for the Java interfaces a deftype or reify
-   may implement: Object (toString), IDeref (deref), IFn (invoke). */
-enum { BP_OBJECT, BP_IDEREF, BP_IFN, BP_N };
-static V builtin_protocols[BP_N];
 
 V rt_make_protocol(V name, V methods) {
   Protocol *p = NEW(Protocol, T_PROTOCOL);
@@ -143,22 +330,6 @@ V rt_make_protocol(V name, V methods) {
   p->impls = rt_hash_map_n(0, NULL);
   return (V)p;
 }
-
-V rt_builtin_protocol(V which) {
-  static const char *const names[BP_N][2] = {
-    {"java.lang.Object", "toString"}, {"clojure.lang.IDeref", "deref"}, {"clojure.lang.IFn", "invoke"}};
-  int64_t i = rt_to_i64(which);
-  V p = __atomic_load_n(&builtin_protocols[i], __ATOMIC_ACQUIRE);
-  if (p) return p;
-  static bool rooted;
-  if (!__atomic_exchange_n(&rooted, true, __ATOMIC_SEQ_CST)) rt_gc_add_root(builtin_protocols, sizeof builtin_protocols);
-  V np = rt_make_protocol(rt_symbol(NULL, names[i][0]), rt_vector_n(1, (V[]){rt_symbol(NULL, names[i][1])}));
-  V expected = NIL;
-  if (__atomic_compare_exchange_n(&builtin_protocols[i], &expected, np, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-    return np;
-  return expected;
-}
-V rt_object_protocol(void) { return rt_builtin_protocol(FIX(BP_OBJECT)); }
 
 static Protocol *as_protocol(V p, const char *op) {
   if (rt_type(p) != T_PROTOCOL) rt_error("java.lang.IllegalArgumentException", "%s: not a protocol", op);
@@ -206,51 +377,61 @@ V rt_extend(V key, V proto, V fns) {
 /* Java classes and interfaces of a built-in value, after its own class and
    before java.lang.Object. */
 static const char *const *supertypes(V x) {
+#define C "clojure.lang."
+#define U "java.util."
+#define IFN C "IFn", "java.lang.Runnable", "java.util.concurrent.Callable"
+#define COLL_IFACES C "IPersistentCollection", C "Seqable", C "IObj", C "IMeta", C "IHashEq", "java.lang.Iterable"
   static const char *const number[] = {"java.lang.Number", "java.lang.Comparable", NULL};
   static const char *const comparable[] = {"java.lang.Comparable", NULL};
   static const char *const string[] = {"java.lang.CharSequence", "java.lang.Comparable", NULL};
-  static const char *const named[] = {"clojure.lang.Named", "clojure.lang.IFn", "java.lang.Comparable", NULL};
-  static const char *const list[] = {"clojure.lang.IPersistentList", "clojure.lang.ISeq", "clojure.lang.Sequential",
-                                     "clojure.lang.IPersistentCollection", "clojure.lang.Seqable",
-                                     "java.util.List", "java.util.Collection", "java.lang.Iterable", NULL};
-  static const char *const seq[] = {"clojure.lang.ISeq", "clojure.lang.Sequential",
-                                    "clojure.lang.IPersistentCollection", "clojure.lang.Seqable",
-                                    "java.util.List", "java.util.Collection", "java.lang.Iterable", NULL};
-  static const char *const vector[] = {"clojure.lang.IPersistentVector", "clojure.lang.APersistentVector",
-                                       "clojure.lang.Sequential", "clojure.lang.Associative", "clojure.lang.ILookup",
-                                       "clojure.lang.IPersistentCollection", "clojure.lang.Seqable",
-                                       "clojure.lang.IFn", "java.util.List", "java.util.Collection",
-                                       "java.lang.Iterable", "java.lang.Comparable", NULL};
-  static const char *const map[] = {"clojure.lang.IPersistentMap", "clojure.lang.APersistentMap",
-                                    "clojure.lang.Associative", "clojure.lang.ILookup",
-                                    "clojure.lang.IPersistentCollection", "clojure.lang.Seqable",
-                                    "clojure.lang.IFn", "java.util.Map", "java.lang.Iterable", NULL};
-  static const char *const record[] = {"clojure.lang.IRecord", "clojure.lang.IPersistentMap",
-                                       "clojure.lang.Associative", "clojure.lang.ILookup",
-                                       "clojure.lang.IPersistentCollection", "clojure.lang.Seqable",
-                                       "java.util.Map", "java.lang.Iterable", NULL};
-  static const char *const set[] = {"clojure.lang.IPersistentSet", "clojure.lang.APersistentSet",
-                                    "clojure.lang.IPersistentCollection", "clojure.lang.Seqable",
-                                    "clojure.lang.IFn", "java.util.Set", "java.util.Collection",
-                                    "java.lang.Iterable", NULL};
-  static const char *const fn[] = {"clojure.lang.Fn", "clojure.lang.AFn", "clojure.lang.IFn",
-                                   "java.lang.Runnable", "java.util.concurrent.Callable", NULL};
-  static const char *const deref[] = {"clojure.lang.IDeref", "clojure.lang.IRef", NULL};
-  static const char *const pending[] = {"clojure.lang.IDeref", "clojure.lang.IPending", NULL};
+  static const char *const keyword[] = {C "Named", IFN, C "IHashEq", "java.lang.Comparable", NULL};
+  static const char *const symbol[] = {C "Named", IFN, C "IObj", C "IMeta", C "IHashEq", "java.lang.Comparable", NULL};
+  static const char *const list[] = {C "IPersistentList", C "IPersistentStack", C "ISeq", C "Sequential", C "Counted",
+                                     U "List", U "Collection", COLL_IFACES, NULL};
+  static const char *const seq[] = {C "ISeq", C "Sequential", U "List", U "Collection", COLL_IFACES, NULL};
+  static const char *const lazy[] = {C "ISeq", C "Sequential", C "IPending", U "List", U "Collection", COLL_IFACES, NULL};
+  static const char *const queue[] = {C "IPersistentList", C "IPersistentStack", C "Sequential", C "Counted",
+                                      U "Collection", COLL_IFACES, NULL};
+  static const char *const vector[] = {C "IPersistentVector", C "APersistentVector", C "IPersistentStack",
+                                       C "Sequential", C "Associative", C "ILookup", C "Indexed", C "Counted",
+                                       C "Reversible", IFN, C "IReduceInit", C "IKVReduce", U "List", U "Collection",
+                                       "java.lang.Comparable", COLL_IFACES, NULL};
+  static const char *const map[] = {C "IPersistentMap", C "APersistentMap", C "Associative", C "ILookup", C "Counted",
+                                    C "MapEquivalence", IFN, C "IKVReduce", U "Map", COLL_IFACES, NULL};
+  static const char *const record[] = {C "IRecord", C "IPersistentMap", C "Associative", C "ILookup", C "Counted",
+                                       U "Map", COLL_IFACES, NULL};
+  static const char *const set[] = {C "IPersistentSet", C "APersistentSet", C "Counted", IFN, U "Set",
+                                    U "Collection", COLL_IFACES, NULL};
+  static const char *const fn[] = {C "Fn", C "AFn", IFN, C "IObj", C "IMeta", U "Comparator", NULL};
+  static const char *const atom[] = {C "IAtom2", C "IAtom", C "IRef", C "IDeref", C "IReference", C "IMeta", NULL};
+  static const char *const ref[] = {C "IRef", C "IDeref", C "IReference", C "IMeta", NULL};
+  static const char *const deref[] = {C "IDeref", NULL};
+  static const char *const pending[] = {C "IDeref", C "IPending", NULL};
+  static const char *const uuid[] = {"java.lang.Comparable", NULL};
   static const char *const none[] = {NULL};
+#undef C
+#undef U
+#undef IFN
+#undef COLL_IFACES
   switch (rt_type(x)) {
-  case T_LONG: case T_DOUBLE: case T_RATIO: return number;
+  case T_LONG: case T_DOUBLE: case T_RATIO: case T_BIG: case T_DEC: return number;
   case T_TRUE: case T_FALSE: case T_CHAR: return comparable;
+  case T_UUID: return uuid;
   case T_STRING: return string;
-  case T_KEYWORD: case T_SYMBOL: return named;
+  case T_KEYWORD: return keyword;
+  case T_SYMBOL: return symbol;
   case T_EMPTY: return list;
   case T_CONS: return ((Cons *)x)->count < 0 ? seq : list;
-  case T_LAZY: case T_VSEQ: case T_RSEQ: return seq;
+  case T_LAZY: return lazy;
+  case T_VSEQ: case T_RSEQ: return seq;
+  case T_QUEUE: return queue;
   case T_VECTOR: return vector;
   case T_AMAP: case T_HMAP: return map;
   case T_SET: return set;
   case T_FN: return fn;
-  case T_ATOM: case T_REF: case T_AGENT: return deref;
+  case T_ATOM: return atom;
+  case T_REF: case T_AGENT: return ref;
+  case T_VOLATILE: return deref;
   case T_DELAY: case T_FUTURE: return pending;
   case T_INSTANCE: return rt_is_record(x) ? record : none;
   }
@@ -260,11 +441,17 @@ static const char *const *supertypes(V x) {
 /* class keys are symbols naming the class: java.lang.String */
 static V class_key(const char *full) { return rt_symbol(NULL, full); }
 
-/* The implementation vector of protocol p for x, or NIL. */
-static V find_impl(Protocol *p, V impls, V x) {
-  if (x == NIL) return rt_get3(impls, rt_symbol(NULL, "nil"), NIL);
+/* What {class impl} has for x's class or one it extends but Object, or NIL */
+static V find_specific(V impls, V x) {
   V found;
-  if (rt_type(x) == T_INSTANCE && (found = rt_get3(impls, ((Instance *)x)->type, NIL))) return found;
+  if (rt_type(x) == T_INSTANCE) {
+    TypeObj *t = rt_itype(x);
+    if ((found = rt_get3(impls, (V)t, NIL))) return found;
+    /* by its class name, as clojure.lang.PersistentTreeMap, then its interfaces */
+    if ((found = rt_get3(impls, class_key(t->cname), NIL))) return found;
+    for (V s = rt_seq(t->ifaces); s; s = rt_next(s))
+      if ((found = rt_get3(impls, rt_first(s), NIL))) return found;
+  }
   if (rt_type(x) == T_EXC) {
     /* the exception's class, then whatever class in its hierarchy is extended */
     if ((found = rt_get3(impls, class_key(((Exc *)x)->cls), NIL))) return found;
@@ -280,7 +467,46 @@ static V find_impl(Protocol *p, V impls, V x) {
   }
   for (const char *const *t = supertypes(x); *t; t++)
     if ((found = rt_get3(impls, class_key(*t), NIL))) return found;
-  return rt_get3(impls, class_key("java.lang.Object"), NIL);
+  return NIL;
+}
+
+/* The implementation vector for x in a protocol's table, or NIL. */
+static V find_impl(V impls, V x) {
+  if (x == NIL) return rt_get3(impls, rt_symbol(NULL, "nil"), NIL);
+  V found = find_specific(impls, x);
+  return found ? found : rt_get3(impls, class_key("java.lang.Object"), NIL);
+}
+
+/* (instance? k x) for the class or interface the symbol k names */
+V rt_class_instance_p(V k, V x) {
+  if (x == NIL) return FALSE_V;
+  if (!strcmp(rt_cstr(((Named *)k)->name), "java.lang.Object")) return TRUE_V;
+  const char *name = rt_cstr(((Named *)k)->name);
+  if (rt_type(x) == T_EXC) return BOOL(rt_exc_matches(x, name));
+  if (rt_type(x) == T_INSTANCE) {
+    TypeObj *t = rt_itype(x);
+    if (!strcmp(t->cname, name)) return TRUE_V;
+    for (V s = rt_seq(t->ifaces); s; s = rt_next(s)) {
+      V i = rt_first(s);
+      if (rt_type(i) == T_SYMBOL && !strcmp(rt_cstr(((Named *)i)->name), name)) return TRUE_V;
+    }
+  } else if (!strcmp(rt_type_name(x), name)) return TRUE_V;
+  for (const char *const *t = supertypes(x); *t; t++) if (!strcmp(*t, name)) return TRUE_V;
+  return FALSE_V;
+}
+
+/* x's method in {class method}: for its own class, else a class or interface
+   it has, as find_impl; those for Object and :default only if `objects` */
+V rt_class_method(V methods, V x, bool objects) {
+  V f;
+  if (x == NIL) return rt_get3(methods, NIL, NIL);
+  if (rt_type(x) == T_INSTANCE && (f = rt_imethod(x, IM_meta))) {     /* ^{:type k} */
+    V k = rt_get2(rt_call(f, 1, (V[]){x}), rt_keyword(NULL, "type"));   /* a copy: the callee clears it */
+    if (rt_type(k) == T_KEYWORD && (f = rt_get3(methods, k, NIL))) return f;
+  }
+  if ((f = find_specific(methods, x)) || !objects) return f;
+  f = rt_get3(methods, class_key("java.lang.Object"), NIL);
+  return f ? f : rt_get3(methods, rt_keyword(NULL, "default"), NIL);
 }
 
 /* What caches a lookup for x: its type, or its tag. */
@@ -288,6 +514,7 @@ static V cache_key(V x) {
   switch (rt_type(x)) {
   case T_INSTANCE: return ((Instance *)x)->type;
   case T_EXC: return NIL;                 /* class names vary: not cached */
+  case T_BIG: return FIX(T_NTYPES + (int)x->aux);      /* two classes */
   case T_PARR: case T_HOBJ: return NIL;
   case T_CONS: return FIX(((Cons *)x)->count < 0 ? 1000 : T_CONS);
   }
@@ -315,11 +542,11 @@ static V lookup(Protocol *p, V x) {
   }
   V impls = __atomic_load_n(&p->impls, __ATOMIC_ACQUIRE);
   V key = cache_key(x);
-  if (key == NIL) return find_impl(p, impls, x);
+  if (key == NIL) return find_impl(impls, x);
   unsigned i = cache_slot(key);
   CacheEntry *e = (CacheEntry *)__atomic_load_n(&p->cache[i], __ATOMIC_ACQUIRE);
   if (e && e->key == key && e->impls == impls) return e->impl;
-  V found = find_impl(p, impls, x);
+  V found = find_impl(impls, x);
   CacheEntry *ne = NEW(CacheEntry, T_VBUF);   /* internal: never seen by Clojure code */
   ne->key = key; ne->impls = impls; ne->impl = found;
   __atomic_store_n(&p->cache[i], (V)ne, __ATOMIC_RELEASE);
@@ -350,10 +577,24 @@ V rt_extends_p(V proto, V key) {
 /* ------------------------------------------------------------ printing */
 
 V rt_instance_to_string(V x) {
-  V p = rt_object_protocol();
-  V impl = lookup((Protocol *)p, x);
-  V f = impl ? rt_nth2(impl, FIX(0)) : NIL;
+  V f = rt_imethod(x, IM_toString);
   return f ? rt_call(f, 1, &x) : NIL;
+}
+
+static void print_items(Buf *b, V v, const char *open, const char *close, bool readably, bool entries) {
+  buf_puts(b, open);
+  bool first = true;
+  for (V s = rt_seq(v); s; s = rt_next(s)) {
+    if (!first) buf_puts(b, entries ? ", " : " ");
+    first = false;
+    V e = rt_first(s);
+    if (entries) {
+      rt_print_to(b, rt_key(e), readably);
+      buf_putc(b, ' ');
+      rt_print_to(b, rt_val(e), readably);
+    } else rt_print_to(b, e, readably);
+  }
+  buf_puts(b, close);
 }
 
 void rt_print_instance(Buf *b, V v, bool readably) {
@@ -365,34 +606,100 @@ void rt_print_instance(Buf *b, V v, bool readably) {
     rt_print_to(b, i->data, readably);
     return;
   }
-  V s = rt_instance_to_string(v);
+  /* collections print as Clojure's do */
+  if (t->flags & (IF_MAP | IF_JMAP)) { print_items(b, v, "{", "}", readably, true); return; }
+  if (t->flags & (IF_SET | IF_JSET)) { print_items(b, v, "#{", "}", readably, false); return; }
+  if (t->flags & IF_VECTOR) { print_items(b, v, "[", "]", readably, false); return; }
+  if (t->flags & (IF_SEQ | IF_LIST)) { print_items(b, v, "(", ")", readably, false); return; }
+  if (t->kind == TYPE_DEFTYPE && !strcmp(t->cname, "clojure.lang.TaggedLiteral")) {   /* #tag form */
+    buf_putc(b, '#');
+    rt_print_to(b, rt_field_at(v, FIX(0)), readably);
+    buf_putc(b, ' ');
+    rt_print_to(b, rt_field_at(v, FIX(1)), readably);
+    return;
+  }
   char addr[32];
   snprintf(addr, sizeof addr, "0x%llx", (unsigned long long)(uintptr_t)v);
-  if (s && !readably) { rt_print_to(b, s, false); return; }
   buf_puts(b, "#object[");
   buf_puts(b, t->kind == TYPE_REIFY ? "clojure.lang.reify" : t->cname);
   buf_putc(b, ' ');
   buf_puts(b, addr);
-  buf_puts(b, " \"");
-  if (s) rt_print_to(b, s, false);
-  else { buf_puts(b, t->cname); buf_putc(b, '@'); buf_puts(b, addr + 2); }
-  buf_puts(b, "\"]");
+  buf_putc(b, ' ');
+  V s = rt_instance_to_string(v);
+  if (!s) {
+    Buf q = {0};
+    buf_puts(&q, t->cname); buf_putc(&q, '@'); buf_puts(&q, addr + 2);
+    s = rt_str_from(q.data, (int64_t)q.len);
+    free(q.data);
+  }
+  rt_print_plain(b, s, readably);
+  buf_putc(b, ']');
+}
+
+/* (str v): its toString, else Object's: class@address. The library's own
+   collections are their printed text. */
+void rt_str_instance(Buf *b, V v) {
+  TypeObj *t = (TypeObj *)((Instance *)v)->type;
+  V s = rt_instance_to_string(v);
+  if (s) { rt_print_plain(b, s, false); return; }
+  if (t->kind == TYPE_DEFTYPE && !strncmp(t->cname, "clojure.lang.", 13) && strcmp(t->cname, "clojure.lang.TaggedLiteral")) {
+    rt_print_instance(b, v, true);
+    return;
+  }
+  char q[24];
+  snprintf(q, sizeof q, "@%llx", (unsigned long long)(uintptr_t)v);
+  buf_puts(b, t->cname);
+  buf_puts(b, q);
 }
 
 /* (deref x), (x args...) on a deftype or reify implementing IDeref / IFn */
 V rt_instance_deref(V x) {
-  V impl = lookup((Protocol *)rt_builtin_protocol(FIX(BP_IDEREF)), x);
-  if (!impl || !rt_nth2(impl, FIX(0)))
-    rt_error("java.lang.ClassCastException", "%s cannot be cast to clojure.lang.IDeref", rt_type_name(x));
-  return rt_call(rt_nth2(impl, FIX(0)), 1, &x);
+  V f = rt_imethod(x, IM_deref);
+  if (!f) rt_error("java.lang.ClassCastException", "class %s cannot be cast to class clojure.lang.IDeref", rt_type_name(x));
+  return rt_call(f, 1, &x);
 }
 
 V rt_instance_invoke(V x, int argc, V *argv) {
-  V impl = lookup((Protocol *)rt_builtin_protocol(FIX(BP_IFN)), x);
-  if (!impl || !rt_nth2(impl, FIX(0)))
-    rt_error("java.lang.ClassCastException", "%s cannot be cast to clojure.lang.IFn", rt_type_name(x));
+  V f = rt_imethod(x, IM_invoke);
+  if (!f) rt_error("java.lang.ClassCastException", "class %s cannot be cast to class clojure.lang.IFn", rt_type_name(x));
   V *args = rt_alloc(sizeof(V) * (size_t)(argc + 1));
   args[0] = x;
   for (int i = 0; i < argc; i++) args[i + 1] = argv[i];
-  return rt_call(rt_nth2(impl, FIX(0)), argc + 1, args);
+  return rt_call(f, argc + 1, args);
+}
+
+/* ------------------------------------------- the sorted collections' tree */
+
+/* A node of the prelude's AVL tree: [key val left right height], one
+   allocation; read with the tn-*  prims. */
+V rt_tnode(V k, V v, V l, V r) {
+  Array *a = rt_alloc(sizeof(Array) + 5 * sizeof(V));
+  a->h.tag = T_ARRAY; a->n = 5;
+  int64_t hl = l ? FIXVAL(((Array *)l)->items[4]) : 0, hr = r ? FIXVAL(((Array *)r)->items[4]) : 0;
+  a->items[0] = k; a->items[1] = v; a->items[2] = l; a->items[3] = r;
+  a->items[4] = FIX((hl > hr ? hl : hr) + 1);
+  return (V)a;
+}
+
+/* (hash-ordered-coll c), (hash-unordered-coll c): as the hash of a sequence
+   / set of c's elements (a map's hash is that of its entries, unordered) */
+V rt_hash_ordered(V c) {
+  uint32_t h = 1;
+  for (V s = rt_seq(c); s; s = rt_next(s)) h = 31 * h + rt_hash32(rt_first(s));
+  return FIX((int32_t)h);
+}
+V rt_hash_unordered(V c) {
+  uint32_t h = 0;
+  for (V s = rt_seq(c); s; s = rt_next(s)) h += rt_hash32(rt_first(s));
+  return FIX((int32_t)h);
+}
+
+/* (equals* a b): a.equals(b), the host's own equality: a type's equals
+   method, else identity for a type; = for everything else */
+V rt_host_equals(V a, V b) {
+  if (rt_type(a) == T_INSTANCE && !rt_is_record(a)) {
+    V m = rt_imethod(a, IM_equals);
+    return m ? BOOL(TRUTHY(rt_call(m, 2, (V[]){a, b}))) : BOOL(a == b);
+  }
+  return BOOL(rt_equiv(a, b));
 }

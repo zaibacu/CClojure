@@ -18,20 +18,26 @@
    '- {:arities {1 "rt_neg" 2 "rt_sub"} :varargs "rt_sub_n" :fold "rt_sub"}
    '* {:arities {2 "rt_mul"} :varargs "rt_mul_n" :fold "rt_mul"}
    '/ {:arities {2 "rt_div"} :varargs "rt_div_n" :fold "rt_div"}
-   '+' {:arities {2 "rt_add"} :varargs "rt_add_n" :fold "rt_add"}
-   '-' {:arities {1 "rt_neg" 2 "rt_sub"} :varargs "rt_sub_n" :fold "rt_sub"}
-   '*' {:arities {2 "rt_mul"} :varargs "rt_mul_n" :fold "rt_mul"}
-   'unchecked-add {:arities {2 "rt_add"}}
-   'unchecked-subtract {:arities {2 "rt_sub"}}
-   'unchecked-multiply {:arities {2 "rt_mul"}}
-   'unchecked-inc {:arities {1 "rt_inc"}}
-   'unchecked-inc-int {:arities {1 "rt_inc"}}
-   'unchecked-dec {:arities {1 "rt_dec"}}
-   'unchecked-negate {:arities {1 "rt_neg"}}
+   '+' {:arities {2 "rt_add_p"} :varargs "rt_add_p_n" :fold "rt_add_p"}
+   '-' {:arities {1 "rt_neg_p_" 2 "rt_sub_p"} :varargs "rt_sub_p_n" :fold "rt_sub_p"}
+   '*' {:arities {2 "rt_mul_p"} :varargs "rt_mul_p_n" :fold "rt_mul_p"}
+   'unchecked-add {:arities {2 "rt_wrap_add(%1, %2)"}}
+   'unchecked-subtract {:arities {2 "rt_wrap_sub(%1, %2)"}}
+   'unchecked-multiply {:arities {2 "rt_wrap_mul(%1, %2)"}}
+   'unchecked-inc {:arities {1 "rt_wrap_add(%1, FIX(1))"}}
+   'unchecked-dec {:arities {1 "rt_wrap_sub(%1, FIX(1))"}}
+   'unchecked-negate {:arities {1 "rt_wrap_sub(FIX(0), %1)"}}
+   ;; on ints: wrap around at 32 bits
+   'unchecked-add-int {:arities {2 "rt_unchecked_int(rt_wrap_add(%1, %2))"}}
+   'unchecked-subtract-int {:arities {2 "rt_unchecked_int(rt_wrap_sub(%1, %2))"}}
+   'unchecked-multiply-int {:arities {2 "rt_unchecked_int(rt_wrap_mul(%1, %2))"}}
+   'unchecked-inc-int {:arities {1 "rt_unchecked_int(rt_wrap_add(%1, FIX(1)))"}}
+   'unchecked-dec-int {:arities {1 "rt_unchecked_int(rt_wrap_sub(%1, FIX(1)))"}}
+   'unchecked-negate-int {:arities {1 "rt_unchecked_int(rt_wrap_sub(FIX(0), %1))"}}
    'inc {:arities {1 "rt_inc"}}
    'dec {:arities {1 "rt_dec"}}
-   'inc' {:arities {1 "rt_inc"}}
-   'dec' {:arities {1 "rt_dec"}}
+   'inc' {:arities {1 "rt_add_p(%1, FIX(1))"}}
+   'dec' {:arities {1 "rt_sub_p(%1, FIX(1))"}}
    '< {:arities {2 "rt_lt"} :varargs "rt_lt_n"}
    '> {:arities {2 "rt_gt"} :varargs "rt_gt_n"}
    '<= {:arities {2 "rt_lte"} :varargs "rt_lte_n"}
@@ -50,21 +56,68 @@
    'abs {:arities {1 "rt_abs"}}
    'number? {:arities {1 "rt_number_p"}}
    'integer? {:arities {1 "rt_integer_p"}}
-   'int? {:arities {1 "rt_integer_p"}}
+   'int? {:arities {1 "rt_int_p"}}
    'nat-int? {:arities {1 "BOOL(rt_type(%1) == T_LONG && rt_numcmp(%1, FIX(0)) >= 0)"}}
    'pos-int? {:arities {1 "BOOL(rt_type(%1) == T_LONG && rt_numcmp(%1, FIX(0)) > 0)"}}
    'neg-int? {:arities {1 "BOOL(rt_type(%1) == T_LONG && rt_numcmp(%1, FIX(0)) < 0)"}}
    'double? {:arities {1 "rt_double_p"}}
    'float? {:arities {1 "rt_double_p"}}
    'ratio? {:arities {1 "rt_ratio_p"}}
+   'list-files* {:arities {1 "rt_file_list"}}
    'rational? {:arities {1 "rt_rational_p"}}
    'NaN? {:arities {1 "rt_nan_p"}}
    'long {:arities {1 "rt_cast_long"}}
    'int {:arities {1 "rt_cast_int"}}
    'short {:arities {1 "rt_cast_short"}}
    'byte {:arities {1 "rt_cast_byte"}}
-   'bigint {:arities {1 "rt_to_long"}}
-   'biginteger {:arities {1 "rt_to_long"}}
+   'bigint {:arities {1 "rt_bigint"}}
+   'biginteger {:arities {1 "rt_biginteger"}}
+   'bigdec {:arities {1 "rt_bigdec"}}
+   'rationalize {:arities {1 "rt_rationalize"}}
+   'decimal? {:arities {1 "rt_decimal_p"}}
+   'bigint?* {:arities {1 "rt_big_p(FIX(BIG_INT), %1)"}}
+   'biginteger?* {:arities {1 "rt_big_p(FIX(BIG_JAVA), %1)"}}
+   'new-decimal* {:arities {1 "rt_new_decimal(%1, NIL)" 2 "rt_new_decimal"}}
+   'new-biginteger* {:arities {1 "rt_new_biginteger(%1, NIL)" 2 "rt_new_biginteger"}}
+   'BigDecimal/valueOf {:arities {1 "rt_decimal_value_of(%1, NIL)" 2 "rt_decimal_value_of"}}
+   'BigInteger/valueOf {:arities {1 "rt_biginteger"}}
+   ;; BigInteger's and BigDecimal's methods
+   'num-add* {:arities {2 "rt_bn(BN_ADD, %1, %2, NIL, NIL)" 3 "rt_bn(BN_ADD, %1, %2, %3, NIL)"}}
+   'num-subtract* {:arities {2 "rt_bn(BN_SUB, %1, %2, NIL, NIL)" 3 "rt_bn(BN_SUB, %1, %2, %3, NIL)"}}
+   'num-multiply* {:arities {2 "rt_bn(BN_MUL, %1, %2, NIL, NIL)" 3 "rt_bn(BN_MUL, %1, %2, %3, NIL)"}}
+   'num-divide* {:arities {2 "rt_bn(BN_DIV, %1, %2, NIL, NIL)" 3 "rt_bn(BN_DIV, %1, %2, %3, NIL)" 4 "rt_bn(BN_DIV, %1, %2, %3, %4)"}}
+   'num-remainder* {:arities {2 "rt_bn(BN_REM, %1, %2, NIL, NIL)" 3 "rt_bn(BN_REM, %1, %2, %3, NIL)"}}
+   'num-divide-integral* {:arities {2 "rt_bn(BN_QUOT, %1, %2, NIL, NIL)" 3 "rt_bn(BN_QUOT, %1, %2, %3, NIL)"}}
+   'num-mod* {:arities {2 "rt_bn(BN_MOD, %1, %2, NIL, NIL)"}}
+   'num-gcd* {:arities {2 "rt_bn(BN_GCD, %1, %2, NIL, NIL)"}}
+   'num-and* {:arities {2 "rt_bn(BN_AND, %1, %2, NIL, NIL)"}}
+   'num-or* {:arities {2 "rt_bn(BN_OR, %1, %2, NIL, NIL)"}}
+   'num-xor* {:arities {2 "rt_bn(BN_XOR, %1, %2, NIL, NIL)"}}
+   'num-not* {:arities {1 "rt_bn(BN_NOT, %1, NIL, NIL, NIL)"}}
+   'num-mod-pow* {:arities {3 "rt_bn(BN_MODPOW, %1, %2, %3, NIL)"}}
+   'num-mod-inverse* {:arities {2 "rt_bn(BN_MODINV, %1, %2, NIL, NIL)"}}
+   'num-shift-left* {:arities {2 "rt_bn(BN_SHL, %1, %2, NIL, NIL)"}}
+   'num-shift-right* {:arities {2 "rt_bn(BN_SHR, %1, %2, NIL, NIL)"}}
+   'num-bit-length* {:arities {1 "rt_bn(BN_BITLEN, %1, NIL, NIL, NIL)"}}
+   'num-bit-count* {:arities {1 "rt_bn(BN_BITCOUNT, %1, NIL, NIL, NIL)"}}
+   'num-test-bit* {:arities {2 "rt_bn(BN_TESTBIT, %1, %2, NIL, NIL)"}}
+   'num-pow* {:arities {2 "rt_bn(BN_POW, %1, %2, NIL, NIL)"}}
+   'num-negate* {:arities {1 "rt_bn(BN_NEG, %1, NIL, NIL, NIL)"}}
+   'num-abs* {:arities {1 "rt_bn(BN_ABS, %1, NIL, NIL, NIL)"}}
+   'num-signum* {:arities {1 "rt_bn(BN_SIGNUM, %1, NIL, NIL, NIL)"}}
+   'num-scale* {:arities {1 "rt_bn(BN_SCALE, %1, NIL, NIL, NIL)"}}
+   'num-precision* {:arities {1 "rt_bn(BN_PRECISION, %1, NIL, NIL, NIL)"}}
+   'num-unscaled* {:arities {1 "rt_bn(BN_UNSCALED, %1, NIL, NIL, NIL)"}}
+   'num-set-scale* {:arities {2 "rt_bn(BN_SETSCALE, %1, %2, NIL, NIL)" 3 "rt_bn(BN_SETSCALE, %1, %2, %3, NIL)"}}
+   'num-strip-zeros* {:arities {1 "rt_bn(BN_STRIP, %1, NIL, NIL, NIL)"}}
+   'num-plain-string* {:arities {1 "rt_bn(BN_PLAIN, %1, NIL, NIL, NIL)"}}
+   'num-point-left* {:arities {2 "rt_bn(BN_POINTLEFT, %1, %2, NIL, NIL)"}}
+   'num-point-right* {:arities {2 "rt_bn(BN_POINTRIGHT, %1, %2, NIL, NIL)"}}
+   'num-scale-ten* {:arities {2 "rt_bn(BN_SCALE10, %1, %2, NIL, NIL)"}}
+   'num-round* {:arities {2 "rt_bn(BN_ROUND, %1, %2, NIL, NIL)"}}
+   'num-to-biginteger* {:arities {1 "rt_bn(BN_TOBIG, %1, NIL, NIL, NIL)"}}
+   ;; (.toString x), (.toString biginteger radix)
+   'method-to-string* {:arities {1 "rt_str_n(1, (V[]){%1})" 2 "rt_bn(BN_TEXT, %1, %2, NIL, NIL)"}}
    'unchecked-int {:arities {1 "rt_unchecked_int"}}
    'unchecked-short {:arities {1 "rt_unchecked_short"}}
    'unchecked-byte {:arities {1 "rt_unchecked_byte"}}
@@ -105,6 +158,7 @@
    'Math/acos {:arities {1 "rt_math1(FIX(12), %1)"}}
    'Math/cbrt {:arities {1 "rt_math1(FIX(13), %1)"}}
    'Math/rint {:arities {1 "rt_math1(FIX(14), %1)"}}
+   'StrictMath/log {:arities {1 "rt_strict_log"}}
    'Math/signum {:arities {1 "rt_math1(FIX(15), %1)"}}
    'Math/abs {:arities {1 "rt_abs"}}
    'Math/pow {:arities {2 "rt_math_pow"}}
@@ -115,8 +169,53 @@
    'Math/random {:arities {0 "rt_rand0()"}}
    'Math/floorDiv {:arities {2 "rt_floor_div(%1, %2)"}}
    'Math/floorMod {:arities {2 "rt_mod"}}
-   'Long/parseLong {:arities {1 "rt_parse_int_strict"}}
-   'Integer/parseInt {:arities {1 "rt_parse_int_strict"}}
+   'Math/sinh {:arities {1 "rt_math2(FIX(0), %1)"}}
+   'Math/cosh {:arities {1 "rt_math2(FIX(1), %1)"}}
+   'Math/tanh {:arities {1 "rt_math2(FIX(2), %1)"}}
+   'Math/toRadians {:arities {1 "rt_math2(FIX(3), %1)"}}
+   'Math/toDegrees {:arities {1 "rt_math2(FIX(4), %1)"}}
+   'Math/nextUp {:arities {1 "rt_math2(FIX(5), %1)"}}
+   'Math/nextDown {:arities {1 "rt_math2(FIX(6), %1)"}}
+   'Math/ulp {:arities {1 "rt_math2(FIX(7), %1)"}}
+   'Math/hypot {:arities {2 "rt_math_hypot"}}
+   'Math/scalb {:arities {2 "rt_math_scalb"}}
+   'Math/getExponent {:arities {1 "rt_math_exponent"}}
+   'Double/isInfinite {:arities {1 "rt_infinite_p"}}
+   'Double/isFinite {:arities {1 "rt_finite_p"}}
+   'Double/doubleToLongBits {:arities {1 "rt_double_bits"}}
+   'Double/longBitsToDouble {:arities {1 "rt_bits_double"}}
+   'Float/floatToIntBits {:arities {1 "rt_float_bits"}}
+   'Float/intBitsToFloat {:arities {1 "rt_bits_float"}}
+   'Long/compare {:arities {2 "rt_long_compare"}}
+   'Integer/compare {:arities {2 "rt_long_compare"}}
+   'Long/numberOfLeadingZeros {:arities {1 "rt_int_bits(FIX(0), FIX(64), %1)"}}
+   'Long/numberOfTrailingZeros {:arities {1 "rt_int_bits(FIX(1), FIX(64), %1)"}}
+   'Long/bitCount {:arities {1 "rt_int_bits(FIX(2), FIX(64), %1)"}}
+   'Long/toHexString {:arities {1 "rt_int_digits(FIX(4), FIX(64), %1)"}}
+   'Long/toOctalString {:arities {1 "rt_int_digits(FIX(3), FIX(64), %1)"}}
+   'Long/toBinaryString {:arities {1 "rt_int_digits(FIX(1), FIX(64), %1)"}}
+   'Integer/numberOfLeadingZeros {:arities {1 "rt_int_bits(FIX(0), FIX(32), %1)"}}
+   'Integer/numberOfTrailingZeros {:arities {1 "rt_int_bits(FIX(1), FIX(32), %1)"}}
+   'Integer/bitCount {:arities {1 "rt_int_bits(FIX(2), FIX(32), %1)"}}
+   'Integer/toHexString {:arities {1 "rt_int_digits(FIX(4), FIX(32), %1)"}}
+   'Integer/toOctalString {:arities {1 "rt_int_digits(FIX(3), FIX(32), %1)"}}
+   'Integer/toBinaryString {:arities {1 "rt_int_digits(FIX(1), FIX(32), %1)"}}
+   'Character/getType {:arities {1 "rt_char_type"}}
+   'Character/isSpaceChar {:arities {1 "rt_char_space_p"}}
+   'Character/isISOControl {:arities {1 "rt_char_control_p"}}
+   'Character/digit {:arities {2 "rt_char_digit"}}
+   ;; (bytes-get* b i n little?), (bytes-put* b i n little? x): n-byte integers
+   'bytes-get* {:arities {4 "rt_bytes_get"}}
+   'bytes-put* {:arities {5 "rt_bytes_put"}}
+   'utf8-error* {:arities {1 "rt_utf8_error"}}
+   'code-point->string* {:arities {1 "rt_code_point_str"}}
+   'region-matches* {:arities {5 "rt_str_region_matches"}}
+   'chars->string* {:arities {3 "rt_chars_str"}}
+   'System/identityHashCode {:arities {1 "rt_identity_hash"}}
+   'base64-encode* {:arities {3 "rt_base64_encode"}}
+   'base64-decode* {:arities {2 "rt_base64_decode"}}
+   'Long/parseLong {:arities {1 "rt_parse_radix(%1, FIX(10), FIX(64))" 2 "rt_parse_radix(%1, %2, FIX(64))"}}
+   'Integer/parseInt {:arities {1 "rt_parse_radix(%1, FIX(10), FIX(32))" 2 "rt_parse_radix(%1, %2, FIX(32))"}}
    'Long/valueOf {:arities {1 "rt_parse_int_strict"}}
    'Integer/valueOf {:arities {1 "rt_parse_int_strict"}}
    'Double/parseDouble {:arities {1 "rt_parse_double_strict"}}
@@ -128,8 +227,8 @@
    'Character/isUpperCase {:arities {1 "rt_char_is(FIX(3), %1)"}}
    'Character/isLowerCase {:arities {1 "rt_char_is(FIX(4), %1)"}}
    'Character/isLetterOrDigit {:arities {1 "rt_char_is(FIX(5), %1)"}}
-   'Character/toUpperCase {:arities {1 "rt_first(rt_str_upper(rt_str_n(1, (V[]){%1})))"}}
-   'Character/toLowerCase {:arities {1 "rt_first(rt_str_lower(rt_str_n(1, (V[]){%1})))"}}
+   'Character/toUpperCase {:arities {1 "rt_char_case(%1, TRUE_V)"}}
+   'Character/toLowerCase {:arities {1 "rt_char_case(%1, FALSE_V)"}}
    'String/valueOf {:arities {1 "rt_str_n(1, (V[]){%1})"}}
    'System/currentTimeMillis {:arities {0 "rt_current_time_millis()"}}
    'System/nanoTime {:arities {0 "rt_nano_time()"}}
@@ -169,7 +268,12 @@
    'associative? {:arities {1 "rt_associative_p"}}
    'counted? {:arities {1 "rt_counted_p"}}
    'seqable? {:arities {1 "rt_seqable_p"}}
-   'reversible? {:arities {1 "rt_vector_p"}}
+   'reversible? {:arities {1 "rt_reversible_p"}}
+   'sorted? {:arities {1 "rt_sorted_p"}}
+   'indexed? {:arities {1 "rt_indexed_p"}}
+   'class? {:arities {1 "rt_class_p"}}
+   'meta {:arities {1 "rt_meta"}}
+   'with-meta {:arities {2 "rt_with_meta"}}
    'type {:arities {1 "rt_type_of"}}
    'class {:arities {1 "rt_type_of"}}
 
@@ -215,6 +319,7 @@
    'shuffle {:arities {1 "rt_shuffle"}}
    'apply {:arities {} :varargs "rt_apply_n"}
    'lazy-seq* {:arities {1 "rt_make_lazy"}}
+   'delay? {:arities {1 "BOOL(rt_type(%1) == T_DELAY)"}}
    'delay* {:arities {1 "rt_make_delay"}}
    'force {:arities {1 "rt_force"}}
    'realized? {:arities {1 "rt_realized_p"}}
@@ -266,6 +371,7 @@
    'java.util.Arrays/equals {:arities {2 "rt_arrays_equals"}}
    'map-entry {:arities {2 "rt_map_entry"}}
    'clojure.lang.MapEntry/create {:arities {2 "rt_map_entry"}}
+   'map-entry? {:arities {1 "rt_map_entry_p"}}
 
    ;; atoms
    'atom {:arities {1 "rt_atom"}}
@@ -284,15 +390,37 @@
    'new* {:arities {} :varargs "rt_new_n"}
    'map->record* {:arities {2 "rt_map_to_record"}}
    'record? {:arities {1 "rt_record_p"}}
+   'class-instance?* {:arities {2 "rt_class_instance_p"}}
    'instance-of* {:arities {2 "rt_instance_of"}}
    'field* {:arities {2 "rt_field"}}
-   'reify* {:arities {2 "rt_reify"}}
+   'reify* {:arities {3 "rt_reify"}}
+   'reify-type* {:arities {2 "rt_reify_type"}}
+   'implement* {:arities {3 "rt_implement"}}
+   'field-at* {:arities {2 "rt_field_at"}}
+   'coll-hash* {:arities {1 "rt_coll_hash"}}
+   'equals* {:arities {2 "rt_host_equals"}}
+   'map-equiv* {:arities {2 "BOOL(rt_map_equiv(%1, %2))"}}
+   'set-equiv* {:arities {2 "BOOL(rt_set_equiv(%1, %2))"}}
+   'hash-ordered-coll {:arities {1 "rt_hash_ordered"}}
+   'hash-unordered-coll {:arities {1 "rt_hash_unordered"}}
+   'mix-collection-hash {:arities {2 "(%1)"}}
+   'tnode* {:arities {4 "rt_tnode"}}
+   'tn-k* {:arities {1 "(((Array *)(%1))->items[0])"}}
+   'tn-v* {:arities {1 "(((Array *)(%1))->items[1])"}}
+   'tn-l* {:arities {1 "(((Array *)(%1))->items[2])"}}
+   'tn-r* {:arities {1 "(((Array *)(%1))->items[3])"}}
+   'tn-h* {:arities {1 "rt_tn_h(%1)"}}
+   'next-method* {:arities {1 "rt_next_method"}}
+   'imethod-call* {:arities {3 "rt_imethod_call"}}
+   'sorted-seq* {:arities {2 "rt_sorted_seq"}}
+   'sorted-seq-from* {:arities {3 "rt_sorted_seq_from"}}
+   'sorted-entry-key* {:arities {2 "rt_sorted_entry_key"}}
+   'sorted-comparator* {:arities {1 "rt_sorted_comparator"}}
    'make-protocol* {:arities {2 "rt_make_protocol"}}
    'extend* {:arities {3 "rt_extend"}}
    'protocol-fn* {:arities {3 "rt_protocol_fn"}}
    'satisfies? {:arities {2 "rt_satisfies_p"}}
    'extends?* {:arities {2 "rt_extends_p"}}
-   'builtin-protocol* {:arities {1 "rt_builtin_protocol"}}
 
    ;; concurrency (thread.c)
    'future-call {:arities {1 "rt_future_call"}}
@@ -329,6 +457,7 @@
    'all-threads* {:arities {0 "rt_all_threads()"}}
    'Thread/interrupted {:arities {0 "rt_thread_interrupted()"}}
    'monitor-wait* {:arities {1 "rt_monitor_wait(%1, NIL)" 2 "rt_monitor_wait"}}
+   'monitor-held?* {:arities {1 "rt_monitor_held_p"}}
    'monitor-notify* {:arities {1 "rt_monitor_notify"}}
    'monitor-notify-all* {:arities {1 "rt_monitor_notify_all"}}
    'thread-start* {:arities {1 "rt_thread_start"}}
@@ -363,6 +492,14 @@
    're-pattern {:arities {1 "rt_re_pattern"}}
    're-find {:arities {1 "rt_re_find_m" 2 "rt_re_find"}}
    're-matcher {:arities {2 "rt_re_matcher"}}
+   'print-table* {:arities {1 "rt_print_table"}}
+   'print-method* {:arities {2 "rt_print_method"}}
+   'print-builtin* {:arities {2 "rt_print_builtin"}}
+   'edn-read-string* {:arities {2 "rt_edn_read_string"}}
+   'edn-read* {:arities {2 "rt_edn_read"}}
+   'inst-new* {:arities {0 "rt_inst(rt_current_time_millis())" 1 "rt_inst"}}
+   'inst-pr* {:arities {1 "rt_inst_pr"}}
+   'inst-str* {:arities {1 "rt_inst_str"}}
    'host-object* {:arities {2 "rt_hobj_new"}}
    'host-class* {:arities {1 "rt_hobj_class"}}
    'host-payload* {:arities {1 "rt_hobj_payload"}}
@@ -521,6 +658,27 @@
    'Double/POSITIVE_INFINITY Double/POSITIVE_INFINITY
    'Double/NEGATIVE_INFINITY Double/NEGATIVE_INFINITY
    'Double/NaN Double/NaN
+   'Double/MIN_NORMAL Double/MIN_NORMAL
+   'BigDecimal/ZERO 0M
+   'BigDecimal/ONE 1M
+   'BigDecimal/TEN 10M
+   'BigInteger/ZERO (biginteger 0)
+   'BigInteger/ONE (biginteger 1)
+   'BigInteger/TWO (biginteger 2)
+   'BigInteger/TEN (biginteger 10)
+   ;; a RoundingMode is a symbol, a MathContext [precision mode]
+   'RoundingMode/UP 'UP
+   'RoundingMode/DOWN 'DOWN
+   'RoundingMode/CEILING 'CEILING
+   'RoundingMode/FLOOR 'FLOOR
+   'RoundingMode/HALF_UP 'HALF_UP
+   'RoundingMode/HALF_DOWN 'HALF_DOWN
+   'RoundingMode/HALF_EVEN 'HALF_EVEN
+   'RoundingMode/UNNECESSARY 'UNNECESSARY
+   'MathContext/UNLIMITED '[0 HALF_UP]
+   'MathContext/DECIMAL32 '[7 HALF_EVEN]
+   'MathContext/DECIMAL64 '[16 HALF_EVEN]
+   'MathContext/DECIMAL128 '[34 HALF_EVEN]
    'Pattern/UNIX_LINES 1
    'Pattern/CASE_INSENSITIVE 2
    'Pattern/COMMENTS 4
@@ -542,14 +700,14 @@
    '.length 'count
    '.charAt 'nth
    '.substring 'subs
-   '.indexOf 'clojure.string/index-of
-   '.lastIndexOf 'clojure.string/last-index-of
+   '.indexOf 'method-index-of*
+   '.lastIndexOf 'method-last-index-of*
    '.contains 'clojure.string/includes?
    '.startsWith 'clojure.string/starts-with?
    '.endsWith 'clojure.string/ends-with?
    '.isEmpty 'empty?
    '.equals '=
-   '.toString 'str
+   '.toString 'method-to-string*
    '.hashCode 'hash
    '.getMessage 'ex-message
    '.getCause 'ex-cause
@@ -576,6 +734,7 @@
    '.start 'method-start*
    '.join 'thread-join*
    '.isAlive 'thread-alive?*
+   '.getTime 'inst-ms
    '.setDaemon 'thread-set-daemon*
    '.interrupt 'thread-interrupt*
    '.isInterrupted 'thread-interrupted?*
@@ -602,11 +761,46 @@
    '.nth 'nth
    '.seq 'seq
    '.first 'first
-   '.next 'next
+   '.next 'next-method*
    '.more 'rest
-   '.intValue 'long
-   '.longValue 'long
-   '.doubleValue 'double})
+   '.intValue 'unchecked-int
+   '.longValue 'unchecked-long
+   '.doubleValue 'double
+   '.add 'num-add*
+   '.subtract 'num-subtract*
+   '.multiply 'num-multiply*
+   '.divide 'num-divide*
+   '.remainder 'num-remainder*
+   '.divideToIntegralValue 'num-divide-integral*
+   '.mod 'num-mod*
+   '.gcd 'num-gcd*
+   '.and 'num-and*
+   '.or 'num-or*
+   '.xor 'num-xor*
+   '.not 'num-not*
+   '.modPow 'num-mod-pow*
+   '.modInverse 'num-mod-inverse*
+   '.shiftLeft 'num-shift-left*
+   '.shiftRight 'num-shift-right*
+   '.bitLength 'num-bit-length*
+   '.bitCount 'num-bit-count*
+   '.testBit 'num-test-bit*
+   '.pow 'num-pow*
+   '.negate 'num-negate*
+   '.abs 'num-abs*
+   '.signum 'num-signum*
+   '.scale 'num-scale*
+   '.precision 'num-precision*
+   '.unscaledValue 'num-unscaled*
+   '.setScale 'num-set-scale*
+   '.stripTrailingZeros 'num-strip-zeros*
+   '.toPlainString 'num-plain-string*
+   '.movePointLeft 'num-point-left*
+   '.movePointRight 'num-point-right*
+   '.scaleByPowerOfTen 'num-scale-ten*
+   '.round 'num-round*
+   '.toBigInteger 'num-to-biginteger*
+   '.compareTo 'compare})
 
 (def exception-classes
   {"Exception" "java.lang.Exception"

@@ -36,6 +36,23 @@
        (str/join ",\n" (map #(str "  " (str/join ", " %)) (partition-all 12 xs)))
        "\n};\n"))
 
+(defn upper-special
+  "The characters whose upper case, as String.toUpperCase has it, is more
+  than Character.toUpperCase's one: [cp upper ...], padded with 0 to 4."
+  []
+  (for [cp (range 0x110000)
+        :when (not (<= 0xD800 cp 0xDFFF))
+        :let [upper (-> (String. (Character/toChars cp)) (.toUpperCase java.util.Locale/ROOT) .codePoints .toArray vec)]
+        :when (not= upper [(Character/toUpperCase (int cp))])]
+    (take 4 (concat [cp] upper (repeat 0)))))
+
+(defn upper-special-table [rows]
+  (str "\n/* Characters whose upper case is more than one (String.toUpperCase) */\n"
+       "static const uint16_t rt_upper_special[][4] = {\n"
+       (str/join (for [line (partition-all 4 rows)]
+                   (str "  " (str/join ", " (for [row line] (apply format "{0x%X, 0x%X, 0x%X, 0x%X}" row))) ",\n")))
+       "};\n"))
+
 (let [p (ranges props)
       l (ranges #(- (Character/toLowerCase (int %)) %))
       u (ranges #(- (Character/toUpperCase (int %)) %))]
@@ -52,5 +69,6 @@
              "\n#define RT_UCASE_N " (count u) "\n"
              (c-array "uint32_t" "rt_ucase_start" (map first u))
              (c-array "int32_t" "rt_ucase_delta" (map second u))
+             (upper-special-table (upper-special))
              "\n#endif\n"))
   (println "wrote" out ":" (count p) "property ranges," (count l) "lower-case," (count u) "upper-case ranges"))

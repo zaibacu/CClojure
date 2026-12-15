@@ -5,6 +5,10 @@
                                        go next to out.c, one .c/.h each)
     cclj build   in.clj [-o program]   translate and compile to an executable
     cclj run     in.clj [args...]      build into a temp dir and run
+    cclj test    [file|dir...]         build and run clojure.test tests: the
+                                       namespaces of the files, and those of
+                                       *_test.clj(c) files in the directories
+                                       (default: test); -n NS picks one
     cclj lib     in.clj... -o libx.a   build a static (.a) or shared (.so,
                                        .dylib) C library and its header x.h
     cclj runtime DIR                   copy the C runtime sources into DIR
@@ -24,6 +28,7 @@
   (println "usage: cclj compile <file.clj> [-o out.c] [source options]")
   (println "       cclj build   <file.clj> [-o program] [--cc CC] [--keep-c] [source options]")
   (println "       cclj run     <file.clj> [source options] [args...]")
+  (println "       cclj test    [file|dir...] [-n NS]... [-o program] [--cc CC] [source options]")
   (println "       cclj lib     <file.clj>... [-o libname.a|.so|.dylib] [--prefix name] [--cc CC] [--keep-c] [source options]")
   (println "       cclj runtime <dir>")
   (println "source options: --src DIR (also -I DIR), --deps deps.edn, -A:alias..., --no-deps"))
@@ -33,6 +38,7 @@
     (if-let [[a & more] (seq args)]
       (case a
         "-o" (recur (rest more) (assoc opts :out (first more)))
+        "-n" (recur (rest more) (update opts :only (fnil conj []) (first more)))
         "--cc" (recur (rest more) (assoc opts :cc (first more)))
         "--keep-c" (recur more (assoc opts :keep-c true))
         "--prefix" (recur (rest more) (assoc opts :prefix (first more)))
@@ -54,7 +60,7 @@
         file (or (:file d) file)]
     (binding [*out* *err*]
       (if (:cclojure/error d)
-        (println (str file (when-let [l (:line d)] (str ":" l)) ": error: " (.getMessage e)
+        (println (str (or file "cclj") (when-let [l (:line d)] (str ":" l)) ": error: " (.getMessage e)
                       (when-let [f (:form d)]
                         (str "\n  in: " (let [s (pr-str f)] (if (> (count s) 200) (str (subs s 0 200) "...") s))))))
         (do (println (str file ": " (.getMessage e)))
@@ -75,6 +81,39 @@
     (binding [*out* *err*]
       (println "note: the program uses C interop; also pass to cc:"
                (str/join " " (concat cflags sources ldflags))))))
+
+(defn- test-program
+  "Source of a program that runs the tests of `nss`: its exit status is 1
+  if any fails."
+  [nss]
+  (str/join "\n"
+            (map pr-str
+                 [(list 'ns 'user-tests (list* :require 'clojure.test nss))
+                  (list 'defn '-main '[& _]
+                        (list 'let ['summary (list* 'clojure.test/run-tests (map #(list 'quote %) nss))]
+                              '(flush)
+                              '(System/exit (if (clojure.test/successful? summary) 0 1))))])))
+
+(defn- temp-dir []
+  (.toFile (java.nio.file.Files/createTempDirectory "cclj" (make-array java.nio.file.attribute.FileAttribute 0))))
+
+(defn- delete-tree [dir]
+  (doseq [f (reverse (file-seq dir))] (io/delete-file f true)))
+
+(defn- run-tests
+  "Builds the test program, as `out` if given, and runs it. Returns its exit status."
+  [paths {:keys [only out]} copts build-opts]
+  (let [{:keys [nss roots]} (c/test-namespaces (or (seq paths) ["test"]) only)
+        dir (temp-dir)
+        file (io/file dir "src" "user_tests.clj")
+        exe (or out (str (io/file dir "tests")))]
+    (try
+      (io/make-parents file)
+      (spit file (test-program nss))
+      (let [program (c/compile-program (str file) (update copts :source-paths #(into (vec %) roots)))]
+        (c/build-c (c/write-program program (str (io/file dir "c" "user_tests.c"))) exe (build-opts program)))
+      (.waitFor (.start (doto (ProcessBuilder. ^java.util.List [(.getAbsolutePath (io/file exe))]) (.inheritIO))))
+      (finally (delete-tree dir)))))
 
 (defn -main [& argv]
   (let [[cmd & args] argv
@@ -109,6 +148,8 @@
               (let [pb (doto (ProcessBuilder. ^java.util.List (into [exe] (rest positional)))
                          (.inheritIO))]
                 (.waitFor (.start pb))))
+            "test"
+            (run-tests positional opts copts build-opts)
             "lib"
             (let [out (or out (str "lib" (c/default-prefix (base-name file)) ".a"))
                   {:keys [lib header pc host-ldflags]} (c/build-lib positional out
