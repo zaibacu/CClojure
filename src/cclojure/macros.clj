@@ -298,10 +298,14 @@
              "IAtom2" "IHashEq" "Agent" "Ref" "Volatile" "Delay" "PersistentQueue"
              "PersistentTreeMap" "PersistentTreeSet" "IPersistentStack"]
         math ["BigInteger" "BigDecimal"]
+        io ["File" "InputStream" "OutputStream" "Reader" "Writer" "Closeable" "Flushable" "BufferedReader"
+            "BufferedWriter" "PushbackReader" "StringReader" "StringWriter" "ByteArrayInputStream"
+            "ByteArrayOutputStream" "FileInputStream" "FileOutputStream" "BufferedInputStream" "BufferedOutputStream"]
         util ["Map" "List" "Collection" "Set" "UUID" "Date" "Comparator" "Iterator"]]
     (merge (into {} (for [c lang] [c (str "java.lang." c)]))
            (into {} (for [c clj] [c (str "clojure.lang." c)]))
            (into {} (for [c math] [c (str "java.math." c)]))
+           (into {} (for [c io] [c (str "java.io." c)]))
            (into {} (for [c util] [c (str "java.util." c)])))))
 
 (defn class-full-name
@@ -585,6 +589,18 @@
           (list 'try (list* 'do body)
                 (list* 'finally (map (fn [o [s _]] (list 'clojure.core/set-root!* s o)) olds pairs))))))
 
+(defn expand-make-array
+  "(make-array Type n ...): arrays of primitive types, else of any objects."
+  [[_ type n & more]]
+  (if (seq more)
+    (let [i (gensym "i__")]
+      (list (cc 'object-array)
+            (list (cc 'mapv) (list 'fn* [i] (list* (cc 'make-array) type more)) (list (cc 'range) n))))
+    (list (cc (get '{Byte/TYPE byte-array Short/TYPE short-array Integer/TYPE int-array Long/TYPE long-array
+                     Float/TYPE float-array Double/TYPE double-array Boolean/TYPE boolean-array
+                     Character/TYPE char-array} type 'object-array))
+          n)))
+
 (defn- var-sym [v] (if (and (seq? v) (= 'var (first v))) (second v) v))
 
 (def own-macros
@@ -631,6 +647,7 @@
                       (list 'try (list* 'do body) (list 'finally (list 'monitor-exit l))))))
    'binding expand-binding
    'with-redefs expand-with-redefs
+   'make-array expand-make-array
    'with-precision expand-with-precision
    'alter-var-root (fn [[_ v f & args]]
                      (let [sym (var-sym v)]

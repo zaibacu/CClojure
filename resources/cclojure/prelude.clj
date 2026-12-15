@@ -729,6 +729,70 @@
                  (= "" p) (file-resolve "/" c)
                  :else (file-resolve (file-normalize p) c)))))
 
+;; java.io.File's methods
+(defn file-exists?* [f] (file-stat* 0 f))
+(defn file-file?* [f] (file-stat* 1 f))
+(defn file-directory?* [f] (file-stat* 2 f))
+(defn file-modified* [f] (file-stat* 4 f))
+(defn file-readable?* [f] (file-stat* 5 f))
+(defn file-writable?* [f] (file-stat* 6 f))
+(defn file-executable?* [f] (file-stat* 7 f))
+(defn file-absolute?* [f] (clojure.string/starts-with? (file-path* f) "/"))
+(defn file-delete* [f] (file-change* 0 f))
+(defn file-mkdir* [f] (file-change* 1 f))
+(defn file-create* [f] (file-change* 2 f))
+(defn file-parent* [f]
+  (let [p (file-path* f) i (clojure.string/last-index-of p "/")]
+    (cond (nil? i) nil
+          (pos? i) (subs p 0 i)
+          (> (count p) 1) "/")))
+(defn file-parent-file* [f] (when-let [p (file-parent* f)] (file* p)))
+(defn file-absolute-path* [f]
+  (let [p (file-path* f)]
+    (cond (file-absolute?* f) p
+          (= "" p) (system-property* "user.dir")
+          :else (file-resolve (system-property* "user.dir") p))))
+(defn file-absolute* [f] (file* (file-absolute-path* f)))
+(defn file-canonical-path* [f]
+  ;; links are resolved in as much of the path as exists
+  (loop [f (file-absolute* f) more ()]
+    (if-let [real (file-real* (file-path* f))]
+      (loop [done (filterv seq (clojure.string/split real #"/")) more more]
+        (if-let [[part & more] (seq more)]
+          (recur (case part "." done ".." (if (seq done) (pop done) done) (conj done part)) more)
+          (str "/" (clojure.string/join "/" done))))
+      (if-let [parent (file-parent-file* f)]
+        (recur parent (cons (name f) more))
+        (file-path* f)))))
+(defn file-canonical* [f] (file* (file-canonical-path* f)))
+(defn file-mkdirs* [f]
+  (if (file-exists?* f)
+    false
+    (or (file-mkdir* f)
+        (let [parent (file-parent-file* (file-canonical* f))]
+          (boolean (and parent (or (file-mkdirs* parent) (file-exists?* parent)) (file-mkdir* f)))))))
+(defn file-children* [f] (when-let [fs (list-files* f)] (object-array fs)))
+(defn file-names* [f] (when-let [fs (list-files* f)] (object-array (map name fs))))
+
+(defn get-property*
+  ([k] (cond (nil? k) (throw (NullPointerException. "key can't be null"))
+             (= "" k) (throw (IllegalArgumentException. "key can't be empty"))
+             :else (system-property* k)))
+  ([k default] (or (get-property* k) default)))
+
+(defn create-temp-file*
+  ([prefix suffix] (create-temp-file* prefix suffix nil))
+  ([prefix suffix dir]
+   (when (< (count prefix) 3)
+     (throw (IllegalArgumentException. (str "Prefix string \"" prefix "\" too short: length must be at least 3"))))
+   (file* (file-temp* (if dir (file-path* dir) (file-normalize (system-property* "java.io.tmpdir")))
+                      prefix (or suffix ".tmp") false))))
+
+;; a java.nio.file.Path is the File
+(defn create-temp-dir*
+  ([prefix _attributes] (create-temp-dir* (system-property* "java.io.tmpdir") prefix nil))
+  ([dir prefix _attributes] (file* (file-temp* (file-normalize (str dir)) (or prefix "") nil true))))
+
 (defn clojure.java.io/as-relative-path [x]
   (let [f (clojure.java.io/as-file x)]
     (if (clojure.string/starts-with? (file-path* f) "/")
@@ -776,6 +840,34 @@
     x
     (writer* (apply clojure.java.io/output-stream x opts) (io-opt opts :encoding))))
 
+;; in UTF-8 unless :encoding says otherwise
+(defn slurp
+  ([f] (slurp* f))
+  ([f & opts]
+   (if (io-opt opts :encoding)
+     (with-open [r (apply clojure.java.io/reader f opts)] (slurp* r))
+     (slurp* f))))
+
+(defn spit
+  ([f content] (spit* f content))
+  ([f content & opts]
+   (cond (io-opt opts :encoding)
+         (with-open [w (apply clojure.java.io/writer f opts)] (write-str* w (str content)))
+         (io-opt opts :append) (spit-append* f content)
+         :else (spit* f content))))
+
+(defn read-file-bytes* [f]
+  (with-open [in (open-file* f 0)] (read-all-bytes* in)))
+
+(defn clojure.java.io/delete-file [f & [silently]]
+  (or (file-delete* (clojure.java.io/file f))
+      silently
+      (throw (java.io.IOException. (str "Couldn't delete " f)))))
+
+(defn clojure.java.io/make-parents [f & more]
+  (when-let [parent (file-parent-file* (apply clojure.java.io/file f more))]
+    (file-mkdirs* parent)))
+
 (defn clojure.java.io/copy [in out & opts]
   (let [buf (byte-array 8192)
         in (if (stream-kind* in) in (clojure.java.io/input-stream in))]
@@ -817,6 +909,7 @@
   ([x y from] (if (neg? from)
                 -1
                 (method-last-index-of* (subs x 0 (min (count x) (+ from (count (str (needle* y)))))) y))))
+(defn method-size* [x] (if (stream-kind* x) (sink-size* x) (count x)))
 (defn method-start*
   ([x] (if (matcher?* x) (matcher-start* x) (thread-start* x)))
   ([m g] (matcher-start* m g)))

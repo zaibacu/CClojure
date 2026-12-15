@@ -408,6 +408,11 @@ static const char *const *supertypes(V x) {
   static const char *const deref[] = {C "IDeref", NULL};
   static const char *const pending[] = {C "IDeref", C "IPending", NULL};
   static const char *const uuid[] = {"java.lang.Comparable", NULL};
+#define CLOSEABLE "java.io.Closeable", "java.lang.AutoCloseable", NULL
+  static const char *const streams[][6] = {
+    {"java.io.InputStream", CLOSEABLE}, {"java.io.OutputStream", "java.io.Flushable", CLOSEABLE},
+    {"java.io.Reader", "java.lang.Readable", CLOSEABLE}, {"java.io.Writer", "java.io.Flushable", "java.lang.Appendable", CLOSEABLE}};
+#undef CLOSEABLE
   static const char *const none[] = {NULL};
 #undef C
 #undef U
@@ -416,7 +421,11 @@ static const char *const *supertypes(V x) {
   switch (rt_type(x)) {
   case T_LONG: case T_DOUBLE: case T_RATIO: case T_BIG: case T_DEC: return number;
   case T_TRUE: case T_FALSE: case T_CHAR: return comparable;
-  case T_UUID: return uuid;
+  case T_UUID: case T_FILE: return uuid;
+  case T_STREAM: {
+    int d = ((Stream *)x)->dir;
+    return d & S_CHAN ? none : streams[d & S_IN ? 0 : d & S_OUT ? 1 : d & S_READER ? 2 : 3];
+  }
   case T_STRING: return string;
   case T_KEYWORD: return keyword;
   case T_SYMBOL: return symbol;
@@ -515,7 +524,7 @@ static V cache_key(V x) {
   case T_INSTANCE: return ((Instance *)x)->type;
   case T_EXC: return NIL;                 /* class names vary: not cached */
   case T_BIG: return FIX(T_NTYPES + (int)x->aux);      /* two classes */
-  case T_PARR: case T_HOBJ: return NIL;
+  case T_PARR: case T_HOBJ: case T_STREAM: return NIL;
   case T_CONS: return FIX(((Cons *)x)->count < 0 ? 1000 : T_CONS);
   }
   return FIX(rt_type(x));

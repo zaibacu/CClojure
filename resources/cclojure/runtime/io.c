@@ -23,12 +23,16 @@
 #include <stdlib.h>
 #include <strings.h>
 #include <string.h>
+#include <limits.h>
+#include <pthread.h>
+#include <pwd.h>
 #include <sys/ioctl.h>
+#include <sys/utsname.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 enum { SK_FD, SK_STDIO, SK_BYTES, SK_SINK, SK_BUFIN, SK_BUFOUT, SK_DECODE, SK_ENCODE, SK_PUSH, SK_FN };
-enum { CS_UTF8, CS_LATIN1, CS_ASCII };
+enum { CS_UTF8, CS_LATIN1, CS_ASCII, CS_UTF16, CS_UTF16BE, CS_UTF16LE };
 #define BUFSZ 8192
 
 static unsigned char *bytes_of(V arr) {
@@ -65,6 +69,7 @@ static V fn_of(Stream *s, const char *k) { return rt_get2(s->fns, rt_keyword(NUL
 static int64_t s_read(Stream *s, V arr, int64_t off, int64_t len);
 static void s_write(Stream *s, const unsigned char *p, int64_t n);
 static void s_flush(Stream *s);
+static void encode_end(Stream *s);
 
 static int64_t fd_read(int fd, unsigned char *p, int64_t n) {
   ssize_t r;
@@ -211,11 +216,34 @@ static bool have(Stream *s) {
   return true;
 }
 
+/* A UTF-16 unit, or -1 at the end; -2 for half of one. */
+static int64_t unit_next(Stream *s) {
+  if (!have(s)) return -1;
+  int64_t a = bytes_of(s->arr)[s->pos++];
+  if (!have(s)) return -2;
+  int64_t b = bytes_of(s->arr)[s->pos++];
+  return s->charset == CS_UTF16LE ? b << 8 | a : a << 8 | b;
+}
+static int64_t utf16_next(Stream *s) {
+  int64_t c = unit_next(s);
+  if (s->charset == CS_UTF16) {                /* a byte order mark first, else big-endian */
+    s->charset = c == 0xFFFE ? CS_UTF16LE : CS_UTF16BE;
+    if (c == 0xFFFE || c == 0xFEFF) c = unit_next(s);
+  }
+  if (c == -1) return -1;
+  if (c == -2) return 0xFFFD;
+  if (c < 0xD800 || c > 0xDFFF) return c;
+  if (c >= 0xDC00) return 0xFFFD;
+  int64_t d = unit_next(s);
+  return d >= 0xDC00 && d <= 0xDFFF ? 0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00) : 0xFFFD;
+}
+
 /* The next code point, or -1 at the end. Malformed UTF-8 reads as U+FFFD,
  * one for each maximal ill-formed subpart, as Java's decoder does. */
 static int64_t dec_next(Stream *s) {
   if (s->pushback >= 0) { int64_t c = s->pushback; s->pushback = -1; return c; }
   if (s->kind == SK_PUSH) return rt_to_i64(rt_io_read_char(s->inner));
+  if (s->charset >= CS_UTF16) return utf16_next(s);
   if (!have(s)) return -1;
   uint32_t c = bytes_of(s->arr)[s->pos++];
   if (s->charset == CS_LATIN1) return c;
@@ -339,6 +367,9 @@ static int charset_of(V cs) {
   if (!strcasecmp(n, "utf-8") || !strcasecmp(n, "utf8")) return CS_UTF8;
   if (!strcasecmp(n, "iso-8859-1") || !strcasecmp(n, "latin1") || !strcasecmp(n, "iso8859_1")) return CS_LATIN1;
   if (!strcasecmp(n, "us-ascii") || !strcasecmp(n, "ascii")) return CS_ASCII;
+  if (!strcasecmp(n, "utf-16") || !strcasecmp(n, "utf16") || !strcasecmp(n, "unicode")) return CS_UTF16;
+  if (!strcasecmp(n, "utf-16be") || !strcasecmp(n, "unicodebigunmarked")) return CS_UTF16BE;
+  if (!strcasecmp(n, "utf-16le") || !strcasecmp(n, "unicodelittleunmarked")) return CS_UTF16LE;
   rt_error("java.io.UnsupportedEncodingException", "%s", n);
 }
 
@@ -490,7 +521,7 @@ V rt_io_close(V x) {
   case SK_BUFOUT: case SK_ENCODE: {
     rt_handler h;
     rt_push_handler(&h);
-    if (!RT_SETJMP(h.jb)) { s_flush(s); rt_pop_handler(&h); }
+    if (!RT_SETJMP(h.jb)) { encode_end(s); s_flush(s); rt_pop_handler(&h); }
     else { V e = rt_exc; s->closed = 1; rt_io_close(s->inner); rt_throw(e); }
     s->closed = 1;
     rt_io_close(s->inner);
@@ -537,7 +568,7 @@ V rt_io_read_line(V x) {
   bool any = false;
   for (;;) {
     /* a fast path: a run of ASCII bytes in the buffer */
-    if (s->kind == SK_DECODE && s->pushback < 0 && !s->skip_lf && s->charset != CS_ASCII) {
+    if (s->kind == SK_DECODE && s->pushback < 0 && !s->skip_lf && s->charset < CS_ASCII) {
       unsigned char *d = bytes_of(s->arr);
       int64_t i = s->pos;
       while (i < s->lim && d[i] < 0x80 && d[i] != '\n' && d[i] != '\r') i++;
@@ -556,6 +587,49 @@ V rt_io_read_line(V x) {
   return r;
 }
 
+/* Writes code point c in the charset of an encoding writer, ? for what it lacks. */
+static void encode_one(Stream *s, uint32_t c) {
+  unsigned char o[4];
+  int n = 1;
+  bool half = c >= 0xD800 && c <= 0xDFFF;
+  if (s->charset >= CS_UTF16) {
+    if (half) c = 0xFFFD;
+    uint32_t u[2] = {c, 0};
+    if (c > 0xFFFF) { u[0] = 0xD800 + ((c - 0x10000) >> 10); u[1] = 0xDC00 + (c & 0x3FF); }
+    n = c > 0xFFFF ? 4 : 2;
+    for (int i = 0; i < n; i += 2) {
+      o[i] = (unsigned char)(u[i / 2] >> 8); o[i + 1] = (unsigned char)u[i / 2];
+      if (s->charset == CS_UTF16LE) { unsigned char t = o[i]; o[i] = o[i + 1]; o[i + 1] = t; }
+    }
+  } else if (s->charset == CS_UTF8 && !half) {
+    Buf b = {0};
+    put_utf8(&b, c);
+    memcpy(o, b.data, n = (int)b.len);
+    free(b.data);
+  } else o[0] = !half && (s->charset == CS_LATIN1 ? c < 256 : c < 128) ? (unsigned char)c : '?';
+  s_write(s, o, n);
+}
+/* A high surrogate at the end of what was written waits (in pushback) for its other half. */
+static void encode_next(Stream *s, uint32_t c) {
+  if (s->charset == CS_UTF16) {                /* starts with a byte order mark */
+    s->charset = CS_UTF16BE;
+    encode_one(s, 0xFEFF);
+  }
+  int64_t high = s->pushback;
+  s->pushback = -1;
+  if (high >= 0) {
+    if (c >= 0xDC00 && c <= 0xDFFF) { encode_one(s, 0x10000 + (((uint32_t)high - 0xD800) << 10) + (c - 0xDC00)); return; }
+    encode_one(s, (uint32_t)high);
+  }
+  if (c >= 0xD800 && c < 0xDC00) s->pushback = c; else encode_one(s, c);
+}
+static void encode_end(Stream *s) {
+  if (s->kind != SK_ENCODE || s->pushback < 0) return;
+  uint32_t c = (uint32_t)s->pushback;
+  s->pushback = -1;
+  encode_one(s, c);
+}
+
 /* Writes the UTF-8 text p[0..n) to a writer (or an output stream, as UTF-8). */
 void rt_io_write_utf8(V x, const char *p, size_t n) {
   Stream *s = as_stream(x, S_WRITER | S_OUT, "Writer");
@@ -563,7 +637,7 @@ void rt_io_write_utf8(V x, const char *p, size_t n) {
     rt_call(fn_of(s, "write"), 1, (V[]){rt_str_from(p, (int64_t)n)});
     return;
   }
-  if (s->kind == SK_ENCODE && s->charset != CS_UTF8) {
+  if (s->kind == SK_ENCODE && (s->charset != CS_UTF8 || s->pushback >= 0 || memchr(p, 0xED, n))) {
     const unsigned char *q = (const unsigned char *)p, *end = q + n;
     while (q < end) {
       uint32_t c = *q;
@@ -573,9 +647,15 @@ void rt_io_write_utf8(V x, const char *p, size_t n) {
         for (int i = 1; i < k && q + i < end; i++) c = (c << 6) | (q[i] & 63);
       }
       q += k;
-      unsigned char o = (s->charset == CS_LATIN1 ? c < 256 : c < 128) ? (unsigned char)c : '?';
-      s_write(s, &o, 1);
+      encode_next(s, c);
     }
+    return;
+  }
+  char *clean = s->kind == SK_SINK && s->dir == S_WRITER ? NULL : rt_clean_utf8(p, &n);
+  if (clean) {
+    V copy = rt_str_from(clean, (int64_t)n);   /* collected, as writing may throw */
+    free(clean);
+    s_write(s, bytes_of(copy), (int64_t)n);
     return;
   }
   s_write(s, (const unsigned char *)p, (int64_t)n);
@@ -610,7 +690,11 @@ V rt_io_slurp(V x) {
 }
 
 /* The text a StringWriter or ByteArrayOutputStream holds */
-V rt_io_sink_string(Stream *s) { return rt_str_from((char *)bytes_of(s->arr), s->lim); }
+V rt_io_sink_string(Stream *s) {
+  char *p = (char *)bytes_of(s->arr);
+  if (s->dir == S_WRITER) s->lim = (int64_t)rt_join_halves(p, (size_t)s->lim);
+  return rt_str_from(p, s->lim);
+}
 
 /* ------------------------------------------------ Java's generic methods */
 
@@ -639,14 +723,18 @@ V rt_str_get_bytes(V s, V cs) {
   int c = charset_of(cs);
   Str *t = (Str *)(rt_type(s) == T_STRING ? s : rt_str_n(1, &s));
   if (c == CS_UTF8) {
-    V a = rt_parr_new(PA_BYTE, t->len);
-    memcpy(bytes_of(a), t->data, (size_t)t->len);
+    size_t n = (size_t)t->len;
+    char *clean = rt_clean_utf8(t->data, &n);
+    V a = rt_parr_new(PA_BYTE, (int64_t)n);
+    memcpy(bytes_of(a), clean ? clean : t->data, n);
+    free(clean);
     return a;
   }
   Stream *sink = (Stream *)rt_io_sink(FIX(t->len), FALSE_V);
   Stream *w = mk(SK_ENCODE, S_WRITER, "java.io.OutputStreamWriter");
   w->charset = (uint8_t)c; w->inner = (V)sink; w->arr = rt_parr_new(PA_BYTE, BUFSZ);
   rt_io_write_utf8((V)w, t->data, (size_t)t->len);
+  encode_end(w);
   s_drain(w);
   return rt_io_sink_bytes((V)sink);
 }
@@ -728,6 +816,118 @@ V rt_file_list(V dir) {
   closedir(d);
   return out;
 }
+
+/* (file-stat* which file): what File's methods tell; links are followed */
+V rt_file_stat(V which, V file) {
+  const char *p = path_of(file);
+  struct stat st;
+  int w = (int)FIXVAL(which);
+  if (w >= 5) return BOOL(access(p, w == 5 ? R_OK : w == 6 ? W_OK : X_OK) == 0);
+  bool ok = stat(p, &st) == 0;
+  switch (w) {
+  case 0: return BOOL(ok);
+  case 1: return BOOL(ok && S_ISREG(st.st_mode));
+  case 2: return BOOL(ok && S_ISDIR(st.st_mode));
+  case 3: return rt_from_i64(ok ? (int64_t)st.st_size : 0);
+#ifdef __APPLE__
+  default: return rt_from_i64(ok ? (int64_t)st.st_mtimespec.tv_sec * 1000 + st.st_mtimespec.tv_nsec / 1000000 : 0);
+#else
+  default: return rt_from_i64(ok ? (int64_t)st.st_mtim.tv_sec * 1000 + st.st_mtim.tv_nsec / 1000000 : 0);
+#endif
+  }
+}
+/* (file-change* which file): 0 delete it, 1 make a directory of it, 2 create
+   it, empty; whether that was done */
+V rt_file_change(V which, V file) {
+  const char *p = path_of(file);
+  switch (FIXVAL(which)) {
+  case 0: return BOOL(remove(p) == 0);
+  case 1: return BOOL(mkdir(p, 0777) == 0);
+  }
+  int fd = open(p, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+  if (fd < 0 && errno != EEXIST) io_error(strerror(errno));
+  if (fd >= 0) close(fd);
+  return BOOL(fd >= 0);
+}
+V rt_file_rename(V from, V to) { return BOOL(rename(path_of(from), path_of(to)) == 0); }
+/* (file-real* path): the path without links, . and .., or nil when nothing is there */
+V rt_file_real(V path) {
+  char *r = realpath(path_of(path), NULL);
+  V v = r ? rt_str_cstr(r) : NIL;
+  free(r);
+  return v;
+}
+/* (file-temp* dir prefix suffix directory?): the path of a new file or directory */
+V rt_file_temp(V dir, V prefix, V suffix, V directory) {
+  const char *d = path_of(dir);
+  for (int tries = 0; tries < 100; tries++) {
+    uint64_t n;
+    int r = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (r < 0 || read(r, &n, sizeof n) != sizeof n) n = (uint64_t)rt_to_i64(rt_nano_time()) + (uint64_t)tries;
+    if (r >= 0) close(r);
+    char num[24];
+    snprintf(num, sizeof num, "%llu", (unsigned long long)n);
+    V path = rt_str_n(6, (V[]){dir, rt_str_cstr(*d && d[strlen(d) - 1] == '/' ? "" : "/"), prefix, rt_str_cstr(num), suffix, NIL});
+    if (TRUTHY(directory)) {
+      if (mkdir(rt_cstr(path), 0700) == 0) return path;
+    } else {
+      int fd = open(rt_cstr(path), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+      if (fd >= 0) { close(fd); return path; }
+    }
+    if (errno != EEXIST) io_error(strerror(errno));
+  }
+  io_error("Unable to create temporary file");
+  return NIL;
+}
+
+static char **doomed;
+static size_t n_doomed;
+static void delete_doomed(void) { while (n_doomed) remove(doomed[--n_doomed]); }
+V rt_file_delete_on_exit(V file) {
+  static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+  char *p = strdup(path_of(file));
+  pthread_mutex_lock(&lock);
+  if (!doomed) atexit(delete_doomed);
+  doomed = realloc(doomed, (n_doomed + 1) * sizeof *doomed);
+  doomed[n_doomed++] = p;
+  pthread_mutex_unlock(&lock);
+  return NIL;
+}
+
+/* System.getProperty: those that mean something here */
+V rt_system_property(V name) {
+  const char *n = rt_cstr(name);
+  if (!strcmp(n, "java.io.tmpdir")) {
+#ifdef __APPLE__
+    char d[PATH_MAX];
+    if (confstr(_CS_DARWIN_USER_TEMP_DIR, d, sizeof d) > 0) return rt_str_cstr(d);
+#endif
+    return rt_str_cstr("/tmp");
+  }
+  if (!strcmp(n, "user.dir")) {
+    char d[PATH_MAX];
+    return getcwd(d, sizeof d) ? rt_str_cstr(d) : NIL;
+  }
+  if (!strcmp(n, "file.separator")) return rt_str_cstr("/");
+  if (!strcmp(n, "path.separator")) return rt_str_cstr(":");
+  if (!strcmp(n, "line.separator")) return rt_str_cstr("\n");
+  if (!strcmp(n, "file.encoding")) return rt_str_cstr("UTF-8");
+  if (!strcmp(n, "user.home") || !strcmp(n, "user.name")) {
+    struct passwd *p = getpwuid(getuid());
+    const char *v = n[5] == 'h' ? (p ? p->pw_dir : getenv("HOME")) : (p ? p->pw_name : getenv("USER"));
+    return v ? rt_str_cstr(v) : NIL;
+  }
+  struct utsname u;
+  if (uname(&u) != 0) return NIL;
+  bool mac = !strcmp(u.sysname, "Darwin");
+  if (!strcmp(n, "os.name")) return rt_str_cstr(mac ? "Mac OS X" : u.sysname);
+  if (!strcmp(n, "os.arch"))
+    return rt_str_cstr(!strcmp(u.machine, "arm64") ? "aarch64" : !mac && !strcmp(u.machine, "x86_64") ? "amd64" : u.machine);
+  return NIL;
+}
+
+/* .length: of a string, a StringBuilder or a file */
+V rt_method_length(V x) { return rt_type(x) == T_FILE ? rt_file_stat(FIX(3), x) : rt_count(x); }
 
 V rt_file_p(V x) { return BOOL(rt_type(x) == T_FILE); }
 V rt_file_path(V x) {

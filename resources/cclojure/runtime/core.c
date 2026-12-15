@@ -943,12 +943,28 @@ V rt_hash(V v) { return FIX((int32_t)rt_hash32(v)); }
 
 /* ---------------------------------------------------------- comparison */
 
+/* The UTF-16 unit at p; for a character outside the BMP the first, or the second. */
+static int utf16_unit(const unsigned char *p, bool second) {
+  if (*p < 0x80) return *p;
+  if (*p < 0xE0) return (p[0] & 0x1F) << 6 | (p[1] & 63);
+  if (*p < 0xF0) return (p[0] & 0x0F) << 12 | (p[1] & 63) << 6 | (p[2] & 63);
+  int cp = (p[0] & 7) << 18 | (p[1] & 63) << 12 | (p[2] & 63) << 6 | (p[3] & 63);
+  return second ? 0xDC00 + (cp & 0x3FF) : 0xD800 + ((cp - 0x10000) >> 10);
+}
+/* String.compareTo: the difference of the first UTF-16 units that differ, else of the lengths. */
 static int cmp_str(V a, V b) {
-  Str *x = (Str *)a, *y = (Str *)b;
-  int64_t n = x->len < y->len ? x->len : y->len;
-  int c = memcmp(x->data, y->data, (size_t)n);
-  if (c) return c < 0 ? -1 : 1;
-  return (x->len > y->len) - (x->len < y->len);
+  const unsigned char *x = (const unsigned char *)((Str *)a)->data, *y = (const unsigned char *)((Str *)b)->data;
+  int64_t m = ((Str *)a)->len, k = ((Str *)b)->len, n = m < k ? m : k, i = 0;
+  while (i < n && x[i] == y[i]) i++;
+  if (i < n) {
+    while (i > 0 && ((x[i] & 0xC0) == 0x80 || (y[i] & 0xC0) == 0x80)) i--;    /* to where the characters start */
+    int c = utf16_unit(x + i, false) - utf16_unit(y + i, false);
+    return c ? c : utf16_unit(x + i, true) - utf16_unit(y + i, true);
+  }
+  const unsigned char *rest = m > k ? x : y, *end = rest + (m > k ? m : k);
+  int units = 0;
+  for (rest += i; rest < end; rest++) units += (*rest & 0xC0) != 0x80 ? (*rest >= 0xF0 ? 2 : 1) : 0;
+  return m > k ? units : -units;
 }
 
 int rt_compare_c(V a, V b) {
@@ -969,9 +985,10 @@ int rt_compare_c(V a, V b) {
     }
     return cmp_str(x->name, y->name);
   }
+  if (ta == T_FILE && tb == T_FILE) return cmp_str(((File *)a)->path, ((File *)b)->path);
   if (ta == T_CHAR && tb == T_CHAR) {
     uint32_t x = ((Char *)a)->cp, y = ((Char *)b)->cp;
-    return (x > y) - (x < y);
+    return (int)x - (int)y;
   }
   if ((ta == T_TRUE || ta == T_FALSE) && (tb == T_TRUE || tb == T_FALSE)) return (ta == T_TRUE) - (tb == T_TRUE);
   if (ta == T_VECTOR && tb == T_VECTOR) {

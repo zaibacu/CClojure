@@ -23,7 +23,49 @@ void buf_put(Buf *b, const char *s, size_t n) {
 }
 void buf_puts(Buf *b, const char *s) { buf_put(b, s, strlen(s)); }
 void buf_putc(Buf *b, char c) { buf_put(b, &c, 1); }
+/* A string holds code points, but Java text arrives in UTF-16 units: the
+ * two halves of a surrogate pair, appended one by one, each make three
+ * bytes (ED A0..AF xx, ED B0..BF xx). Where they meet they become the
+ * character they stand for; a half without the other stays one. */
+static inline bool high_half(const char *p) { return (unsigned char)p[0] == 0xED && ((unsigned char)p[1] & 0xF0) == 0xA0; }
+static inline bool low_half(const char *p) { return (unsigned char)p[0] == 0xED && ((unsigned char)p[1] & 0xF0) == 0xB0; }
+static void put_joined(char *out, const char *p) {
+  uint32_t hi = (uint32_t)(p[1] & 0x0F) << 6 | (p[2] & 0x3F), lo = (uint32_t)(p[4] & 0x0F) << 6 | (p[5] & 0x3F);
+  uint32_t cp = 0x10000 + (hi << 10) + lo;
+  out[0] = (char)(0xF0 | cp >> 18); out[1] = (char)(0x80 | ((cp >> 12) & 63));
+  out[2] = (char)(0x80 | ((cp >> 6) & 63)); out[3] = (char)(0x80 | (cp & 63));
+}
+/* Joins the pairs in p[0..n), in place; the new length. */
+size_t rt_join_halves(char *p, size_t n) {
+  char *end = p + n, *q = p, *out = NULL, *from = p;
+  while (end - q >= 6 && (q = memchr(q, 0xED, (size_t)(end - q - 5)))) {
+    if (!high_half(q) || !low_half(q + 3)) { q++; continue; }
+    if (!out) out = q;
+    else { memmove(out, from, (size_t)(q - from)); out += q - from; }
+    put_joined(out, q);
+    out += 4; q += 6; from = q;
+  }
+  if (!out) return n;
+  memmove(out, from, (size_t)(end - from));
+  return (size_t)(out + (end - from) - p);
+}
+/* Text leaving the program has no halves: a copy of p[0..*n) (to be freed)
+ * with ? for each, as Java's encoders write them, or NULL if it has none. */
+char *rt_clean_utf8(const char *p, size_t *n) {
+  const char *end = p + *n, *q = p;
+  while ((q = memchr(q, 0xED, (size_t)(end - q))) && !(end - q >= 3 && (unsigned char)q[1] >= 0xA0)) q++;
+  if (!q) return NULL;
+  char *r = malloc(*n), *out = r;
+  for (q = p; q < end;) {
+    if ((unsigned char)*q == 0xED && end - q >= 3 && (unsigned char)q[1] >= 0xA0) { *out++ = '?'; q += 3; }
+    else *out++ = *q++;
+  }
+  *n = (size_t)(out - r);
+  return r;
+}
+
 static V buf_to_str(Buf *b) {
+  if (b->data) b->len = rt_join_halves(b->data, b->len);
   V s = rt_str_from(b->data ? b->data : "", (int64_t)b->len);
   free(b->data);
   b->data = NULL; b->len = b->cap = 0;
@@ -614,9 +656,11 @@ static void out_write(const char *s, size_t n) {
   if (rt_out_depth > 0) { buf_put(&rt_self->out_stack[rt_out_depth - 1], s, n); return; }
   V o = rt_cur_out();
   if (o != rt_out_root) { rt_io_write_utf8(o, s, n); return; }
+  char *clean = rt_clean_utf8(s, &n);
   rt_blocking_enter();                 /* a full pipe blocks */
-  fwrite(s, 1, n, stdout);
+  fwrite(clean ? clean : s, 1, n, stdout);
   rt_blocking_leave();
+  free(clean);
 }
 void rt_flush_all(void) {
   bool running = rt_self && rt_self->state == RT_RUNNING;
@@ -635,6 +679,7 @@ V rt_push_out(void) {
 V rt_pop_out(void) {
   if (!rt_out_depth) return rt_str_from("", 0);
   Buf *b = &rt_self->out_stack[--rt_out_depth];
+  if (b->data) b->len = rt_join_halves(b->data, b->len);
   V s = rt_str_from(b->data ? b->data : "", (int64_t)b->len);
   b->len = 0;
   return s;
@@ -722,7 +767,10 @@ static V spit_mode(V path, V content, const char *mode) {
   FILE *f = fopen(rt_cstr(path), mode);
   if (!f) rt_error("java.io.FileNotFoundException", "%s (cannot open)", rt_cstr(path));
   Str *t = (Str *)rt_str_n(1, &content);
-  fwrite(t->data, 1, (size_t)t->len, f);
+  size_t n = (size_t)t->len;
+  char *clean = rt_clean_utf8(t->data, &n);
+  fwrite(clean ? clean : t->data, 1, n, f);
+  free(clean);
   fclose(f);
   return NIL;
 }
@@ -983,6 +1031,13 @@ static void sb_put(SBuf *sb, const char *p, int64_t n) {
   memcpy(sb->data + sb->len, p, (size_t)n);
   sb->len += n;
   for (int64_t i = 0; i < n; i++) if ((p[i] & 0xC0) != 0x80) sb->ncp++;
+  char *at = sb->data + sb->len - n;           /* where the old text ends */
+  if (n >= 3 && sb->len - n >= 3 && low_half(at) && high_half(at - 3)) {
+    put_joined(at - 3, at - 3);
+    memmove(at + 1, at + 3, (size_t)(n - 3));
+    sb->len -= 2;
+    sb->ncp--;
+  }
 }
 
 V rt_sb_new(V init) {

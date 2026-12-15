@@ -633,7 +633,10 @@ on the JVM. The differences:
   `float` check their range as Clojure does; `unchecked-*` wrap, at 64 bits
   and (`unchecked-add-int`, ...) at 32.
 - I/O as `java.io` has it: input and output streams, readers and writers
-  (UTF-8, ISO-8859-1, US-ASCII), `File`, `FileInputStream`,
+  (UTF-8, UTF-16 with its LE and BE, ISO-8859-1, US-ASCII), `File` with its
+  methods (`.exists`, `.mkdirs`, `.listFiles`, `.delete`, ...),
+  `File/createTempFile`, `Files/createTempDirectory` (a `Path` is the
+  `File`), `System/getProperty` for what has a meaning here (others are nil), `FileInputStream`,
   `ByteArrayOutputStream`, `StringWriter`, buffered and pushback streams;
   `slurp`/`spit` take a stream or a file; `with-open` closes; `*out*`,
   `*err*` and `*in*` can be rebound. Shutdown hooks run at exit.
@@ -716,6 +719,9 @@ Behavioural differences from the JVM:
 
 - Hash sets, and hash maps with more than 8 entries, iterate in a different
   order.
+- A string is UTF-8 inside, its characters code points. The two halves of a
+  surrogate pair become one character where they meet (`(str \uD83D \uDE00)`,
+  a `StringBuilder`, a writer); a half alone is written as `?`, as in Java.
 - `count` and `subs` on strings work on Unicode code points; Java uses UTF-16
   units, so results differ only for characters outside the BMP. Regex match
   offsets count code points too, and an empty match never falls between

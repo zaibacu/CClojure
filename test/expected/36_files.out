@@ -1,0 +1,72 @@
+"a/b/c.txt" a/b/c.txt "c.txt" "a/b" "<a/b>" false CWD/a/b/c.txt CWD/a/b/c.txt
+"/a/b" /a/b "b" "/a" "</a>" true /a/b /a/b
+"/a" /a "a" "/" "</>" true /a /a
+"/" / "" nil nil true / /
+""  "" nil nil false CWD CWD
+"a" a "a" nil nil false CWD/a CWD/a
+"a//b/" a/b "b" "a" "<a>" false CWD/a/b CWD/a/b
+"./a/../b" ./a/../b "b" "./a/.." "<./a/..>" false CWD/./a/../b CWD/./a/../b
+"/a/./b/../../c" /a/./b/../../c "c" "/a/./b/../.." "</a/./b/../..>" true /a/./b/../../c /a/./b/../../c
+".." .. ".." nil nil false CWD/.. CWD/..
+"/.." /.. ".." "/" "</>" true /.. /..
+"a/.." a/.. ".." "a" "<a>" false CWD/a/.. CWD/a/..
+(.isDirectory dir) => true
+(.isFile dir) => false
+(.exists f) => false
+(.isFile f) => false
+(.length f) => 0
+(.lastModified f) => 0
+(.delete f) => false
+(.list f) => nil
+(.listFiles f) => nil
+(.mkdir (at x y)) => false
+(.mkdirs (at x y)) => true
+(.mkdirs (at x y)) => false
+(.createNewFile f) => true
+(.createNewFile f) => false
+(.isFile f) => true
+(.length f) => 6
+(count (seq (Files/readAllBytes (.toPath f)))) => 6
+(< 1600000000000 (.lastModified f)) => true
+(.canRead f) => true
+(.canWrite f) => true
+(.canExecute f) => false
+(.length (slurp f)) => 5
+(sort (seq (.list (at x)))) => ("y")
+(map (memfn getName) (.listFiles (at x))) => ("y")
+(alength (.listFiles (at x y))) => 1
+(seq (.list (doto (at empty) .mkdir))) => nil
+(.delete (at x)) => false
+(.renameTo f (at moved)) => true
+(.exists f) => false
+(slurp (at moved)) => "héllo"
+(.renameTo f (at again)) => false
+(DIR/moved DIR/nope/z DIR/x DIR/x/y)
+(io/make-parents (at p q r.txt)) => true
+(.isDirectory (at p q)) => true
+(io/make-parents (at p q r.txt)) => false
+(.exists (at p q r.txt)) => false
+(io/delete-file (at moved)) => true
+(io/delete-file (at moved) true) => true
+Couldn't delete D/moved
+true true 0 true true true
+(File/createTempFile ab .x) => java.lang.IllegalArgumentException: Prefix string "ab" too short: length must be at least 3
+(DIR DIR/empty DIR/p DIR/p/q DIR/x DIR/x/y)
+(.exists dir) => false
+([nil nil] [0 0] [false] [0.0]) [[0 0 0] [0 0 5]]
+(:file :in :in :reader :reader :writer :object :writer :object)
+[[true false false false false false false] [false true false false false true false] [false true false false false true false] [false false true false false true false] [false false true false false true false] [false false false true false true true] [false false false false true true false] [false false false true false true false] [false false false false false false false]]
+java.io.File true -2 (a b)
+File/separator => "/"
+File/pathSeparator => ":"
+(System/getProperty file.separator) => "/"
+(System/getProperty line.separator) => "\n"
+(System/getProperty no.such) => nil
+(System/getProperty no.such d) => "d"
+(System/getProperty ) => java.lang.IllegalArgumentException: key can't be empty
+user.home true
+user.name true
+os.name true
+os.arch true
+java.io.tmpdir true
+user.dir true

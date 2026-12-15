@@ -234,6 +234,7 @@
    'System/nanoTime {:arities {0 "rt_nano_time()"}}
    'System/exit {:arities {1 "rt_system_exit"}}
    'System/getenv {:arities {1 "rt_getenv"}}
+   'system-property* {:arities {1 "rt_system_property"}}
    'add-shutdown-hook* {:arities {1 "rt_add_shutdown_hook"}}
    'remove-shutdown-hook* {:arities {1 "rt_remove_shutdown_hook"}}
    'start-time-ms* {:arities {0 "rt_start_time_ms()"}}
@@ -637,10 +638,17 @@
    'bytes->string* {:arities {1 "rt_bytes_to_str(%1, NIL)" 2 "rt_bytes_to_str"}}
    'file?* {:arities {1 "rt_file_p"}}
    'file-path* {:arities {1 "rt_file_path"}}
+   'file-stat* {:arities {2 "rt_file_stat"}}
+   'file-change* {:arities {2 "rt_file_change"}}
+   'file-rename* {:arities {2 "rt_file_rename"}}
+   'file-real* {:arities {1 "rt_file_real"}}
+   'file-temp* {:arities {4 "rt_file_temp"}}
+   'file-delete-on-exit* {:arities {1 "rt_file_delete_on_exit"}}
+   'method-length* {:arities {1 "rt_method_length"}}
    'pop-out! {:arities {0 "rt_pop_out()"}}
    'read-line {:arities {0 "rt_read_line()"}}
-   'slurp {:arities {1 "rt_slurp"}}
-   'spit {:arities {2 "rt_spit" 4 "(TRUTHY(rt_get2(rt_hash_map_n(2, (V[]){%3, %4}), rt_keyword(NULL, \"append\"))) ? rt_spit_append(%1, %2) : rt_spit(%1, %2))"}}
+   'slurp* {:arities {1 "rt_slurp"}}
+   'spit* {:arities {2 "rt_spit"}}
    'spit-append* {:arities {2 "rt_spit_append"}}
    'nano-time* {:arities {0 "rt_nano_time()"}}
    'command-line-args* {:arities {0 "rt_command_line()"}}})
@@ -659,6 +667,8 @@
    'Double/NEGATIVE_INFINITY Double/NEGATIVE_INFINITY
    'Double/NaN Double/NaN
    'Double/MIN_NORMAL Double/MIN_NORMAL
+   'File/separator "/"
+   'File/pathSeparator ":"
    'BigDecimal/ZERO 0M
    'BigDecimal/ONE 1M
    'BigDecimal/TEN 10M
@@ -689,6 +699,13 @@
    'Pattern/CANON_EQ 128
    'Pattern/UNICODE_CHARACTER_CLASS 256})
 
+(def static-fns
+  "Java static methods that are functions of the prelude."
+  {'System/getProperty 'get-property*
+   'File/createTempFile 'create-temp-file*
+   'Files/createTempDirectory 'create-temp-dir*
+   'Files/readAllBytes 'read-file-bytes*})
+
 (def methods
   "Java instance methods, mapped to the clojure function that implements them
   (the target object becomes the first argument)."
@@ -697,7 +714,32 @@
    '.getLeastSignificantBits 'uuid-lsb*
    '.toLowerCase 'clojure.string/lower-case
    '.trim 'clojure.string/trim
-   '.length 'count
+   '.length 'method-length*
+   '.exists 'file-exists?*
+   '.isFile 'file-file?*
+   '.isDirectory 'file-directory?*
+   '.isAbsolute 'file-absolute?*
+   '.canRead 'file-readable?*
+   '.canWrite 'file-writable?*
+   '.canExecute 'file-executable?*
+   '.lastModified 'file-modified*
+   '.delete 'file-delete*
+   '.deleteOnExit 'file-delete-on-exit*
+   '.mkdir 'file-mkdir*
+   '.mkdirs 'file-mkdirs*
+   '.createNewFile 'file-create*
+   '.renameTo 'file-rename*
+   '.list 'file-names*
+   '.listFiles 'file-children*
+   '.getPath 'file-path*
+   '.getParent 'file-parent*
+   '.getParentFile 'file-parent-file*
+   '.getAbsolutePath 'file-absolute-path*
+   '.getAbsoluteFile 'file-absolute*
+   '.getCanonicalPath 'file-canonical-path*
+   '.getCanonicalFile 'file-canonical*
+   '.toFile 'identity
+   '.toPath 'identity
    '.charAt 'nth
    '.substring 'subs
    '.indexOf 'method-index-of*
@@ -750,6 +792,7 @@
    '.readAllBytes 'read-all-bytes*
    '.getBytes 'string-bytes*
    '.toByteArray 'sink-bytes*
+   '.size 'method-size*
    '.flush 'flush*
    '.readLine 'read-line*
    '.wait 'monitor-wait*

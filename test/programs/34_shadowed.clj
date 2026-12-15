@@ -12,6 +12,9 @@
   ;; but a function or macro doesn't
   (let [require (fn [x] [:required x]) when (fn [& xs] (count xs)) and str]
     (println (require 1) (when false 2 3) (and "a" "b")))
+  (println (. "abc" toUpperCase) (. "abc" (substring 1)) (. "abc" substring 1 2) (.. "abc" toUpperCase (substring 1) length)
+           (map (memfn toUpperCase) ["x" "y"]) (. Math abs -3) (. Math (abs -4)) (. Math PI) (. Long MAX_VALUE) (. (->P 7) -x)
+           (map (memfn indexOf s) ["ab" "ba"] ["b" "b"]))
   (println (.indexOf "hello" "l") (.indexOf "hello" "z") (.indexOf "hello" "l" 3) (.indexOf "hello" "l" 4) (.indexOf "hello" "l" 99)
            (.indexOf "hello" "") (.indexOf "hello" (int \o)) (.indexOf "hello" (int \z)) (.indexOf "hello" "h" -3))
   (println (.lastIndexOf "hello" "l") (.lastIndexOf "hello" "z") (.lastIndexOf "hello" "l" 2) (.lastIndexOf "hello" "l" 1)

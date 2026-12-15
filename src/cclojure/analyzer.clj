@@ -139,14 +139,17 @@
     (global-node info)
     (if-let [spec (get p/prims sym)]
       {:op :prim-val :sym sym :spec spec}
-      (when (contains? p/static-fields sym)
-        {:op :const :val (get p/static-fields sym)}))))
+      (if-let [f (get p/static-fns sym)]
+        (core-lookup f)
+        (when (contains? p/static-fields sym)
+          {:op :const :val (get p/static-fields sym)})))))
 
 (defn- normalize-ns [ns-str]
   (let [s (get (:aliases @*state*) (symbol ns-str) (symbol ns-str))
         s (str s)]
     (cond (str/starts-with? s "java.lang.") (subs s 10)
           (str/starts-with? s "java.math.") (subs s 10)
+          (#{"java.io.File" "java.nio.file.Files"} s) (subs s (inc (.lastIndexOf s ".")))
           (= s "clojure.lang.Numbers") "Math"
           (= s "Arrays") "java.util.Arrays"
           (#{"java.util.regex.Pattern" "java.util.regex.Matcher"} s) (subs s 16)
@@ -500,7 +503,8 @@
         (not (macro-fn sym {}))
         (let [node (try (resolve-symbol sym {}) (catch clojure.lang.ExceptionInfo _ nil))]
           (case (:op node)
-            :global true
+            ;; not File/createTempFile
+            :global (not (and (namespace sym) (p/static-fns (symbol (normalize-ns (namespace sym)) (name sym)))))
             ;; not Long/parseLong
             :prim-val (or (nil? (namespace (:sym node))) (some? (:c-ns (:spec node)))
                           (contains? lib-prefixes (namespace (:sym node))))
@@ -839,7 +843,7 @@
       {:op :c-expr :type 'long :code (str "sizeof(" t ")")})))
 
 (def special-forms
-  '#{def if do let* loop* recur fn* letfn* quote throw try var new set! ns in-ns
+  '#{. def if do let* loop* recur fn* letfn* quote throw try var new set! ns in-ns
      require use import refer-clojure defmacro exception-instance? monitor-enter monitor-exit
      clojure.core/set-root!* clojure.core/var-key* clojure.core/var-root* clojure.core/exception-instance?
      clojure.core/qualified-sym* clojure.core/instance-check* clojure.core/class-key*})
@@ -872,6 +876,24 @@
       ;; (Class. args)
       (and (str/ends-with? nm ".") (> (count nm) 1))
       (analyze (with-meta (list* 'new (symbol (subs nm 0 (dec (count nm)))) args) (meta form)) env))))
+
+(defn- analyze-dot
+  "(. x method args ...), (. x (method args ...)), (. Class method ...)"
+  [[_ target member & args :as form] env]
+  (when (< (count form) 3) (error "Malformed member expression, expecting (. target member ...)"))
+  (let [[member args] (if (seq? member) [(first member) (rest member)] [member args])
+        class? (and (symbol? target) (nil? (namespace target)) (not (get-in env [:locals target]))
+                    (re-find #"^([a-z]+\.)+[A-Z]|^[A-Z]" (name target))
+                    (not (get-in @*state* [:ns-globals (cur-ns) target])))
+        field? (and (not (seq? (nth form 2))) (empty? args))]
+    (analyze (with-meta (if class?
+                          (let [static (symbol (name target) (name member))]
+                            (if (and field? (contains? p/static-fields (symbol (normalize-ns (name target)) (name member))))
+                              (list 'do static)
+                              (list* static args)))
+                          (list* (symbol (str "." (name member))) target args))
+               (meta form))
+             env)))
 
 (declare analyze-new* type-node)
 
@@ -1018,6 +1040,7 @@
         try (analyze-try form env)
         var (binding [*private-ok* true] (resolve-symbol (second form) env))
         new (analyze-new form env)
+        . (analyze-dot form env)
         set! (analyze-set! form env)
         ns (handle-ns! form)
         (require use) (add-requires! (toplevel-requires form))
