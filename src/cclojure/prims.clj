@@ -718,7 +718,8 @@
   {'System/getProperty 'get-property*
    'File/createTempFile 'create-temp-file*
    'Files/createTempDirectory 'create-temp-dir*
-   'Files/readAllBytes 'read-file-bytes*})
+   'Files/readAllBytes 'read-file-bytes*
+   'Thread/startVirtualThread 'start-virtual-thread*})
 
 (def methods
   "Java instance methods, mapped to the clojure function that implements them
@@ -857,6 +858,8 @@
    '.scaleByPowerOfTen 'num-scale-ten*
    '.round 'num-round*
    '.toBigInteger 'num-to-biginteger*
+   '.divideAndRemainder 'num-divide-and-remainder*
+   '.toCharArray 'char-array
    '.compareTo 'compare})
 
 (def exception-classes

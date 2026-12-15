@@ -1871,3 +1871,234 @@
   reducible that runs them again each time)."
   [& xforms]
   (sequence (apply comp (drop-last 1 xforms)) (last xforms)))
+
+;; ------------------------------------------ java.util lists, queues, locks
+;;
+;; ArrayList, LinkedBlockingQueue, PriorityQueue (the JDK's heap, so equal
+;; elements leave in the order they do there), ReentrantLock (a monitor),
+;; WeakHashMap (a HashMap that forgets everything past 4096 entries: what
+;; a weak map may do anyway), Properties.
+
+(defn- list-index! [n i]
+  (when-not (< -1 i n) (throw (IndexOutOfBoundsException. (str "Index " i " out of bounds for length " n)))))
+(deftype ArrayList [v]
+  clojure.lang.Counted (count [_] (count @v))
+  clojure.lang.Indexed (nth [_ i] (nth @v i)) (nth [_ i nf] (nth @v i nf))
+  clojure.lang.Seqable (seq [_] (seq @v))
+  Object (toString [_] (str "[" (clojure.string/join ", " (map str @v)) "]"))
+  (equals [_ o] (and (sequential? o) (= @v (vec o)))) (hashCode [_] (java-hash* @v)))
+(defn- new-array-list ([] (->ArrayList (volatile! []))) ([x] (->ArrayList (volatile! (if (number? x) [] (vec x))))))
+(defn- al-add ([l x] (vswap! (.-v l) conj x) true)
+  ([l i x] (let [v @(.-v l)] (when-not (<= 0 i (count v)) (list-index! (count v) i))
+             (vreset! (.-v l) (into (conj (subvec v 0 i) x) (subvec v i))) nil)))
+(defn- al-get [l i] (list-index! (count @(.-v l)) i) (nth @(.-v l) i))
+(defn- al-set [l i x] (list-index! (count @(.-v l)) i) (let [old (nth @(.-v l) i)] (vswap! (.-v l) assoc i x) old))
+(defn- al-size [l] (count @(.-v l)))
+(defn- al-empty? [l] (empty? @(.-v l)))
+(defn- al-clear [l] (vreset! (.-v l) []) nil)
+(defn- al-add-all [l xs] (let [n (count @(.-v l))] (vswap! (.-v l) into xs) (not= n (count @(.-v l)))))
+(defn- al-remove [l i] (let [v @(.-v l)] (list-index! (count v) i)
+                         (vreset! (.-v l) (into (subvec v 0 i) (subvec v (inc i)))) (nth v i)))
+(defn- al-contains [l x] (boolean (some #(= x %) @(.-v l))))
+(defn- al-to-array [l] (object-array @(.-v l)))
+(java-class* java.util.ArrayList
+  {:type ArrayList :new new-array-list
+   :methods {add al-add get al-get set al-set size al-size isEmpty al-empty? clear al-clear addAll al-add-all
+             remove al-remove contains al-contains toArray al-to-array}})
+
+(deftype LinkedBlockingQueue [q]
+  clojure.lang.Counted (count [_] (count @q))
+  clojure.lang.Seqable (seq [_] (seq @q))
+  Object (toString [_] (str "[" (clojure.string/join ", " (map str @q)) "]")))
+(defn- new-lbq ([] (->LinkedBlockingQueue (atom clojure.lang.PersistentQueue/EMPTY))) ([_] (new-lbq)))
+(defn- lbq-put [b x]
+  (when (nil? x) (throw (NullPointerException.)))
+  (let [q (.-q b)] (locking q (swap! q conj x) (monitor-notify-all* q)) nil))
+(defn- lbq-offer ([b x] (lbq-put b x) true) ([b x _n _unit] (lbq-put b x) true))
+(defn- lbq-pop! [q] (let [x (peek @q)] (swap! q pop) x))
+(defn- lbq-poll
+  ([b] (let [q (.-q b)] (locking q (when (seq @q) (lbq-pop! q)))))
+  ([b n unit]
+   (let [q (.-q b) end (+' (nano-time*) (unit-to-ns unit n))]
+     (locking q
+       (loop []
+         (if (seq @q)
+           (lbq-pop! q)
+           (let [left (- end (nano-time*))]
+             (when (pos? left)
+               (monitor-wait* q (max 1 (quot left 1000000)))
+               (recur)))))))))
+(defn- lbq-take [b]
+  (let [q (.-q b)]
+    (locking q (loop [] (if (seq @q) (lbq-pop! q) (do (monitor-wait* q) (recur)))))))
+(defn- lbq-peek [b] (peek @(.-q b)))
+(defn- lbq-drain
+  ([b to] (lbq-drain b to Integer/MAX_VALUE))
+  ([b to n]
+   (let [q (.-q b)
+         xs (locking q (let [xs (vec (take n @q))] (swap! q #(nth (iterate pop %) (count xs))) xs))]
+     (doseq [x xs] (.add to x))
+     (count xs))))
+(defn- lbq-size [b] (count @(.-q b)))
+(defn- lbq-empty? [b] (empty? @(.-q b)))
+(defn- lbq-clear [b] (reset! (.-q b) clojure.lang.PersistentQueue/EMPTY) nil)
+(defn- lbq-to-array [b] (object-array (seq @(.-q b))))
+(java-class* java.util.concurrent.LinkedBlockingQueue
+  {:type LinkedBlockingQueue :new new-lbq
+   :methods {put lbq-put offer lbq-offer add lbq-offer poll lbq-poll take lbq-take peek lbq-peek drainTo lbq-drain
+             size lbq-size isEmpty lbq-empty? clear lbq-clear toArray lbq-to-array}})
+
+;; java.util.PriorityQueue: siftUp and siftDown as the JDK writes them
+(deftype PriorityQueue [h cmp]
+  clojure.lang.Counted (count [_] (count @h))
+  clojure.lang.Seqable (seq [_] (seq @h))
+  Object (toString [_] (str "[" (clojure.string/join ", " (map str @h)) "]")))
+(defn- new-pq
+  ([] (->PriorityQueue (volatile! []) compare))
+  ([x] (if (number? x) (new-pq) (->PriorityQueue (volatile! []) x)))
+  ([_ cmp] (->PriorityQueue (volatile! []) (or cmp compare))))
+(defn- pq-add [p x]
+  (when (nil? x) (throw (NullPointerException.)))
+  (let [cmp (.-cmp p)
+        h (loop [h (conj @(.-h p) x) k (dec (count @(.-h p)))]
+            (let [k (inc k)]                      ; where x is
+              (if (pos? k)
+                (let [parent (unsigned-bit-shift-right (dec k) 1) e (nth h parent)]
+                  (if (>= (cmp x e) 0)
+                    h
+                    (recur (assoc h k e parent x) (dec parent))))
+                h)))]
+    (vreset! (.-h p) h)
+    true))
+(defn- pq-sift-down [h cmp x]
+  (let [n (count h) half (unsigned-bit-shift-right n 1)]
+    (loop [h h k 0]
+      (if (< k half)
+        (let [child (inc (* 2 k)) right (inc child)
+              [child c] (if (and (< right n) (> (cmp (nth h child) (nth h right)) 0))
+                          [right (nth h right)] [child (nth h child)])]
+          (if (<= (cmp x c) 0)
+            (assoc h k x)
+            (recur (assoc h k c) child)))
+        (assoc h k x)))))
+(defn- pq-poll [p]
+  (let [h @(.-h p)]
+    (when (seq h)
+      (let [result (nth h 0) last-x (peek h) h (pop h)]
+        (vreset! (.-h p) (if (seq h) (pq-sift-down h (.-cmp p) last-x) h))
+        result))))
+(defn- pq-peek [p] (first @(.-h p)))
+(defn- pq-size [p] (count @(.-h p)))
+(defn- pq-empty? [p] (empty? @(.-h p)))
+(defn- pq-clear [p] (vreset! (.-h p) []) nil)
+(defn- pq-remove ([p] (or (pq-poll p) (throw (java.util.NoSuchElementException.)))))
+(java-class* java.util.PriorityQueue
+  {:type PriorityQueue :new new-pq
+   :methods {add pq-add offer pq-add poll pq-poll peek pq-peek size pq-size isEmpty pq-empty? clear pq-clear
+             remove pq-remove}})
+
+(defn- new-reentrant-lock ([] (host-object* "java.util.concurrent.locks.ReentrantLock" (volatile! 0))) ([_] (new-reentrant-lock)))
+(defn- rl-lock [l] (let [c (host-payload* l)] (monitor-enter c) (vswap! c inc) nil))
+(defn- rl-unlock [l] (let [c (host-payload* l)] (vswap! c dec) (monitor-exit c) nil))
+(java-class* java.util.concurrent.locks.ReentrantLock
+  {:new new-reentrant-lock :methods {lock rl-lock unlock rl-unlock lockInterruptibly rl-lock}})
+
+(defn- new-weak-hash-map ([] (->HashMap (atom {}))) ([_] (new-weak-hash-map)))
+(defn- whm-put [x k v] (when (> (count @(.-m x)) 4096) (jmap-clear (.-m x))) (jmap-put (.-m x) k v))
+(java-class* java.util.WeakHashMap
+  {:type HashMap :new new-weak-hash-map
+   :methods {put whm-put remove jm-remove clear jm-clear containsKey jm-has}})
+
+(defn- new-properties [] (->HashMap (atom {})))
+(defn- props-set [x k v] (jmap-put (.-m x) k v))
+(defn- props-get ([x k] (get @(.-m x) k)) ([x k d] (get @(.-m x) k d)))
+(java-class* java.util.Properties
+  {:type HashMap :new new-properties
+   :methods {setProperty props-set getProperty props-get put jm-put}})
+
+;; ------------------------------------------ java.security, javax.crypto
+;;
+;; The JDK's classes over crypto.c's functions: MessageDigest, Mac,
+;; SecretKeySpec, SecretKeyFactory with PBEKeySpec (PBKDF2), SecureRandom.
+
+(defn- bytes-concat [chunks]
+  (let [out (byte-array (reduce + 0 (map alength chunks)))]
+    (reduce (fn [at ^bytes c] (System/arraycopy c 0 out at (alength c)) (+ at (alength c))) 0 chunks)
+    out))
+(defn- one-byte [b] (doto (byte-array 1) (aset-byte 0 (unchecked-byte b))))
+(defn- chunk-of ([b] (if (number? b) (one-byte b) b)) ([b off len] (java.util.Arrays/copyOfRange b off (+ off len))))
+
+(defn- digest-instance [alg]
+  (crypto-digest* alg (byte-array 0))                    ; NoSuchAlgorithmException, as the JDK's
+  (host-object* "java.security.MessageDigest" {:alg alg :chunks (volatile! [])}))
+(defn- md-update ([m b] (vswap! (:chunks (host-payload* m)) conj (chunk-of b)) nil)
+  ([m b off len] (vswap! (:chunks (host-payload* m)) conj (chunk-of b off len)) nil))
+(defn- md-digest
+  ([m] (let [{:keys [alg chunks]} (host-payload* m) d (crypto-digest* alg (bytes-concat @chunks))] (vreset! chunks []) d))
+  ([m b] (md-update m b) (md-digest m)))
+(defn- md-reset [m] (vreset! (:chunks (host-payload* m)) []) nil)
+(defn- md-algorithm [m] (:alg (host-payload* m)))
+(java-class* java.security.MessageDigest
+  {:static {getInstance digest-instance isEqual crypto-equal?*}
+   :methods {update md-update digest md-digest reset md-reset getAlgorithm md-algorithm}})
+
+(defn- secret-key-spec ([key alg] (host-object* "javax.crypto.spec.SecretKeySpec" {:key (aclone key) :alg alg}))
+  ([key off len alg] (secret-key-spec (chunk-of key off len) alg)))
+(defn- key-encoded [k] (aclone (:key (host-payload* k))))
+(defn- key-algorithm [k] (:alg (host-payload* k)))
+(java-class* javax.crypto.spec.SecretKeySpec
+  {:new secret-key-spec :methods {getEncoded key-encoded getAlgorithm key-algorithm}})
+
+(defn- mac-instance [alg]
+  (crypto-hmac* alg (byte-array 1) (byte-array 0))       ; NoSuchAlgorithmException, as the JDK's
+  (host-object* "javax.crypto.Mac" {:alg alg :key (volatile! nil) :chunks (volatile! [])}))
+(defn- mac-init [m k] (vreset! (:key (host-payload* m)) (key-encoded k)) (vreset! (:chunks (host-payload* m)) []) nil)
+(defn- mac-update ([m b] (vswap! (:chunks (host-payload* m)) conj (chunk-of b)) nil)
+  ([m b off len] (vswap! (:chunks (host-payload* m)) conj (chunk-of b off len)) nil))
+(defn- mac-final
+  ([m] (let [{:keys [alg key chunks]} (host-payload* m)]
+         (when-not @key (throw (IllegalStateException. "MAC not initialized")))
+         (let [d (crypto-hmac* alg @key (bytes-concat @chunks))] (vreset! chunks []) d)))
+  ([m b] (mac-update m b) (mac-final m)))
+(java-class* javax.crypto.Mac
+  {:static {getInstance mac-instance}
+   :methods {init mac-init update mac-update doFinal mac-final getAlgorithm md-algorithm}})
+
+(defn- pbe-key-spec [chars salt iterations bits]
+  (host-object* "javax.crypto.spec.PBEKeySpec" {:password (apply str chars) :salt salt :iterations iterations :bits bits}))
+(java-class* javax.crypto.spec.PBEKeySpec {:new pbe-key-spec})
+(defn- skf-instance [alg]
+  (when-not (re-find #"(?i)^PBKDF2WithHmacSHA(1|224|256|384|512)$" alg)
+    (throw (make-exception* "java.security.NoSuchAlgorithmException" (str alg " SecretKeyFactory not available") nil)))
+  (host-object* "javax.crypto.SecretKeyFactory" {:alg alg}))
+(defn- skf-generate [f spec]
+  (let [{:keys [password salt iterations bits]} (host-payload* spec) alg (:alg (host-payload* f))]
+    (secret-key-spec (crypto-pbkdf2* alg password salt iterations bits) alg)))
+(java-class* javax.crypto.SecretKeyFactory
+  {:static {getInstance skf-instance} :methods {generateSecret skf-generate getAlgorithm md-algorithm}})
+
+(defn- new-secure-random ([] (host-object* "java.security.SecureRandom" nil)) ([_] (new-secure-random)))
+(defn- sr-bytes [_ b] (let [r (crypto-random-bytes* (alength b))] (System/arraycopy r 0 b 0 (alength b)) nil))
+(defn- sr-bounded
+  "A uniform long in [0, bound), as RandomGenerator's bounded draws."
+  [bound]
+  (when-not (pos? bound) (throw (IllegalArgumentException. "bound must be positive")))
+  (loop []
+    (let [r (unsigned-bit-shift-right (crypto-random-long*) 1) v (rem r bound)]
+      (if (neg? (+ (- r v) (dec bound))) (recur) v))))
+(defn- sr-long ([_] (crypto-random-long*)) ([_ bound] (sr-bounded bound)) ([_ lo hi] (+ lo (sr-bounded (- hi lo)))))
+(defn- sr-int ([_] (unchecked-int (crypto-random-long*))) ([_ bound] (int (sr-bounded bound)))
+  ([_ lo hi] (int (+ lo (sr-bounded (- hi lo))))))
+(defn- sr-double [_] (* (unsigned-bit-shift-right (crypto-random-long*) 11) 1.1102230246251565E-16))
+(defn- sr-boolean [_] (neg? (crypto-random-long*)))
+(java-class* java.security.SecureRandom
+  {:new new-secure-random
+   :methods {nextBytes sr-bytes nextLong sr-long nextInt sr-int nextDouble sr-double nextBoolean sr-boolean}})
+
+(defn num-divide-and-remainder* [a b] (object-array [(num-divide* a b) (num-remainder* a b)]))
+
+(defn start-virtual-thread*
+  "Thread/startVirtualThread: there are no virtual threads, so a daemon
+  platform thread, started."
+  [f]
+  (doto (Thread. f) (.setDaemon true) (.start)))
