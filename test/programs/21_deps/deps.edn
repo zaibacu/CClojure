@@ -1,0 +1,3 @@
+{:paths ["src"]
+ :deps {local/checksum {:local/root "libs/checksum"}
+        local/strutil {:local/root "libs/strutil"}}}

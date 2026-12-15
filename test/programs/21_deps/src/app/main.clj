@@ -1,0 +1,13 @@
+(ns app.main
+  "A program whose libraries come from deps.edn."
+  (:require [checksum.core :as ck]
+            [clojure.tools.greet :refer [greet]]
+            [strutil.core :as su]))
+
+(println (greet "deps"))
+(println (su/slug "Hello, Native World!"))
+(binding [su/*separator* "_"]
+  (println (su/slug "Dynamic Vars From Libraries")))
+(println "crc32:" (ck/crc32 "hello"))
+(println "adler32:" (ck/adler32 "Wikipedia"))
+(println "tagged:" (ck/tagged "Some Title") (ck/tagged ""))

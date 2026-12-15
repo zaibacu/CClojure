@@ -1,4 +1,10 @@
 #!/bin/sh
-# Run the cclojure compiler from a checkout, from any directory.
+# Run the cclojure compiler from a checkout, from any directory. The
+# compiler runs on its own classpath: the deps.edn of the project being
+# compiled is read by the compiler (for libraries), not used to run it.
 here="$(cd "$(dirname "$0")/.." && pwd)"
-exec clojure -Sdeps "{:deps {cclojure/cclojure {:local/root \"$here\"}}}" -M -m cclojure.main "$@"
+cp="$(cd "$here" && clojure -Spath)" || exit 1
+# the checkout's own paths (src, resources) are relative to it
+cp="$(printf '%s' "$cp" | awk -v here="$here" 'BEGIN { RS = ":"; ORS = "" }
+  { sub(/\n$/, ""); if (NR > 1) print ":"; print (substr($0, 1, 1) == "/" ? $0 : here "/" $0) }')"
+exec clojure -Scp "$cp" -M -m cclojure.main "$@"

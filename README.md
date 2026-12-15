@@ -90,6 +90,10 @@ bin/cclj lib     a.clj... [-o libx.a|libx.so|libx.dylib] [--prefix x] [--src DIR
 bin/cclj runtime DIR                                                     # copy the runtime sources
 ```
 
+Every command except `runtime` also takes `--deps FILE`, `-A:alias...` and
+`--no-deps`, which choose the `deps.edn` libraries come from (see
+[Libraries from deps.edn](#libraries-from-depsedn)).
+
 ### Programs with several namespaces
 
 Give the file of the entry namespace; the namespaces it requires are found
@@ -159,6 +163,55 @@ uses `map`, links 14 of the library's 229 functions.
 
 A program runs its top-level forms in order. If it defines `-main`, `-main` is
 then called with the command line arguments.
+
+### Libraries from deps.edn
+
+Clojure libraries are used as source, declared in `deps.edn` as on the JVM:
+
+```clojure
+{:paths ["src"]
+ :deps {acme/strings {:local/root "../strings"}               ; a directory
+        acme/codec   {:local/root "vendor/codec.jar"}         ; a jar
+        acme/geo     {:git/url "https://github.com/acme/geo"
+                      :git/sha "4f2c..."}                     ; a git repo
+        acme/units   {:mvn/version "1.2.0"}}}                 ; Maven / Clojars
+```
+
+```
+cd my-app && cclj build src/app/main.clj -o app
+```
+
+- **Resolving**: the compiler reads the `deps.edn` of the working directory
+  (or `--deps FILE`, with aliases from `-A:dev:test`; `--no-deps` skips it).
+  The Clojure CLI resolves it, so git and Maven dependencies are fetched and
+  cached as usual. The project's `:paths` are source roots of the program.
+  Each library's paths and jars are searched after them, in classpath
+  order. A jar is extracted into the cache the first time a namespace is
+  found in it. A library may provide `clojure.*` namespaces the compiler
+  doesn't (`clojure.data.json`, say): a source file on the path wins.
+- **Compiled once**: a library's namespaces are compiled to objects cached
+  under `~/.cache/cclojure/<compiler>/libs/<library key>/`. The key covers
+  the library's files (every file of a local or git library, the jar of a
+  Maven one) and the keys of the libraries it depends on. A rebuild then
+  compiles only the program's own namespaces, plus any library that, or
+  whose dependencies, changed. A new compiler version or other C flags
+  start a fresh cache.
+- **C in libraries**: a library can use `cclojure.c` like a program.
+  Its `c/source` files are compiled once into its cache. Its `c/link` and
+  `c/cflags` apply to every program that uses it, so a library that wraps
+  zlib with `(c/link "z")` needs nothing from its users.
+- **What compiles**: libraries go through the same compiler as programs, so
+  only those within the [supported subset](#what-is-supported) work: no
+  Java interop beyond the common cases, no protocols or `deftype`. Most
+  Clojars libraries use those and won't compile. Libraries written for
+  cclojure, or `.cljc` code with a `:cclj` branch, do.
+- **Launcher**: `bin/cclj` runs the compiler on its own classpath, so the
+  project's `deps.edn` decides what the program is built from, never what
+  the compiler runs on.
+
+`test/programs/21_deps` is a project with two local libraries: one provides
+a `clojure.*` namespace, the other depends on the first, has its own C file
+outside `src/` and links zlib.
 
 ### Calling C
 
@@ -281,8 +334,9 @@ API is the functions marked `^:export`, with type hints for the C types:
 
 ```
 $ bin/cclj lib src/mathlib/core.clj -o out/libmathlib.a      # or .so / .dylib
-wrote out/libmathlib.a and out/mathlib.h
-$ cc -I out host.c out/libmathlib.a -lm -lpthread -o host
+wrote out/libmathlib.a, out/mathlib.h and out/mathlib.pc
+$ cc host.c $(PKG_CONFIG_PATH=out pkg-config --cflags --libs mathlib) -o host
+$ cc -I out host.c out/libmathlib.a -lm -lpthread -o host     # the same, by hand
 ```
 
 ```c
@@ -329,8 +383,13 @@ char *mathlib_version(void);
 - **Symbols**: only the API is exported. A static library is a single object
   in which every runtime and library symbol is local, so none can clash with
   the host's. A shared library is linked with an export list. Both contain
-  only the code the API can reach. Hosts linking the static library need
-  `-lm -lpthread`.
+  only the code the API can reach.
+- **Linking**: `<prefix>.pc` is a pkg-config file for the library: its
+  header directory, the library and the system libraries it needs. For a
+  static library, that means `-lm -lpthread` plus whatever `c/link` asked
+  for, in the library or in its `deps.edn` dependencies. For a shared
+  library on macOS, it also gives the rpath. The paths in it are absolute;
+  move the library and its header together, then regenerate it.
 - `--keep-c` also writes the generated C next to the library (`<prefix>_c/`).
 
 On Linux, static libraries are made with `ld -r` and `objcopy`, and shared
@@ -541,6 +600,7 @@ source ──read──▶ forms ──macroexpand──▶ ──analyze──�
 | file | role |
 | --- | --- |
 | `src/cclojure/compiler.clj` | finds and reads the namespaces of a program, compiles them and the library modules, drives `cc` and `ar` |
+| `src/cclojure/deps.clj` | resolves `deps.edn` through the Clojure CLI into source roots and library cache keys; extracts jars |
 | `src/cclojure/macros.clj` | destructuring, `fn`/`let`/`loop`, `doseq`/`for`, `case`, `binding`, ...; a whitelist of simple `clojure.core` macros is expanded by the host |
 | `src/cclojure/analyzer.clj` | forms → AST; unique C names for locals, closure conversion, recur targets |
 | `src/cclojure/emit.clj` | AST → C, one module (and header) per namespace |
@@ -613,11 +673,14 @@ multi-namespace program whose entry namespace is in `main.clj`
 what the same program prints on the JVM (`test/jvm-run.clj`), so the suite
 checks the compiled program against real Clojure. Programs using C interop
 (`17_c_interop`) can't run on the JVM: their expected output is written by
-hand, and `--regen` skips them.
+hand, and `--regen` skips them. A directory with a `deps.edn` is a project
+(`21_deps`): its entry is `src/**/main.clj`, and its libraries come from
+that `deps.edn`. Other tests ignore the repository's own `deps.edn`.
 
 Each directory in `test/libs` is a C library and a C host program
 (`host.c`) that uses it. Each library is built both static and shared, and
-the host's output must match `expected.out`. `test/libs/counter` covers
+the host's output must match `expected.out`. The host is linked with the
+flags of the library's `.pc` file. `test/libs/counter` covers
 every C type, errors, state across calls, and 4 host threads allocating
 heavily through the library, in parallel.
 

@@ -4,6 +4,7 @@
   compiles the prelude into the library modules, and drives the system C
   compiler to produce an executable."
   (:require [cclojure.analyzer :as a]
+            [cclojure.deps :as deps]
             [cclojure.emit :as e]
             [cclojure.macro-host]
             [clojure.java.io :as io]
@@ -95,15 +96,22 @@
 (defn- cerror [msg & [data]]
   (throw (ex-info msg (merge {:cclojure/error true} data))))
 
-(defn library-ns?
+(defn provided-ns?
   "Namespaces provided by the compiler rather than by source files."
   [ns]
   (let [ns (str ns)]
     (or (contains? a/lib-prefixes ns)
         (= ns "cclojure.c")
-        (str/starts-with? ns "clojure.")
         (str/starts-with? ns "java.")
         (str/starts-with? ns "javax."))))
+
+(defn- optional-ns?
+  "Namespaces that are skipped when no source file provides them: the other
+  clojure.* libraries of the JVM (clojure.pprint, clojure.edn, ...), whose
+  functions the compiler implements where it supports them. A source file
+  wins: clojure.data.json, say, comes from a library on the source path."
+  [ns]
+  (str/starts-with? (str ns) "clojure."))
 
 (defn ns->path
   "app.my-util -> app/my_util (without extension), as Clojure looks it up."
@@ -126,11 +134,13 @@
               (and dir (= (.getName dir) (last more))) (recur (.getParentFile dir) (butlast more))
               :else nil)))))
 
-(defn- find-ns-file [ns roots]
+(defn- find-ns-file
+  "[file root] of namespace `ns` in the first source root holding it."
+  [ns roots]
   (first (for [r roots ext [".clj" ".cljc"]
-               :let [f (io/file r (str (ns->path ns) ext))]
-               :when (.isFile f)]
-           f)))
+               :let [f (deps/find-in-root r (str (ns->path ns) ext))]
+               :when f]
+           [f r])))
 
 (defn- display-path
   "Path of `f` for messages: relative to the working directory when inside it."
@@ -149,11 +159,13 @@
         (cerror (str "Reading " path ": " (.getMessage (or (.getCause e) e))) {:file path})))))
 
 (defn load-program
-  "Reads the entry files and, transitively, every program namespace they
-  require, found on `source-paths` (plus the roots implied by the entry
-  files). Returns {:units [{:ns str :file path :forms [...] :requires [str]}]
-  in load order (dependencies first), :entries [ns str per entry file]}."
-  [entry-files source-paths]
+  "Reads the entry files and, transitively, every namespace they require,
+  found in the roots implied by the entry files, `source-paths`, then
+  `dep-roots` (source roots from deps.edn, see cclojure.deps/resolve-deps).
+  Returns {:units [{:ns str :file path :forms [...] :requires [str]
+  :lib {:name :key}|nil}] in load order (dependencies first), :entries [ns
+  str per entry file]}. :lib is the library a namespace came from."
+  [entry-files source-paths & [dep-roots]]
   (let [entries (for [f entry-files]
                   (let [file (io/file f)
                         {:keys [forms]} (load-file-forms file 'user)
@@ -164,9 +176,11 @@
                      :dir (.getParentFile (.getCanonicalFile file))}))
         _ (doseq [[ns es] (group-by :ns entries) :when (> (count es) 1)]
             (cerror (str "Namespace " ns " is in several entry files: " (str/join ", " (map :file es)))))
-        roots (distinct (keep identity (concat (map :root entries)
-                                               (map io/file source-paths)
-                                               (map :dir entries))))
+        roots (concat (map (fn [d] {:dir d})
+                           (distinct (keep identity (concat (map :root entries)
+                                                            (map io/file source-paths)
+                                                            (map :dir entries)))))
+                      dep-roots)
         units (atom {})
         order (atom [])]
     (letfn [(requires-of [forms]
@@ -175,42 +189,49 @@
                                    {:keys [lib]} (if (= 'ns (first f))
                                                    (:requires (a/parse-ns-form f))
                                                    (a/toplevel-requires f))
-                                   :when (not (library-ns? lib))]
+                                   :when (not (provided-ns? lib))]
                                (str lib)))))
-            (visit [ns file forms path]
+            (visit [ns file forms path lib]
               (let [reqs (requires-of forms)]
-                (swap! units assoc ns {:ns ns :file file :forms forms :requires reqs :state :loading})
+                (swap! units assoc ns {:ns ns :file file :forms forms :requires reqs :state :loading :lib lib})
                 (doseq [r reqs]
                   (case (get-in @units [r :state])
                     :loading (cerror (str "Cyclic load dependency: "
                                           (str/join " -> " (concat (drop-while #(not= % r) path) [ns r])))
                                      {:file file})
-                    :done nil
-                    (let [f (or (find-ns-file r roots)
-                                (cerror (str "Could not locate " (ns->path r) ".clj or " (ns->path r)
-                                             ".cljc on source path (required by " ns ")")
-                                        {:file file}))
-                          {rforms :forms rfile :file} (load-file-forms f (symbol r))
+                    (:done :skipped) nil
+                    (if-let [[f root] (find-ns-file r roots)]
+                      (let [{rforms :forms rfile :file} (load-file-forms f (symbol r))
                           declared (some-> (ns-form rforms) second str)]
-                      (when-not (= declared r)
-                        (cerror (str "Namespace " r " not declared in " rfile
-                                     (when declared (str " (it declares " declared ")")))
-                                {:file rfile}))
-                      (visit r rfile rforms (conj path ns)))))
+                        (when-not (= declared r)
+                          (cerror (str "Namespace " r " not declared in " rfile
+                                       (when declared (str " (it declares " declared ")")))
+                                  {:file rfile}))
+                        (visit r rfile rforms (conj path ns) (:lib root)))
+                      (if (optional-ns? r)
+                        (swap! units assoc r {:state :skipped})
+                        (cerror (str "Could not locate " (ns->path r) ".clj or " (ns->path r)
+                                     ".cljc on source path (required by " ns ")")
+                                {:file file})))))
                 (swap! units assoc-in [ns :state] :done)
                 (swap! order conj ns)))]
       (doseq [{:keys [ns file forms]} entries]
         (when-not (get @units ns)
-          (visit ns (str file) forms [])))
-      {:units (mapv #(dissoc (get @units %) :state) @order)
-       :entries (mapv :ns entries)})))
+          (visit ns (str file) forms [] nil)))
+      (let [loaded (set @order)]
+        {:units (mapv #(-> (get @units %)
+                           (dissoc :state)
+                           (update :requires (fn [rs] (filterv loaded rs))))
+                      @order)
+         :entries (mapv :ns entries)}))))
 
 (defn- check-c-names [nss]
   (doseq [[prefix group] (group-by a/ns-c-prefix nss)]
     (when (> (count group) 1)
       (cerror (str "Namespaces " (str/join " and " group) " map to the same C name " prefix)))
     ;; its header would shadow a runtime or library header
-    (when (or (= prefix "cclj") (str/starts-with? prefix "cclj_") (str/starts-with? prefix "clojure_"))
+    (when (or (= prefix "cclj") (str/starts-with? prefix "cclj_")
+              (contains? (set (map a/ns-c-prefix (keys a/lib-prefixes))) prefix))
       (cerror (str "Namespace name " (first group) " is reserved by the C runtime")))))
 
 (defn- analyze-units
@@ -250,29 +271,54 @@
                   analyzed units))))
 
 (defn- native-info
-  "C sources and flags the analyzed namespaces asked for with cclojure.c:
-  {:sources [paths] :cflags [...] :ldflags [...]}."
-  []
-  (let [infos (vals (:c-info @a/*state*))
-        all (fn [k] (vec (distinct (mapcat k infos))))]
-    {:sources (all :sources)
-     :cflags (into (vec (mapcat #(vector "-I" %) (all :include-dirs))) (all :cflags))
-     :ldflags (all :ldflags)}))
+  "C sources and flags namespaces `nss` (default: all analyzed ones) asked for
+  with cclojure.c: {:sources [paths] :cflags [...] :ldflags [...]}."
+  ([] (native-info (keys (:c-info @a/*state*))))
+  ([nss]
+   (let [infos (keep #(get (:c-info @a/*state*) %) nss)
+         all (fn [k] (vec (distinct (mapcat k infos))))]
+     {:sources (all :sources)
+      :cflags (into (vec (mapcat #(vector "-I" %) (all :include-dirs))) (all :cflags))
+      :ldflags (all :ldflags)})))
+
+(defn- lib-info
+  "What building needs to know about the namespaces that came from libraries
+  (deps.edn): {:modules {c-file-name lib-key} :native {lib-key {:sources
+  :cflags}}}. Their objects are cached per library; see build-c."
+  [units]
+  (let [lib-units (filter :lib units)]
+    {:modules (into {} (for [{:keys [ns lib]} lib-units]
+                         [(str (a/ns-c-prefix ns) ".c") (:key lib)]))
+     :native (into {} (for [[k us] (group-by (comp :key :lib) lib-units)]
+                        [k (select-keys (native-info (map :ns us)) [:sources :cflags])]))}))
+
+(defn- dep-roots
+  "Source roots from deps.edn: `deps-file`, or the working directory's
+  deps.edn unless `no-deps`."
+  [{:keys [deps-file aliases no-deps]}]
+  (when-not no-deps
+    (when-let [f (or deps-file (deps/default-deps-file))]
+      (deps/resolve-deps f aliases))))
 
 (defn compile-program
-  "Compiles a program: the entry file and the program namespaces it requires.
-  Returns {:entry c-file-name :files {file-name text}}: one .c per namespace,
-  plus a .h for each required (non-entry) namespace. Library functions are not
-  included: modules include the library headers and link against libcclj.a."
-  [entry-file {:keys [source-paths]}]
-  (let [units (:units (load-program [entry-file] source-paths))
+  "Compiles a program: the entry file and the namespaces it requires, from
+  `source-paths` and deps.edn (see dep-roots).
+  Returns {:entry c-file-name :files {file-name text} :native {...} :libs
+  {...}}: one .c per namespace, plus a .h for each required (non-entry)
+  namespace. Library functions are not included: modules include the
+  library headers and link against libcclj.a. :native holds every C source
+  and flag the program needs; :libs tells which modules and sources belong
+  to libraries (see lib-info)."
+  [entry-file {:keys [source-paths] :as opts}]
+  (let [units (:units (load-program [entry-file] source-paths (dep-roots opts)))
         entry-ns (:ns (last units))]
     (check-c-names (map :ns units))
     (binding [a/*state* (a/new-state)]
       (let [analyzed (analyze-units units)]
         {:entry (str (a/ns-c-prefix entry-ns) ".c")
          :files (emit-units analyzed units entry-ns)
-         :native (native-info)}))))
+         :native (native-info)
+         :libs (lib-info units)}))))
 
 (def lib-api-file "cclj_lib_api.c")
 
@@ -282,8 +328,8 @@
   Returns {:prefix :header text :exports [c names]
            :files {file-name text}}, :files holding the modules, the wrappers
   (cclj_lib_api.c) and the header (as include/<prefix>.h)."
-  [files {:keys [source-paths prefix]}]
-  (let [{:keys [units entries]} (load-program files source-paths)
+  [files {:keys [source-paths prefix] :as opts}]
+  (let [{:keys [units entries]} (load-program files source-paths (dep-roots opts))
         file-of (into {} (map (juxt :ns :file) units))]
     (check-c-names (map :ns units))
     (when-not (re-matches #"[A-Za-z_][A-Za-z0-9_]*" prefix)
@@ -310,6 +356,7 @@
                                              :header-include header-path})]
           {:prefix prefix
            :native (native-info)
+           :libs (lib-info units)
            :header h
            :exports (concat (sort reserved) (map :c-name sigs))
            :files (assoc (emit-units analyzed units nil)
@@ -396,8 +443,7 @@
   (let [key (sha1 (str cc " " (str/join " " cflags) "\n"
                        (str/join (map #(slurp (io/resource (str "cclojure/runtime/" %))) runtime-files))
                        (str/join (map #(slurp (io/resource %)) compiler-sources))))
-        cache (or (System/getenv "CCLJ_CACHE")
-                  (str (System/getProperty "user.home") "/.cache/cclojure"))
+        cache (deps/cache-root)
         dir (io/file cache key)
         lib (io/file dir "libcclj.a")]
     (when-not (.exists lib)
@@ -416,15 +462,58 @@
 
 (def default-cflags ["-O2" "-std=gnu11" "-w" "-fno-strict-aliasing"])
 
+(defn- file-base [path] (str/replace (.getName (io/file path)) #"\.[^.]*$" ""))
+
+(defn- cached-object
+  "Object file <name>-<hash>.o in `dir`, made by (compile! path) if missing."
+  [^java.io.File dir name hash compile!]
+  (let [o (io/file dir (str name "-" hash ".o"))]
+    (when-not (.isFile o)
+      (.mkdirs dir)
+      (let [tmp (io/file dir (str name "-" hash ".tmp" (System/nanoTime) ".o"))]
+        (compile! (str tmp))
+        (when-not (.renameTo tmp o) (io/delete-file tmp true))))
+    (str o)))
+
+(defn library-objects
+  "Compiles the modules of library namespaces among `c-paths` and the
+  libraries' own C sources (`libs` is compile-program's :libs) into objects
+  cached under <runtime dir>/libs/<library key>/, named by a hash of what
+  they are compiled from. A library is thus compiled once; a later build
+  reuses its objects as long as the library, the compiler and the flags are
+  the same. Returns {:objects [paths] :c-paths [the program's own modules]
+  :sources [the program's own C sources]}."
+  [c-paths sources libs {:keys [cc cflags rt]}]
+  (let [module-key (fn [p] (get (:modules libs) (.getName (io/file p))))
+        lib-dir (fn [k] (io/file rt "libs" k))
+        lib-sources (set (mapcat :sources (vals (:native libs))))
+        compile-with (fn [args src] (fn [o] (apply sh! (concat [cc "-c"] args [src "-o" o]))))]
+    {:objects (doall
+               (concat
+                (for [p c-paths :let [k (module-key p)] :when k]
+                  (let [args (concat cflags section-flags (get-in libs [:native k :cflags]) ["-I" rt])]
+                    (cached-object (lib-dir k) (file-base p) (sha1 (str (slurp p) "\n" (str/join " " args)))
+                                   (compile-with args p))))
+                (for [[k {lib-cflags :cflags srcs :sources}] (:native libs) src srcs]
+                  (let [args (concat cflags section-flags lib-cflags ["-I" rt])]
+                    (cached-object (lib-dir k) (file-base src)
+                                   (sha1 (str src "\n" (slurp src) "\n" (str/join " " args)))
+                                   (compile-with args src))))))
+     :c-paths (remove module-key c-paths)
+     :sources (remove lib-sources sources)}))
+
 (defn build-c
   "Compiles and links C files `c-paths` (one path or several) into executable
   `exe-path`. Headers of program namespaces must sit next to their .c files.
   `native` is compile-program's :native (C sources and flags from cclojure.c)."
-  [c-paths exe-path {:keys [cc cflags native] :or {cc "cc" cflags default-cflags} :as opts}]
+  [c-paths exe-path {:keys [cc cflags native libs] :or {cc "cc" cflags default-cflags} :as opts}]
   (let [opts (assoc opts :cc cc :cflags cflags)
         rt (runtime-lib opts)
-        c-paths (if (string? c-paths) [c-paths] c-paths)]
-    (apply sh! (concat [cc] cflags (:cflags native) ["-I" rt] c-paths (:sources native)
+        c-paths (if (string? c-paths) [c-paths] c-paths)
+        {:keys [objects c-paths sources]} (library-objects c-paths (:sources native) libs
+                                                           (assoc opts :rt rt))]
+    ;; link flags of libraries' namespaces are in :ldflags too
+    (apply sh! (concat [cc] cflags (:cflags native) ["-I" rt] c-paths sources objects
                        [(str rt "/libcclj.a")] (:ldflags native) ["-lm" "-lpthread"]
                        dead-strip-flags ["-o" exe-path]))
     exe-path))
@@ -461,10 +550,32 @@
 (defn- delete-tree [f]
   (doseq [x (reverse (file-seq (io/file f)))] (io/delete-file x true)))
 
+(defn- pkg-config
+  "Text of a pkg-config file for library `out-file` with header in the same
+  directory, so a host build can use `pkg-config --cflags --libs <prefix>`
+  (with PKG_CONFIG_PATH holding that directory)."
+  [prefix ^java.io.File out-file kind ldflags]
+  (let [name (.getName out-file)
+        link (if-let [[_ l] (re-matches #"lib(.+)\.(a|so|dylib)" name)]
+               (str "-L${libdir} -l" l)
+               (str "${libdir}/" name))]
+    (str "libdir=" (.getParent out-file) "\n"
+         "includedir=${libdir}\n\n"
+         "Name: " prefix "\n"
+         "Description: " prefix ", a C library compiled from Clojure by cclojure\n"
+         "Version: 0\n"
+         "Cflags: -I${includedir}\n"
+         "Libs: " (str/join " " (concat [link]
+                                        ;; the static library leaves these to its host
+                                        (when (= kind :static) (concat ldflags ["-lm" "-lpthread"]))
+                                        (when (and (= kind :shared) mac?) ["-Wl,-rpath,${libdir}"])))
+         "\n")))
+
 (defn build-lib
   "Compiles the namespaces of `files` into a static (.a) or shared (.so,
-  .dylib) library at `out`, and writes its header next to it
-  (<prefix>.h). Returns {:lib path :header path :exports [names]}."
+  .dylib) library at `out`, and writes its header (<prefix>.h) and a
+  pkg-config file (<prefix>.pc) next to it. Returns {:lib path :header path
+  :pc path :exports [names] :host-ldflags [...]}."
   [files out {:keys [cc cflags source-paths prefix keep-c]
               :or {cc "cc" cflags default-cflags} :as opts}]
   (let [kind (lib-kind out)
@@ -480,17 +591,23 @@
       (doseq [[name text] (:files lib)]
         (let [f (io/file tmp name)] (.mkdirs (.getParentFile f)) (spit f text)))
       (let [native (:native lib)
+            c-paths (for [name (sort (keys (:files lib))) :when (str/ends-with? name ".c")]
+                      (str (io/file tmp name)))
+            {cached :objects c-paths :c-paths sources :sources}
+            (library-objects c-paths (:sources native) (:libs lib)
+                             {:cc cc :cflags cflags :rt rt})
             objs (doall (concat
-                         (for [name (sort (keys (:files lib))) :when (str/ends-with? name ".c")]
-                           (let [o (str (subs name 0 (- (count name) 2)) ".o")]
+                         (for [p c-paths]
+                           (let [o (str (subs p 0 (- (count p) 2)) ".o")]
                              (apply sh! (concat [cc "-c"] cflags section-flags (:cflags native)
-                                                ["-I" rt name "-o" o] [:dir tmp]))
+                                                ["-I" rt p "-o" o] [:dir tmp]))
                              o))
-                         (for [[i src] (map-indexed vector (:sources native))]
+                         (for [[i src] (map-indexed vector sources)]
                            (let [o (str "native_" i ".o")]
                              (apply sh! (concat [cc "-c"] cflags section-flags (:cflags native)
                                                 ["-I" rt src "-o" o] [:dir tmp]))
-                             o))))
+                             o))
+                         cached))
             rt-lib (str rt "/libcclj.a")]
         (spit (io/file tmp "exports.txt") (str (str/join "\n" (map sym (:exports lib))) "\n"))
         (spit (io/file tmp "exports.map")
@@ -516,13 +633,15 @@
                                ["-Wl,-exported_symbols_list,exports.txt" "-Wl,-dead_strip"]
                                ["-Wl,--version-script=exports.map" "-Wl,--gc-sections"])
                              [:dir tmp])))
-        (let [header (io/file out-dir (str prefix ".h"))]
+        (let [header (io/file out-dir (str prefix ".h"))
+              pc (io/file out-dir (str prefix ".pc"))]
           (spit header (:header lib))
+          (spit pc (pkg-config prefix out-file kind (:ldflags native)))
           (when keep-c
             (let [src-dir (io/file out-dir (str prefix "_c"))]
               (delete-tree src-dir)
               (doseq [[name text] (:files lib)]
                 (let [f (io/file src-dir name)] (.mkdirs (.getParentFile f)) (spit f text)))))
-          {:lib (str out-file) :header (str header) :exports (:exports lib)
+          {:lib (str out-file) :header (str header) :pc (str pc) :exports (:exports lib)
            :host-ldflags (when (= kind :static) (:ldflags native))}))
       (finally (delete-tree tmp)))))

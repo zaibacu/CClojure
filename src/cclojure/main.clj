@@ -11,18 +11,22 @@
 
   Required namespaces are looked up like Clojure does (app.my-util in
   app/my_util.clj) under the source root implied by in.clj's ns form, the
-  directory of in.clj, and any --src DIR (also -I DIR)."
+  directory of in.clj, any --src DIR (also -I DIR), then the classpath of
+  deps.edn: the one in the working directory, or --deps FILE, with aliases
+  from -A:alias... (--no-deps ignores it). Libraries from deps.edn are
+  compiled once and cached."
   (:require [cclojure.compiler :as c]
             [clojure.java.io :as io]
             [clojure.string :as str])
   (:gen-class))
 
 (defn- usage []
-  (println "usage: cclj compile <file.clj> [-o out.c] [--src DIR]...")
-  (println "       cclj build   <file.clj> [-o program] [--src DIR]... [--cc CC] [--keep-c]")
-  (println "       cclj run     <file.clj> [--src DIR]... [args...]")
-  (println "       cclj lib     <file.clj>... [-o libname.a|.so|.dylib] [--prefix name] [--src DIR]... [--cc CC] [--keep-c]")
-  (println "       cclj runtime <dir>"))
+  (println "usage: cclj compile <file.clj> [-o out.c] [source options]")
+  (println "       cclj build   <file.clj> [-o program] [--cc CC] [--keep-c] [source options]")
+  (println "       cclj run     <file.clj> [source options] [args...]")
+  (println "       cclj lib     <file.clj>... [-o libname.a|.so|.dylib] [--prefix name] [--cc CC] [--keep-c] [source options]")
+  (println "       cclj runtime <dir>")
+  (println "source options: --src DIR (also -I DIR), --deps deps.edn, -A:alias..., --no-deps"))
 
 (defn- parse-opts [args]
   (loop [args args opts {:positional []}]
@@ -33,7 +37,12 @@
         "--keep-c" (recur more (assoc opts :keep-c true))
         "--prefix" (recur (rest more) (assoc opts :prefix (first more)))
         ("--src" "-I") (recur (rest more) (update opts :source-paths (fnil conj []) (first more)))
-        (recur more (update opts :positional conj a)))
+        "--deps" (recur (rest more) (assoc opts :deps-file (first more)))
+        "--no-deps" (recur more (assoc opts :no-deps true))
+        (if (and (str/starts-with? a "-A:") (> (count a) 3))
+          (recur more (update opts :aliases (fnil into [])
+                              (map keyword (remove empty? (str/split (subs a 3) #":")))))
+          (recur more (update opts :positional conj a))))
       opts)))
 
 (defn- base-name [path]
@@ -57,7 +66,7 @@
   required namespaces next to it. Returns {:c-paths [...] :native {...}}."
   [file c-path opts]
   (let [program (c/compile-program file opts)]
-    {:c-paths (c/write-program program c-path) :native (:native program)}))
+    (assoc (select-keys program [:native :libs]) :c-paths (c/write-program program c-path))))
 
 (defn- note-native
   "After `compile`, tells what else building the C needs (from cclojure.c)."
@@ -69,9 +78,10 @@
 
 (defn -main [& argv]
   (let [[cmd & args] argv
-        {:keys [positional out cc keep-c source-paths prefix]} (parse-opts args)
+        {:keys [positional out cc keep-c prefix] :as opts} (parse-opts args)
         file (first positional)
-        copts {:source-paths source-paths}
+        copts (select-keys opts [:source-paths :deps-file :aliases :no-deps])
+        build-opts (fn [program] (cond-> (select-keys program [:native :libs]) cc (assoc :cc cc)))
         status
         (try
           (case cmd
@@ -83,32 +93,32 @@
             (let [exe (or out (base-name file))
                   program (c/compile-program file copts)]
               (if keep-c
-                (c/build-c (c/write-program program (str exe ".c")) exe
-                           (cond-> {:native (:native program)} cc (assoc :cc cc)))
+                (c/build-c (c/write-program program (str exe ".c")) exe (build-opts program))
                 (let [dir (java.nio.file.Files/createTempDirectory "cclj" (make-array java.nio.file.attribute.FileAttribute 0))]
                   (try
                     (c/build-c (c/write-program program (str dir "/" (base-name file) ".c"))
-                               exe (cond-> {:native (:native program)} cc (assoc :cc cc)))
+                               exe (build-opts program))
                     (finally
                       (doseq [f (reverse (file-seq (.toFile dir)))] (io/delete-file f true))))))
               0)
             "run"
             (let [dir (java.nio.file.Files/createTempDirectory "cclj" (make-array java.nio.file.attribute.FileAttribute 0))
                   exe (str dir "/" (base-name file))]
-              (let [{:keys [c-paths native]} (compile-to file (str exe ".c") copts)]
-                (c/build-c c-paths exe (cond-> {:native native} cc (assoc :cc cc))))
+              (let [{:keys [c-paths] :as program} (compile-to file (str exe ".c") copts)]
+                (c/build-c c-paths exe (build-opts program)))
               (let [pb (doto (ProcessBuilder. ^java.util.List (into [exe] (rest positional)))
                          (.inheritIO))]
                 (.waitFor (.start pb))))
             "lib"
             (let [out (or out (str "lib" (c/default-prefix (base-name file)) ".a"))
-                  {:keys [lib header host-ldflags]} (c/build-lib positional out
-                                                    (cond-> {:source-paths source-paths :keep-c keep-c}
-                                                      cc (assoc :cc cc)
-                                                      prefix (assoc :prefix prefix)))]
-              (println "wrote" lib "and" header)
+                  {:keys [lib header pc host-ldflags]} (c/build-lib positional out
+                                                       (cond-> (assoc copts :keep-c keep-c)
+                                                         cc (assoc :cc cc)
+                                                         prefix (assoc :prefix prefix)))]
+              (println (str "wrote " lib ", " header " and " pc))
               (when (seq host-ldflags)
-                (println "note: programs linking" lib "also need:" (str/join " " host-ldflags)))
+                (println "note: programs linking" lib "also need:" (str/join " " host-ldflags)
+                         "(pkg-config --libs gives them too)"))
               0)
             "runtime"
             (do (c/write-runtime file) 0)

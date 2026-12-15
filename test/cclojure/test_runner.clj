@@ -3,7 +3,8 @@
   compares its stdout with test/expected/<name>.out, which holds the output
   of the same program on the JVM (see test/jvm-run.clj). A program is a
   .clj file, or a directory holding a multi-namespace program: a source
-  root whose entry namespace is in a file named main.clj.
+  root whose entry namespace is in a file named main.clj. A directory with
+  a deps.edn is a project: its libraries come from that deps.edn.
 
   Each directory in test/libs is a C library: its src/<name>/*.clj files are
   compiled with `cclj lib` into lib<name>.a and a shared library, host.c is
@@ -25,11 +26,16 @@
 
 (defn- base [f] (str/replace (.getName f) #"\.clj$" ""))
 
+(defn- deps-file [f]
+  (let [d (io/file f "deps.edn")] (when (.isFile d) d)))
+
 (defn- entry
-  "The file to compile: the program itself, or a directory's main.clj."
+  "The file to compile: the program itself, or a directory's main.clj (in a
+  project, under its src/)."
   [f]
   (if (.isDirectory f)
-    (or (first (filter #(= "main.clj" (.getName %)) (file-seq f)))
+    (or (first (filter #(= "main.clj" (.getName %))
+                       (file-seq (if (deps-file f) (io/file f "src") f))))
         (throw (ex-info (str "No main.clj in " f) {})))
     f))
 
@@ -47,9 +53,10 @@
         exe (str tmp "/" name)
         t0 (System/nanoTime)]
     (try
-      (let [program (c/compile-program (str (entry f)) {})]
+      (let [program (c/compile-program (str (entry f))
+                                       (if-let [d (deps-file f)] {:deps-file d} {:no-deps true}))]
         (c/build-c (c/write-program program (str tmp "/" name "_c/" name ".c"))
-                   exe {:native (:native program)}))
+                   exe (select-keys program [:native :libs])))
       (let [{:keys [exit out err]} (sh/sh exe)
             ms (quot (- (System/nanoTime) t0) 1000000)]
         (cond
@@ -84,6 +91,16 @@
        (filter (fn [f] (or (empty? filters) (some #(str/includes? (.getName f) %) filters))))
        (sort-by #(.getName %))))
 
+(defn- pc-flags
+  "Cflags and Libs of pkg-config file `pc`, as pkg-config --cflags --libs
+  would print them (variables expanded)."
+  [pc]
+  (let [lines (str/split-lines (slurp pc))
+        vars (into {} (keep #(when-let [[_ k v] (re-matches #"(\w+)=(.*)" %)] [k v]) lines))
+        expand (fn expand [s] (str/replace s #"\$\{(\w+)\}" (fn [[_ k]] (expand (vars k)))))
+        field (fn [k] (some #(when (str/starts-with? % (str k ": ")) (subs % (+ 2 (count k)))) lines))]
+    (remove str/blank? (str/split (expand (str (field "Cflags") " " (field "Libs"))) #"\s+"))))
+
 (defn- run-lib-test
   "Builds library dir `d` as `kind` (:static or :shared), links host.c, runs it."
   [d kind tmp]
@@ -96,12 +113,12 @@
                      (map str) sort)
         t0 (System/nanoTime)]
     (try
-      (c/build-lib sources (str lib-file) {})
-      (let [{:keys [exit err]} (apply sh/sh (concat ["cc" "-I" (str out-dir) (str d "/host.c")]
-                                                    (if (= kind :static)
-                                                      [(str lib-file) "-lm" "-lpthread"]
-                                                      ["-L" (str out-dir) (str "-l" name) "-lpthread"
-                                                       (str "-Wl,-rpath," out-dir)])
+      ;; the host is built with the flags of the library's pkg-config file
+      (let [{:keys [pc]} (c/build-lib sources (str lib-file) {:no-deps true})
+            {:keys [exit err]} (apply sh/sh (concat ["cc" (str d "/host.c")] (pc-flags pc)
+                                                    (when (= kind :shared) ["-lpthread"])
+                                                    (when (and (= kind :shared) (not mac?))
+                                                      [(str "-Wl,-rpath," out-dir)])
                                                     ["-o" host]))]
         (when-not (zero? exit) (throw (ex-info (str "host build failed\n" err) {}))))
       (let [{:keys [exit out err]} (sh/sh host)
