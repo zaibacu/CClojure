@@ -166,14 +166,16 @@ V rt_remove_shutdown_hook(V h) {
   return BOOL(found);
 }
 
-static void run_shutdown_hooks(void) {
+/* false when another thread is already exiting */
+static bool run_shutdown_hooks(void) {
   pthread_mutex_lock(&hooks_lock);
   bool again = shutting_down;
   shutting_down = true;
   V hooks = shutdown_hooks;
   shutdown_hooks = NIL;
   pthread_mutex_unlock(&hooks_lock);
-  if (again || hooks == NIL || !rt_self) return;
+  if (again) return false;
+  if (hooks == NIL || !rt_self) return true;
   V threads = NIL;
   for (V s = rt_seq(hooks); s; s = rt_next(s)) {
     V t = rt_thread_new(rt_deref(rt_first(s)));
@@ -182,10 +184,17 @@ static void run_shutdown_hooks(void) {
     threads = rt_cons(t, threads);
   }
   for (V s = threads; s; s = rt_next(s)) rt_thread_join1(rt_first(s));
+  return true;
 }
 
+/* As the JVM's: the first exit's status is the process's; one called while
+   it runs (the main program ending while a signal's exit runs the hooks)
+   waits for the process to end. */
 void rt_exit(int code) {
-  run_shutdown_hooks();
+  if (!run_shutdown_hooks()) {
+    if (rt_self) rt_blocking_enter();
+    for (;;) pause();
+  }
   rt_flush_all();
   exit(code);
 }

@@ -104,7 +104,27 @@
 
 (defn sequence
   ([coll] (or (seq coll) (list)))
-  ([xform coll] (or (seq (into [] xform coll)) (list))))
+  ([xform coll]
+   ;; what the steps pass on, whatever the completion returns (halt-when's)
+   (let [acc (volatile! [])
+         rf (xform (fn ([] nil) ([r] r) ([r x] (vswap! acc conj x) r)))]
+     (rf (reduce rf nil coll))
+     (or (seq @acc) (list)))))
+
+(defn halt-when
+  ([pred] (halt-when pred nil))
+  ([pred retf]
+   (fn [rf]
+     (fn
+       ([] (rf))
+       ([result]
+        (if (and (map? result) (contains? result ::halt))
+          (::halt result)
+          (rf result)))
+       ([result input]
+        (if (pred input)
+          (reduced {::halt (if retf (retf (rf result) input) input)})
+          (rf result input)))))))
 
 (defn cat [rf]
   (fn
@@ -210,7 +230,17 @@
                      (cons (f i (first s)) (step (inc i) (rest s)))))))]
      (step 0 coll))))
 
-(defn keep-indexed [f coll]
+(defn keep-indexed
+  ([f]
+   (fn [rf]
+     (let [iv (volatile! -1)]
+       (fn
+         ([] (rf))
+         ([result] (rf result))
+         ([result input]
+          (let [v (f (vreset! iv (inc @iv)) input)]
+            (if (nil? v) result (rf result v))))))))
+  ([f coll]
   (let [step (fn step [i s]
                (lazy-seq
                 (loop [i i s (seq s)]
@@ -219,7 +249,7 @@
                       (if (nil? v)
                         (recur (inc i) (next s))
                         (cons v (step (inc i) (rest s)))))))))]
-    (step 0 coll)))
+    (step 0 coll))))
 
 (defn- lazy-cat-seqs [colls]
   (lazy-seq
@@ -335,11 +365,21 @@
       (recur (next s) (next lead))
       s)))
 
-(defn take-nth [n coll]
-  (lazy-seq
-   (let [s (seq coll)]
-     (when s
-       (cons (first s) (take-nth n (drop n s)))))))
+(defn take-nth
+  ([n]
+   (fn [rf]
+     (let [iv (volatile! -1)]
+       (fn
+         ([] (rf))
+         ([result] (rf result))
+         ([result input]
+          (let [i (vreset! iv (inc @iv))]
+            (if (zero? (rem i n)) (rf result input) result)))))))
+  ([n coll]
+   (lazy-seq
+    (let [s (seq coll)]
+      (when s
+        (cons (first s) (take-nth n (drop n s))))))))
 
 (defn split-at [n coll] [(take n coll) (drop n coll)])
 (defn split-with [pred coll] [(take-while pred coll) (drop-while pred coll)])
@@ -397,8 +437,28 @@
       (when (every? identity ss)
         (concat (map first ss) (apply interleave (map rest ss))))))))
 
-(defn interpose [sep coll]
-  (drop 1 (interleave (repeat sep) coll)))
+(defn interpose
+  ([sep]
+   (fn [rf]
+     (let [started (volatile! false)]
+       (fn
+         ([] (rf))
+         ([result] (rf result))
+         ([result input]
+          (if @started
+            (let [sepr (rf result sep)]
+              (if (reduced? sepr) sepr (rf sepr input)))
+            (do (vreset! started true) (rf result input))))))))
+  ([sep coll]
+   (drop 1 (interleave (repeat sep) coll))))
+
+(defn replace
+  ([smap] (map #(if-let [e (find smap %)] (val e) %)))
+  ([smap coll]
+   (if (vector? coll)
+     (reduce (fn [v i] (if-let [e (find smap (nth v i))] (assoc v i (val e)) v))
+             coll (range (count coll)))
+     (map #(if-let [e (find smap %)] (val e) %) coll))))
 
 (defn partition
   ([n coll] (partition n n coll))
@@ -419,6 +479,20 @@
             (list (take n (concat p pad))))))))))
 
 (defn partition-all
+  ([n]
+   (fn [rf]
+     (let [buf (volatile! [])]
+       (fn
+         ([] (rf))
+         ([result]
+          (let [b @buf
+                result (if (empty? b) result (do (vreset! buf []) (unreduced (rf result b))))]
+            (rf result)))
+         ([result input]
+          (let [b (vswap! buf conj input)]
+            (if (= n (count b))
+              (do (vreset! buf []) (rf result b))
+              result)))))))
   ([n coll] (partition-all n n coll))
   ([n step coll]
    (lazy-seq
@@ -427,14 +501,32 @@
         (let [seg (doall (take n s))]
           (cons seg (partition-all n step (nthrest s step)))))))))
 
-(defn partition-by [f coll]
-  (lazy-seq
-   (let [s (seq coll)]
-     (when s
-       (let [fst (first s)
-             fv (f fst)
-             run (cons fst (take-while (fn [x] (= fv (f x))) (next s)))]
-         (cons run (partition-by f (lazy-seq (drop (count run) s)))))))))
+(defn partition-by
+  ([f]
+   (fn [rf]
+     (let [buf (volatile! []) pv (volatile! ::none)]
+       (fn
+         ([] (rf))
+         ([result]
+          (let [b @buf
+                result (if (empty? b) result (do (vreset! buf []) (unreduced (rf result b))))]
+            (rf result)))
+         ([result input]
+          (let [pval @pv val (f input)]
+            (vreset! pv val)
+            (if (or (identical? pval ::none) (= val pval))
+              (do (vswap! buf conj input) result)
+              (let [b @buf]
+                (vreset! buf [input])
+                (rf result b)))))))))
+  ([f coll]
+   (lazy-seq
+    (let [s (seq coll)]
+      (when s
+        (let [fst (first s)
+              fv (f fst)
+              run (cons fst (take-while (fn [x] (= fv (f x))) (next s)))]
+          (cons run (partition-by f (lazy-seq (drop (count run) s))))))))))
 
 (defn distinct
   ([]
@@ -1773,3 +1865,9 @@
 (defn qualified-symbol? [x] (boolean (and (symbol? x) (namespace x) true)))
 (defn simple-keyword? [x] (and (keyword? x) (nil? (namespace x))))
 (defn qualified-keyword? [x] (boolean (and (keyword? x) (namespace x) true)))
+
+(defn eduction
+  "The items of coll through the transducers, as a sequence (Clojure's is a
+  reducible that runs them again each time)."
+  [& xforms]
+  (sequence (apply comp (drop-last 1 xforms)) (last xforms)))

@@ -705,9 +705,11 @@ static V emit_args(int n, V *a, bool r, bool nl) {
   free(b.data);
   return NIL;
 }
-V rt_println_n(int n, V *a) { return emit_args(n, a, false, true); }
+/* println and prn flush, as Clojure's do (*flush-on-newline* is true), so
+   what was printed is there even if the process is killed */
+V rt_println_n(int n, V *a) { emit_args(n, a, false, true); return rt_flush(); }
 V rt_print_n(int n, V *a) { return emit_args(n, a, false, false); }
-V rt_prn_n(int n, V *a) { return emit_args(n, a, print_readably(), true); }
+V rt_prn_n(int n, V *a) { emit_args(n, a, print_readably(), true); return rt_flush(); }
 V rt_pr_n(int n, V *a) { return emit_args(n, a, print_readably(), false); }
 V rt_newline(void) { out_write("\n", 1); return NIL; }
 V rt_flush(void) {
