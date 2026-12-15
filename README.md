@@ -777,6 +777,8 @@ Behavioural differences from the JVM:
   the two halves of a surrogate pair.
 - A namespace is its name, a symbol: `*ns*` is the one the code is in, and
   `ns-name` and `the-ns` return the symbol.
+- `eduction` gives a sequence, computed once, not a reducible that runs
+  its transducers again each time it is reduced.
 - `#'x` is a var: `var?`, `deref`/`var-get` (this thread's binding of a
   dynamic one), calling it, `=` and printing (`#'ns/x`) work as on the JVM.
   It is made where `#'x` is written, so `identical?` on two of them is
