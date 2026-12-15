@@ -385,6 +385,9 @@
    'volatile! {:arities {1 "rt_volatile"}}
    'vreset! {:arities {2 "rt_vreset"}}
    'atom? {:arities {1 "rt_atom_p"}}
+   'volatile? {:arities {1 "rt_volatile_p"}}
+   'var? {:arities {1 "rt_var_p"}}
+   'var-get {:arities {1 "rt_deref"}}
 
    ;; records, types and protocols (proto.c)
    'make-type* {:arities {3 "rt_make_type"}}
@@ -479,6 +482,8 @@
    'ex-cause {:arities {1 "rt_ex_cause"}}
    'exception-instance?* {:arities {2 "rt_exc_instance_p"}}
    'make-exception* {:arities {3 "rt_make_exception3"}}
+   'exception-fields* {:arities {1 "rt_exc_fields"}}
+   'set-exception-fields!* {:arities {2 "rt_set_exc_fields"}}
    'exception-class* {:arities {1 "rt_exc_class"}}
 
    ;; strings, symbols, keywords

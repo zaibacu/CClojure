@@ -44,6 +44,7 @@ enum {
   T_MATCHER,   /* java.util.regex.Matcher (str.c) */
   T_HOBJ,      /* a host object: a class name and a payload (core.c) */
   T_UUID,      /* java.util.UUID (core.c) */
+  T_VAR,       /* #'ns/name: a global's cell (core.c) */
   T_TYPE,      /* a defrecord / deftype / reify type (proto.c) */
   T_INSTANCE,  /* an instance of one */
   T_PROTOCOL,
@@ -112,12 +113,13 @@ typedef struct { Obj h; V map; } Set;
 typedef V (*FnCode)(V self, int argc, V *argv);
 typedef struct { Obj h; FnCode code; const char *name; int64_t nfree; V free[]; } Fn;
 typedef struct { Obj h; V val; V validator; } Atom;
-typedef struct { Obj h; V msg; V data; V cause; const char *cls; } Exc;
+typedef struct { Obj h; V msg; V data; V cause; const char *cls; V fields; } Exc;  /* fields: a host's own (SQLState…) */
 /* A host object stands for a JVM object a library models in Clojure: it is
  * = to another of its class with an = payload, hashes and compares by the
  * payload, and str / pr call the functions registered for its class. */
 typedef struct { Obj h; V cls; V payload; } HObj;
 typedef struct { Obj h; int64_t msb, lsb; } Uuid;
+typedef struct { Obj h; V *cell; V sym; } Var;   /* aux: dynamic */
 V rt_uuid_new(int64_t msb, int64_t lsb);
 V rt_uuid(V msb, V lsb);
 V rt_uuid_msb(V u);
@@ -353,6 +355,13 @@ static inline void rt_push_handler(rt_handler *h) {
 static inline void rt_pop_handler(rt_handler *h) { rt_handlers = h->prev; }
 void rt_throw(V e) __attribute__((noreturn));
 void rt_error(const char *cls, const char *fmt, ...) __attribute__((noreturn));
+void rt_register_vars(const char *ns, int n, const char *const *names, V *const *cells);
+V rt_resolve_var(V sym);
+V rt_exc_fields(V e);
+V rt_set_exc_fields(V e, V fields);
+V rt_var_new(V *cell, V sym, int dynamic);
+V rt_var_get(V v);
+V rt_var_p(V v);                 /* requiring-resolve of a run-time symbol */
 #define ARITY_ATLEAST(n, k, name) \
   if ((n) < (k)) rt_error("clojure.lang.ArityException", "Wrong number of args (%d) passed to: clojure.core/" name, n)
 V rt_ex_info(V msg, V data);
@@ -551,6 +560,8 @@ V rt_base64_decode(V s, V url);
 V rt_str_region_matches(V s, V i, V other, V j, V n);
 V rt_chars_str(V chars, V off, V len);
 V rt_identity_hash(V x);
+/* the identity hash, as #object[C 0x... ] and C@... show it */
+static inline unsigned rt_ident32(V x) { return x ? (unsigned)(((uint64_t)(uintptr_t)x * 0x9E3779B97F4A7C15u) >> 33) : 0; }
 V rt_floor_div(V a, V b);
 V rt_parse_long(V s);
 V rt_parse_double(V s);
@@ -609,6 +620,7 @@ V rt_indexed_p(V v);
 V rt_class_p(V v);
 V rt_seqable_p(V v);
 V rt_atom_p(V v);
+V rt_volatile_p(V v);
 V rt_type_of(V v);
 
 /* ------------------------------------------------------------------ */
@@ -986,7 +998,7 @@ void rt_wait_for_threads(void);      /* non-daemon threads, at program exit */
 char *rt_describe_exception(V e);    /* malloc'd "class: message" */
 V rt_deref_future(V f);
 bool rt_future_realized(V f);
-void rt_print_future(Buf *b, V v);
+void rt_print_future(Buf *b, V v, bool readably);
 
 /* ------------------------------------------------------------------ */
 /* Records, deftype, reify and protocols (proto.c)                     */

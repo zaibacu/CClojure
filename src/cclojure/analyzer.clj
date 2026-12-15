@@ -29,10 +29,13 @@
   (atom {:core-globals {} :ns-globals {} :ns-macros {} :user-nss #{} :next-global 0
          :aliases {} :refers {} :refer-all #{} :ns 'user :mode :core :counter 0}))
 
+(def ^:dynamic *toplevel-file* "file of the top-level form, when not the namespace's own (load)" nil)
+
 (defn error [msg & [data]]
-  (throw (ex-info msg (merge {:cclojure/error true
-                              :form *form*
-                              :line (or (:line (meta *form*)) *toplevel-line*)}
+  (throw (ex-info msg (merge (cond-> {:cclojure/error true
+                                      :form *form*
+                                      :line (or (:line (meta *form*)) *toplevel-line*)}
+                               *toplevel-file* (assoc :file *toplevel-file*))
                              data))))
 
 ;; ----------------------------------------------------------------- names
@@ -880,12 +883,13 @@
 (def special-forms
   '#{. def if do let* loop* recur fn* letfn* quote throw try var new set! ns in-ns
      require use import refer-clojure defmacro exception-instance? monitor-enter monitor-exit
+     requiring-resolve clojure.core/requiring-resolve
      clojure.core/set-root!* clojure.core/var-key* clojure.core/var-root* clojure.core/exception-instance?
      java-class* clojure.core/java-class* clojure.core/qualified-sym* clojure.core/instance-check* clojure.core/class-key*})
 
 ;; these a local can shadow, as they are functions or macros on the JVM
 (def ^:private shadowable-forms
-  '#{ns in-ns require use import refer-clojure defmacro exception-instance?})
+  '#{ns in-ns require use import refer-clojure defmacro exception-instance? requiring-resolve})
 
 (defn- declare-java-class!
   "(java-class* java.time.LocalDate
@@ -1079,6 +1083,34 @@
                               ;; the prelude's own types: clojure.lang.PersistentTreeMap
                               (= ns "clojure.lang") (conj (symbol "clojure.core" nm))))))))))
 
+;; requiring-resolve: the program is compiled whole, so the namespace a quoted
+;; symbol names is in it (cclojure.compiler/load-program adds it, after the
+;; namespaces that need it rather than before, which is how it breaks load
+;; cycles). Here, it is loaded when the call runs: its init, then the global.
+;; Any other symbol is looked up at run time among the public globals of the
+;; program's namespaces that are loaded.
+
+(defn late-ref
+  "ns/sym of a (requiring-resolve 'ns/sym), or nil."
+  [form]
+  (when (and (seq? form) ('#{requiring-resolve clojure.core/requiring-resolve} (first form))
+             (= 2 (count form)))
+    (let [a (second form)]
+      (when (and (seq? a) (= 'quote (first a)) (symbol? (second a)) (namespace (second a)))
+        (second a)))))
+
+(defn- analyze-requiring-resolve [form env]
+  (when-not (= 2 (count form))
+    (error (str "Wrong number of args (" (dec (count form)) ") passed to: clojure.core/requiring-resolve")))
+  (if-let [sym (late-ref form)]
+    (let [ns (normalize-ns (namespace sym))
+          nm (symbol (name sym))]
+      (swap! *state* update :late-refs (fnil conj #{}) [ns nm])
+      {:op :late-global :ns ns :sym nm})
+    (do (swap! *state* assoc :dynamic-resolve true)
+        (prim-call 'requiring-resolve* {:arities {1 "rt_resolve_var"}}
+                   [(analyze (second form) (non-tail env))]))))
+
 (defn- var-key
   "The symbol naming dynamic var `sym`: the key of its thread bindings."
   [node]
@@ -1137,7 +1169,9 @@
         def (analyze-def form env)
         throw {:op :throw :expr (analyze (second form) (non-tail env))}
         try (analyze-try form env)
-        var (binding [*private-ok* true] (resolve-symbol (second form) env))
+        var (let [node (binding [*private-ok* true] (resolve-symbol (second form) env))]
+              ;; a global's var is an object: its cell, deref'd when used
+              (if (= :global (:op node)) (assoc node :op :var) node))
         new (analyze-new form env)
         . (analyze-dot form env)
         set! (analyze-set! form env)
@@ -1181,14 +1215,16 @@
         clojure.core/var-root* (let [node (binding [*private-ok* true] (resolve-symbol (second form) env))]
                                  (if (= :global (:op node)) (assoc node :dynamic false) node))
         defmacro (define-macro! form)
+        (requiring-resolve clojure.core/requiring-resolve) (analyze-requiring-resolve form env)
         (exception-instance? clojure.core/exception-instance?)
         {:op :prim-call :c (str "BOOL(rt_exc_is(%1, \"" (nth form 2) "\"))")
          :args [(analyze (second form) (non-tail env))]})
 
-      ;; @#'x: a var stands for its value here, so there is nothing to deref
+      ;; @#'x: the global itself, its var never made
       (and ('#{deref clojure.core/deref} op) (not (get-in env [:locals op])) (= 2 (count form))
            (seq? (second form)) (= 'var (first (second form))))
-      (analyze (second form) env)
+      (let [node (analyze (second form) env)]
+        (if (= :var (:op node)) (assoc node :op :global) node))
 
       (c-form-name op env)
       (analyze-c-form (c-form-name op env) form env)
@@ -1321,7 +1357,8 @@
   "Analyzes one top-level form; returns a seq of
   {:node ast :defines id-or-nil :refs #{ids} :mode kw}."
   [form]
-  (binding [*toplevel-line* (or (:line (meta form)) *toplevel-line*)]
+  (binding [*toplevel-line* (or (:line (meta form)) *toplevel-line*)
+            *toplevel-file* (or (:file (meta form)) *toplevel-file*)]
     (analyze-toplevel* form)))
 
 (defn- analyze-toplevel* [form]

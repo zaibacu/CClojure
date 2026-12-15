@@ -190,6 +190,7 @@ V rt_keyword1(V a) { return make_named(a, NIL, true); }
 V rt_keyword2(V a, V b) { return make_named(a, b, true); }
 V rt_symbol1(V a) { return make_named(a, NIL, false); }
 V rt_symbol2(V a, V b) { return make_named(a, b, false); }
+static void print_named(Buf *b, V v);
 V rt_name(V a) {
   int t = rt_type(a);
   if (t == T_STRING) return a;
@@ -343,6 +344,7 @@ static void to_string(Buf *b, V v) {
   case T_REGEX: { Str *src = (Str *)((Regex *)v)->src; buf_put(b, src->data, (size_t)src->len); return; }
   case T_FUTURE: if (rt_thread_text(b, v)) return; rt_print_to(b, v, true); return;
   case T_UUID: { char t[37]; rt_uuid_text(v, t); buf_puts(b, t); return; }
+  case T_VAR: buf_puts(b, "#'"); print_named(b, ((Var *)v)->sym); return;
   case T_INSTANCE: rt_str_instance(b, v); return;
   case T_TYPE: buf_puts(b, ((TypeObj *)v)->cname); return;
   case T_EXC: rt_exc_text(b, v); return;
@@ -503,6 +505,7 @@ void rt_print_plain(Buf *b, V v, bool r) {
   case T_EMPTY: case T_CONS: case T_LAZY: case T_VSEQ: case T_RSEQ: print_seq(b, v, r, "(", ")"); return;
   case T_VECTOR: print_seq(b, v, r, "[", "]"); return;
   case T_UUID: { char t[37]; rt_uuid_text(v, t); buf_puts(b, "#uuid \""); buf_puts(b, t); buf_puts(b, "\""); return; }
+  case T_VAR: buf_puts(b, "#'"); print_named(b, ((Var *)v)->sym); return;
   case T_INSTANCE: rt_print_instance(b, v, r); return;
   case T_TYPE: buf_puts(b, ((TypeObj *)v)->cname); return;
   case T_PROTOCOL: {
@@ -519,49 +522,51 @@ void rt_print_plain(Buf *b, V v, bool r) {
     char q[60];
     buf_puts(b, "#object[");
     buf_puts(b, rt_cstr(((HObj *)v)->cls));
-    snprintf(q, sizeof q, " %p ", (void *)v); buf_puts(b, q);
-    rt_print_plain(b, rt_str_n(1, &v), true);
+    snprintf(q, sizeof q, " 0x%x ", rt_ident32(v)); buf_puts(b, q);
+    rt_print_plain(b, rt_str_n(1, &v), r);
     buf_puts(b, "]");
     return;
   }
   case T_FILE: {
     buf_puts(b, "#object[java.io.File ");
-    char q[40]; snprintf(q, sizeof q, "%p ", (void *)v); buf_puts(b, q);
-    rt_print_plain(b, ((File *)v)->path, true);
+    char q[40]; snprintf(q, sizeof q, "0x%x ", rt_ident32(v)); buf_puts(b, q);
+    rt_print_plain(b, ((File *)v)->path, r);
     buf_puts(b, "]");
     return;
   }
   case T_MATCHER: {
     Matcher *m = (Matcher *)v;
     char q[80];
-    snprintf(q, sizeof q, "#object[java.util.regex.Matcher %p \"java.util.regex.Matcher[pattern=", (void *)v);
+    snprintf(q, sizeof q, "#object[java.util.regex.Matcher 0x%x %sjava.util.regex.Matcher[pattern=", rt_ident32(v), r ? "\"" : "");
     buf_puts(b, q);
     Str *p = (Str *)((Regex *)m->re)->src;
     buf_put(b, p->data, (size_t)p->len);
     snprintf(q, sizeof q, " region=%lld,%lld lastmatch=", (long long)rt_to_i64(rt_matcher_region_start(v)), (long long)rt_to_i64(rt_matcher_region_end(v)));
     buf_puts(b, q);
     if (m->first >= 0) buf_put(b, ((Str *)m->str)->data + m->first, (size_t)(m->last - m->first));
-    buf_puts(b, "]\"]");
+    buf_puts(b, r ? "]\"]" : "]]");
     return;
   }
   case T_STREAM: {
     char q[200];
     const char *c = ((Stream *)v)->cls;
-    snprintf(q, sizeof q, "#object[%s %p \"%s@%x\"]", c, (void *)v, c, (unsigned)rt_hash32(v));
+    const char *qt = r ? "\"" : "";
+    snprintf(q, sizeof q, "#object[%s 0x%x %s%s@%x%s]", c, rt_ident32(v), qt, c, rt_ident32(v), qt);
     buf_puts(b, q);
     return;
   }
   case T_ARRAY: case T_PARR: {
     char q[128];
     const char *sig = rt_type(v) == T_ARRAY ? "[Ljava.lang.Object;" : rt_parr_sig(v);
-    snprintf(q, sizeof q, "#object[\"%s\" %p \"%s@%x\"]", sig, (void *)v, sig, (unsigned)rt_hash32(v));
+    const char *qt = r ? "\"" : "";
+    snprintf(q, sizeof q, "#object[%s%s%s 0x%x %s%s@%x%s]", qt, sig, qt, rt_ident32(v), qt, sig, rt_ident32(v), qt);
     buf_puts(b, q);
     return;
   }
   case T_SBUF: {
     SBuf *sb = (SBuf *)v;
     if (!r) { buf_put(b, sb->data, (size_t)sb->len); return; }
-    snprintf(tmp, sizeof tmp, "#object[java.lang.StringBuilder %p ", (void *)v);
+    snprintf(tmp, sizeof tmp, "#object[java.lang.StringBuilder 0x%x ", rt_ident32(v));
     buf_puts(b, tmp);
     Str *s = (Str *)rt_str_from(sb->data, sb->len);
     print_str_readably(b, s);
@@ -579,8 +584,9 @@ void rt_print_plain(Buf *b, V v, bool r) {
     /* Clojure has no print method for queues: the JVM's object form */
   {
     char q[128];
-    snprintf(q, sizeof q, "#object[clojure.lang.PersistentQueue %p \"clojure.lang.PersistentQueue@%x\"]",
-             (void *)v, (unsigned)rt_hash32(v));
+    const char *qt = r ? "\"" : "";
+    snprintf(q, sizeof q, "#object[clojure.lang.PersistentQueue 0x%x %sclojure.lang.PersistentQueue@%x%s]",
+             rt_ident32(v), qt, (unsigned)rt_hash32(v), qt);
     buf_puts(b, q);
     return;
   }
@@ -616,7 +622,7 @@ void rt_print_plain(Buf *b, V v, bool r) {
     buf_puts(b, "}]");
     return;
   case T_FUTURE:
-    rt_print_future(b, v);
+    rt_print_future(b, v, r);
     return;
   case T_DELAY:
     if (((Lazy *)v)->realized == LAZY_DONE) {

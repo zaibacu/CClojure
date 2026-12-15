@@ -175,7 +175,7 @@
 
 ;; --------------------------------------------------------------- emitter
 
-(declare emit-expr emit-to emit-fn-create)
+(declare emit-expr emit-to emit-fn-create init-name)
 
 (defn- global-ref
   "C lvalue of a global; records references to library globals so the
@@ -236,6 +236,24 @@
               ;; this thread's binding, if any, else the root
               (str "rt_dyn_get(" (const-expr (symbol (:name node))) ", " (global-ref node) ")")
               (global-ref node))
+    :var
+    (let [t (tmp "var")]
+      (line "V " t " = rt_var_new(&" (global-ref node) ", " (const-expr (symbol (:name node))) ", "
+            (if (:dynamic node) 1 0) ");")
+      t)
+    :late-global
+    (let [{:keys [ns sym]} node
+          info (get-in @a/*state* [:ns-globals ns sym])
+          self? (= ns (:unit-ns @*ctx*))
+          entry? (= ns (:entry-ns @a/*state*))]
+      (if-not info
+        "NIL"
+        (do (when-not self?
+              (swap! *ctx* update :late-refs (fnil conj #{}) [(when-not entry? ns) (:cname info)])
+              (when-not entry? (line (init-name ns) "();")))
+            (if (:dynamic info)
+              (str "rt_dyn_get(" (const-expr (symbol (:name info))) ", " (:cname info) ")")
+              (:cname info)))))
     :prim-val (do (c-ns-ref (:c-ns (:spec node)))
                   (prim-wrapper (:sym node) (:spec node)))
     :c-expr
@@ -573,11 +591,11 @@
   requires: program namespaces it requires (initialized first, in order)
   entry?:   the entry namespace gets main() instead of a header;
             main is the C name of its -main, if any"
-  [{:keys [ns items globals requires entry? main c-includes c-defs c-cb-defs]}]
+  [{:keys [ns items globals requires entry? entry-shared? main c-includes c-defs c-cb-defs]}]
   (binding [*ctx* (new-ctx)]
     (swap! *ctx* assoc :unit-ns ns)
     (let [tops (emit-tops items)
-          {:keys [lib-refs user-refs]} @*ctx*
+          {:keys [lib-refs user-refs late-refs]} @*ctx*
           lib-nss (ns-order (distinct (map first lib-refs)))
           user-nss (distinct (concat requires (sort user-refs)))
           globals (sort-by :id globals)
@@ -590,11 +608,14 @@
         (doseq [n lib-nss] (line "#include \"" (header-name n) "\""))
         (doseq [n user-nss] (line "#include \"" (header-name n) "\""))
         (line "#include <math.h>")
+        ;; requiring-resolve: a namespace initialized on first use, not first
+        (doseq [n (sort (distinct (keep first late-refs)))] (line "void " (init-name n) "(void);"))
+        (doseq [c (sort (distinct (map second late-refs)))] (line "extern V " c ";"))
         (line ""))
       (emit-body-sections out tops
                           (concat
                            (for [g globals]
-                             (str (if (or entry? (and (:private g) (not (:shared g)))) "static " "") "V " (:cname g) " = NIL;"))
+                             (str (if (and (or (and entry? (not entry-shared?)) (:private g)) (not (:shared g))) "static " "") "V " (:cname g) " = NIL;"))
                            (map #(str (c-wrapper-proto %) ";") c-defs)
                            (map #(str "extern CallbackTable " (:base %) "__cb;") c-cb-defs)
                            (map #(str (c-invoker-proto %) ";") c-cb-defs)))
@@ -607,9 +628,18 @@
               (line "  done = 1;")))
         (indented
          (doseq [n lib-nss] (line (init-name n) "();"))
-         (doseq [n user-nss] (line (init-name n) "();"))
+         ;; the entry namespace (required by one loaded through requiring-resolve)
+         ;; is the program's, initialized first
+         (doseq [n user-nss :when (not= n (:entry-ns @a/*state*))] (line (init-name n) "();"))
          (line "rt_gc_add_root(K, sizeof K);")
          (doseq [g globals] (line "rt_gc_add_root(&" (:cname g) ", sizeof(V));"))
+         ;; requiring-resolve of a symbol known at run time finds them here
+         (when-let [pub (and (:dynamic-resolve @a/*state*) (seq (remove :private globals)))]
+           (line "{")
+           (line "  static const char *const names[] = {" (str/join ", " (map #(c-string (str (:sym %))) pub)) "};")
+           (line "  static V *const cells[] = {" (str/join ", " (map #(str "&" (:cname %)) pub)) "};")
+           (line "  rt_register_vars(" (c-string ns) ", " (count pub) ", names, cells);")
+           (line "}"))
          ;; library globals can be rebound (with-redefs, set!)
          (doseq [[_ cname] (sort lib-refs)] (line "rt_gc_add_root(&" cname ", sizeof(V));"))
          (line "init_constants();")
@@ -624,7 +654,7 @@
         (doseq [d c-cb-defs] (line "") (line (c-callback-defs d)))
         (doseq [d c-defs] (line "") (line (c-wrapper d))))
       {:c (str out)
-       :h (when-not entry?
+       :h (when (or (not entry?) entry-shared?)
             (let [guard (str "CCLJ_NS_" (str/upper-case (a/ns-c-prefix ns)) "_H")
                   h (StringBuilder.)]
               (binding [*sb* h *indent* ""]

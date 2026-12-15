@@ -420,6 +420,7 @@ static const char *const *supertypes(V x) {
   static const char *const deref[] = {C "IDeref", NULL};
   static const char *const pending[] = {C "IDeref", C "IPending", NULL};
   static const char *const uuid[] = {"java.lang.Comparable", NULL};
+  static const char *const var[] = {C "IRef", C "IDeref", C "IReference", C "IMeta", IFN, NULL};
 #define CLOSEABLE "java.io.Closeable", "java.lang.AutoCloseable", NULL
   static const char *const streams[][6] = {
     {"java.io.InputStream", CLOSEABLE}, {"java.io.OutputStream", "java.io.Flushable", CLOSEABLE},
@@ -434,6 +435,7 @@ static const char *const *supertypes(V x) {
   case T_LONG: case T_DOUBLE: case T_RATIO: case T_BIG: case T_DEC: return number;
   case T_TRUE: case T_FALSE: case T_CHAR: return comparable;
   case T_UUID: case T_FILE: return uuid;
+  case T_VAR: return var;
   case T_STREAM: {
     int d = ((Stream *)x)->dir;
     return d & S_CHAN ? none : streams[d & S_IN ? 0 : d & S_OUT ? 1 : d & S_READER ? 2 : 3];
@@ -640,7 +642,7 @@ void rt_print_instance(Buf *b, V v, bool readably) {
     return;
   }
   char addr[32];
-  snprintf(addr, sizeof addr, "0x%llx", (unsigned long long)(uintptr_t)v);
+  snprintf(addr, sizeof addr, "0x%x", rt_ident32(v));
   buf_puts(b, "#object[");
   buf_puts(b, t->kind == TYPE_REIFY ? "clojure.lang.reify" : t->cname);
   buf_putc(b, ' ');

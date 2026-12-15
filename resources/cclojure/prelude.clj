@@ -1760,3 +1760,16 @@
   {:new new-random
    :methods {nextInt random-int nextLong random-long nextDouble random-double nextFloat random-float
              nextBoolean random-boolean nextGaussian random-gaussian nextBytes random-bytes setSeed random-set-seed}})
+
+;; vars, atoms and namespaces keep no metadata at run time: these give what it
+;; would become (privacy, docs and the like are the compiler's, from the source)
+(defn alter-meta! [_ref f & args] (apply f nil args))
+(defn reset-meta! [_ref m] m)
+
+(defn ident? [x] (or (keyword? x) (symbol? x)))
+(defn simple-ident? [x] (and (ident? x) (nil? (namespace x))))
+(defn qualified-ident? [x] (boolean (and (ident? x) (namespace x) true)))
+(defn simple-symbol? [x] (and (symbol? x) (nil? (namespace x))))
+(defn qualified-symbol? [x] (boolean (and (symbol? x) (namespace x) true)))
+(defn simple-keyword? [x] (and (keyword? x) (nil? (namespace x))))
+(defn qualified-keyword? [x] (boolean (and (keyword? x) (namespace x) true)))

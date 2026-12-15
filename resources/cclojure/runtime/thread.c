@@ -461,14 +461,14 @@ bool rt_thread_text(Buf *b, V v) {
   return true;
 }
 
-void rt_print_future(Buf *b, V v) {
+void rt_print_future(Buf *b, V v, bool r) {
   Future *f = (Future *)v;
   if (f->kind == F_THREAD) {             /* Thread.toString in a #object */
     char q[48];
-    snprintf(q, sizeof q, "#object[java.lang.Thread %p \"", (void *)v);
+    snprintf(q, sizeof q, "#object[java.lang.Thread 0x%x %s", rt_ident32(v), r ? "\"" : "");
     buf_puts(b, q);
     rt_thread_text(b, v);
-    buf_puts(b, "\"]");
+    buf_puts(b, r ? "\"]" : "]");
     return;
   }
   buf_puts(b, f->kind == F_FUTURE ? "#object[clojure.core$future_call$reify {:status "

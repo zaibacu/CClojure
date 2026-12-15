@@ -1255,6 +1255,7 @@ V rt_deref(V r) {
   case T_INSTANCE: return rt_instance_deref(r);
   case T_AGENT: return rt_agent_deref(r);
   case T_REDUCED: return ((Reduced *)r)->val;
+  case T_VAR: return rt_var_get(r);
   }
   bad_type("deref", r);
 }

@@ -1,0 +1,17 @@
+helper of part, LOUD 6 OK
+app.late loaded
+hello you, twice 4 is 8 hello again, twice 4 is 8
+1
+2
+false
+hello dynamic, twice 4 is 8
+Not a qualified symbol: greet
+true false false 42 8 true true false
+#'app.main/twice #'app.main/twice #'app.main/*depth*
+twice 10 (2 4 6)
+3 3
+true
+:x {:a 1}
+([true true false false false true false] [true false true false false false true] [true true false true false false false] [true false true false true false false] [false false false false false false false] [false false false false false false false])
+true false
+#app.main.Point{:x 1, :y 2}

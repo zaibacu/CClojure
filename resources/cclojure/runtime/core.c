@@ -327,6 +327,7 @@ static const struct { const char *cls, *parent; } exc_classes[] = {
   {"java.sql.SQLException", "Exception"},
   {"java.sql.SQLNonTransientException", "SQLException"},
   {"java.sql.SQLIntegrityConstraintViolationException", "SQLNonTransientException"},
+  {"org.sqlite.SQLiteException", "SQLException"},         /* sqlite-jdbc's, as limestone's SQLite host throws it */
 };
 #define N_EXC_CLASSES ((int)(sizeof exc_classes / sizeof exc_classes[0]))
 
@@ -588,7 +589,7 @@ const char *rt_type_name(V v) {
     "clojure.lang.Volatile", "clojure.lang.ExceptionInfo", "java.util.regex.Pattern",
     "clojure.lang.Reduced", "[Ljava.lang.Object;", "cclojure.c.Pointer",
     "clojure.core$future_call$reify", "clojure.lang.Agent", "clojure.lang.Ref",
-    "java.lang.StringBuilder", "clojure.lang.PersistentQueue", "[?", "java.io.Stream", "java.io.File", "java.util.regex.Matcher", "?", "java.util.UUID",
+    "java.lang.StringBuilder", "clojure.lang.PersistentQueue", "[?", "java.io.Stream", "java.io.File", "java.util.regex.Matcher", "?", "java.util.UUID", "clojure.lang.Var",
     "java.lang.Class", "?", "clojure.lang.PersistentArrayMap", "clojure.lang.BigInt", "java.math.BigDecimal"};
   int t = rt_type(v);
   if (t == T_CONS && ((Cons *)v)->count < 0) return "clojure.lang.Cons";
@@ -623,6 +624,8 @@ V rt_call_other(V f, int argc, V *argv) {
       return rt_instance_invoke(f, argc, args);
     }
     rt_error("java.lang.ClassCastException", "class %s cannot be cast to class clojure.lang.IFn", rt_type_name(f));
+  case T_VAR:
+    return rt_call(rt_var_get(f), argc, argv);
   case T_KEYWORD:
     if (argc == 1) return rt_get2(argv[0], f);
     if (argc == 2) return rt_get3(argv[0], f, argv[1]);
@@ -835,6 +838,8 @@ bool rt_equiv(V a, V b) {
     return tb == T_FILE && rt_equiv(((File *)a)->path, ((File *)b)->path);
   case T_UUID:
     return tb == T_UUID && ((Uuid *)a)->msb == ((Uuid *)b)->msb && ((Uuid *)a)->lsb == ((Uuid *)b)->lsb;
+  case T_VAR:
+    return tb == T_VAR && ((Var *)a)->cell == ((Var *)b)->cell;
   case T_INSTANCE:
     return rt_instance_equiv(a, b);
   case T_HOBJ:
@@ -998,6 +1003,7 @@ uint32_t rt_java_hash32(V v) {
   case T_HOBJ: return hobj_hash(v);
   case T_INSTANCE: return rt_instance_java_hash(v);
   case T_POINTER: return ptr_hash((V)((Pointer *)v)->p);
+  case T_VAR: return ptr_hash((V)((Var *)v)->cell);
   case T_KEYWORD: case T_SYMBOL: {
     V ns = ((Named *)v)->ns;
     return combine(string_hash(((Named *)v)->name), ns == NIL ? 0 : string_hash(ns)) + (v->tag == T_KEYWORD ? 0x9e3779b9u : 0);
@@ -1321,6 +1327,14 @@ static size_t meta_offset(V x) {        /* the object's size without it; 0: it c
 }
 V rt_meta(V x) {
   if (!IS_OBJ(x)) return NIL;
+  if (x->tag == T_VAR) {                  /* a var's: its value's, and its name */
+    V m = rt_meta(rt_var_get(x));
+    V k = rt_keyword(NULL, "name");
+    if (m != NIL && rt_get2(m, k) != NIL) return m;
+    Named *sym = (Named *)((Var *)x)->sym;
+    m = rt_assoc(m == NIL ? rt_hash_map_n(0, NULL) : m, rt_keyword(NULL, "ns"), sym->ns == NIL ? NIL : rt_symbol(NULL, rt_cstr(sym->ns)));
+    return rt_assoc(m, k, rt_symbol(NULL, rt_cstr(sym->name)));
+  }
   if (x->flags & HAS_META) return *(V *)((char *)x + meta_offset(x));
   V f = x->tag == T_INSTANCE ? rt_imethod(x, IM_meta) : NIL;
   return f ? rt_call(f, 1, &x) : NIL;
@@ -1356,6 +1370,7 @@ V rt_seqable_p(V v) {
   return BOOL(t == T_NIL || t == T_STRING || t == T_ARRAY || t == T_PARR || TRUTHY(rt_coll_p(v)));
 }
 V rt_atom_p(V v) { return BOOL(rt_type(v) == T_ATOM); }
+V rt_volatile_p(V v) { return BOOL(rt_type(v) == T_VOLATILE); }
 
 V rt_current_time_millis(void) {
   struct timespec ts;
@@ -1386,4 +1401,58 @@ V rt_floor_div(V a, V b) {
   int64_t q = x / y;
   if ((x % y != 0) && ((x < 0) != (y < 0))) q--;
   return rt_from_i64(q);
+}
+
+/* ---- requiring-resolve of a symbol known only at run time ---------------
+   Programs that use it register the public globals of each namespace when
+   it is initialized; a lookup finds the global by ns/name. */
+typedef struct { const char *ns, *name; V *cell; } VarEntry;
+static VarEntry *var_table;
+static size_t var_n, var_cap;
+static pthread_mutex_t var_mu = PTHREAD_MUTEX_INITIALIZER;
+
+void rt_register_vars(const char *ns, int n, const char *const *names, V *const *cells) {
+  pthread_mutex_lock(&var_mu);
+  if (var_n + n > var_cap) {
+    var_cap = (var_n + n) * 2 + 64;
+    var_table = realloc(var_table, var_cap * sizeof *var_table);
+  }
+  for (int i = 0; i < n; i++) var_table[var_n++] = (VarEntry){ns, names[i], cells[i]};
+  pthread_mutex_unlock(&var_mu);
+}
+
+V rt_resolve_var(V sym) {
+  if (rt_type(sym) != T_SYMBOL)
+    rt_error("java.lang.ClassCastException", "requiring-resolve: not a symbol");
+  V nsv = ((Named *)sym)->ns;
+  if (nsv == NIL)
+    rt_error("java.lang.IllegalArgumentException", "Not a qualified symbol: %s", rt_cstr(((Named *)sym)->name));
+  const char *ns = rt_cstr(nsv), *name = rt_cstr(((Named *)sym)->name);
+  V *cell = NULL;
+  pthread_mutex_lock(&var_mu);
+  for (size_t i = 0; i < var_n && !cell; i++)
+    if (!strcmp(var_table[i].ns, ns) && !strcmp(var_table[i].name, name)) cell = var_table[i].cell;
+  pthread_mutex_unlock(&var_mu);
+  return cell ? *cell : NIL;
+}
+
+/* ---- vars: #'x is the cell of global x ---------------------------------- */
+V rt_var_new(V *cell, V sym, int dynamic) {
+  Var *v = NEW(Var, T_VAR);
+  v->cell = cell; v->sym = sym; v->h.aux = (uint32_t)dynamic;
+  return (V)v;
+}
+V rt_var_get(V v) {
+  Var *x = (Var *)v;
+  return x->h.aux ? rt_dyn_get(x->sym, *x->cell) : *x->cell;
+}
+V rt_var_p(V v) { return BOOL(rt_type(v) == T_VAR); }
+
+/* what a host keeps on an exception of its own: java.sql.SQLException's
+   SQLState and error code, say */
+V rt_exc_fields(V e) { return rt_type(e) == T_EXC ? ((Exc *)e)->fields : NIL; }
+V rt_set_exc_fields(V e, V fields) {
+  if (rt_type(e) != T_EXC) rt_error("java.lang.ClassCastException", "%s is not an exception", rt_type_name(e));
+  ((Exc *)e)->fields = fields;
+  return e;
 }

@@ -63,6 +63,11 @@ static size_t ptab_cap, ptab_count;
 
 static uintptr_t heap_lo = UINTPTR_MAX, heap_hi = 0;
 static size_t bytes_since_gc, heap_live, gc_threshold = 32u << 20;
+/* the allocation budget between collections adapts (gc_adapt): it grows
+   while collecting takes more than 5% of the time and shrinks back when it
+   takes under 1%, between gc_floor (or twice what is live) and gc_cap */
+static size_t gc_floor = 32u << 20, gc_cap = 512u << 20;
+static bool gc_fixed;                                /* CCLJ_GC_THRESHOLD_MB given */
 static long gc_stress;   /* CCLJ_GC_STRESS=n: collect every n allocations (per thread) */
 static size_t total_heap;
 static int gc_disabled = 1;
@@ -171,7 +176,9 @@ static pthread_once_t gc_once = PTHREAD_ONCE_INIT;
 static void gc_init_once(void) {
   init_classes();
   const char *e = getenv("CCLJ_GC_THRESHOLD_MB");
-  if (e) gc_threshold = (size_t)atol(e) << 20;
+  if (e) { gc_threshold = gc_floor = (size_t)atol(e) << 20; gc_fixed = true; }
+  const char *cap = getenv("CCLJ_GC_MAX_BUDGET_MB");
+  if (cap) gc_cap = (size_t)atol(cap) << 20;
   gc_disabled = getenv("CCLJ_NO_GC") != NULL;
   const char *st = getenv("CCLJ_GC_STRESS");
   if (st) gc_stress = atol(st) > 0 ? atol(st) : 1;
@@ -503,8 +510,18 @@ static void sweep(void) {
   }
 }
 
-static double gc_total_ms;
+static double gc_total_ms, gc_last_end_ms;
 static int gc_count;
+
+static void gc_adapt(double t0, double dt) {
+  size_t floor = heap_live * 2 > gc_floor ? heap_live * 2 : gc_floor;
+  double between = gc_last_end_ms > 0 ? t0 - gc_last_end_ms : 0;
+  if (gc_fixed || between <= 0) { if (floor > gc_threshold) gc_threshold = floor; return; }
+  if (dt > 0.05 * (between + dt) && gc_threshold < gc_cap) gc_threshold *= 2;
+  else if (dt < 0.01 * (between + dt) && gc_threshold / 2 >= floor) gc_threshold /= 2;
+  if (gc_threshold > gc_cap) gc_threshold = gc_cap;
+  if (gc_threshold < floor) gc_threshold = floor;
+}
 static double now_ms(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -570,9 +587,9 @@ void __attribute__((noinline)) rt_gc_collect(void) {
   drain();
   sweep();
   bytes_since_gc = 0;
-  size_t want = heap_live * 2;
-  if (want > gc_threshold) gc_threshold = want;
   double dt = now_ms() - t0;
+  gc_adapt(t0, dt);
+  gc_last_end_ms = t0 + dt;
   gc_total_ms += dt;
   gc_count++;
   if (getenv("CCLJ_GC_VERBOSE"))

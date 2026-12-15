@@ -64,20 +64,55 @@
        (.addAlias n (symbol (str as)) (lib-ns lib)))
      n)))
 
+(declare ns->path display-path)
+
+(defn- load-target
+  "The file a top-level (load \"path\") reads, as Clojure resolves it: a
+  path without a leading slash is relative to the current namespace's
+  directory, one with it to the source root. `file` is the file read now."
+  [^java.io.File file ^String path]
+  (let [ns-dir (str/join "/" (butlast (str/split (ns->path (ns-name *ns*)) #"/")))
+        rel (if (str/starts-with? path "/") (subs path 1) (str (when (seq ns-dir) (str ns-dir "/")) path))
+        depth (count (re-seq #"/" (ns->path (ns-name *ns*))))
+        root (loop [d (.getParentFile (.getCanonicalFile file)) n depth]
+               (if (or (zero? n) (nil? d)) d (recur (.getParentFile d) (dec n))))]
+    (when root
+      (first (for [ext [".clj" ".cljc"]
+                   :let [f (io/file root (str rel ext))]
+                   :when (.isFile f)]
+               f)))))
+
 (defn read-forms
   "Reads every form of `src`. Symbols in syntax-quote resolve against the
-  namespace declared by the program's ns form (or user)."
-  [^String src initial-ns]
-  (let [rdr (LineNumberingPushbackReader. (java.io.StringReader. src))]
-    (binding [*ns* (if (symbol? initial-ns) (reading-ns initial-ns) initial-ns)
-              *read-eval* false]
-      (loop [forms []]
-        (let [form (read {:eof ::eof :read-cond :allow :features reader-features} rdr)]
-          (if (= form ::eof)
-            forms
-            (do (when (and (seq? form) (= 'ns (first form)) (symbol? (second form)))
-                  (set! *ns* (reading-ns (second form) form)))
-                (recur (conj forms form)))))))))
+  namespace declared by the program's ns form (or user). With `file`, a
+  top-level (load \"part\") is replaced by the forms of that file, read in
+  the current namespace (its (in-ns 'this-ns) dropped), as the JVM loads it."
+  ([src initial-ns] (read-forms src initial-ns nil))
+  ([^String src initial-ns file]
+   (let [rdr (LineNumberingPushbackReader. (java.io.StringReader. src))]
+     (binding [*ns* (if (symbol? initial-ns) (reading-ns initial-ns) initial-ns)
+               *read-eval* false]
+       (loop [forms []]
+         (let [form (read {:eof ::eof :read-cond :allow :features reader-features} rdr)]
+           (cond
+             (= form ::eof) forms
+             (and file (seq? form) (= 'load (first form)) (seq (rest form)) (every? string? (rest form)))
+             (recur (reduce (fn [acc p]
+                              (let [f (or (load-target file p)
+                                          (throw (ex-info (str "Could not locate " p ".clj for (load " (pr-str p) ") in " file)
+                                                          {:cclojure/error true :file (str file)})))
+                                    cur (ns-name *ns*)]
+                                (into acc (comp (remove #(and (seq? %) (= 'in-ns (first %))
+                                                              (= (list 'quote cur) (second %))))
+                                                (map #(if (instance? clojure.lang.IObj %)
+                                                        (vary-meta % assoc :file (display-path f))
+                                                        %)))
+                                      (read-forms (slurp f) *ns* f))))
+                            forms (rest form)))
+             :else
+             (do (when (and (seq? form) (= 'ns (first form)) (symbol? (second form)))
+                   (set! *ns* (reading-ns (second form) form)))
+                 (recur (conj forms form))))))))))
 
 (def ^:private prelude-forms
   (delay (read-forms (slurp (io/resource "cclojure/prelude.clj")) (the-ns 'clojure.core))))
@@ -153,7 +188,7 @@
 (defn- load-file-forms [^java.io.File f expected-ns]
   (let [path (display-path f)]
     (try
-      (let [forms (read-forms (slurp f) expected-ns)]
+      (let [forms (read-forms (slurp f) expected-ns f)]
         {:file path :forms forms})
       (catch clojure.lang.ExceptionInfo e (throw e))
       (catch Exception e
@@ -203,6 +238,32 @@
                                                    (a/toplevel-requires f))
                                    :when (not (provided-ns? lib))]
                                (str lib)))))
+            (late-of [forms]
+              ;; (requiring-resolve 'ns/sym) anywhere: ns is loaded later
+              (vec (distinct (for [f forms
+                                   x (tree-seq coll? seq f)
+                                   :let [sym (a/late-ref x)]
+                                   :when sym
+                                   :let [lib (namespace sym)]
+                                   :when (not (provided-ns? lib))]
+                               lib))))
+            (load-ns [r file ns path]
+              (if-let [[f root] (find-ns-file r roots)]
+                (let [{rforms :forms rfile :file} (load-file-forms f (symbol r))
+                      declared (some-> (ns-form rforms) second str)]
+                  (when-not (= declared r)
+                    (cerror (str "Namespace " r " not declared in " rfile
+                                 (when declared (str " (it declares " declared ")")))
+                            {:file rfile}))
+                  (visit r rfile rforms (conj path ns) (:lib root)))
+                (if-let [{:keys [file forms lib]} (load-bundled r)]
+                  (do (visit r file forms (conj path ns) lib)
+                      (swap! units assoc-in [r :bundled] true))
+                  (if (optional-ns? r)
+                    (swap! units assoc r {:state :skipped})
+                    (cerror (str "Could not locate " (ns->path r) ".clj or " (ns->path r)
+                                 ".cljc on source path (required by " ns ")")
+                            {:file file})))))
             (visit [ns file forms path lib]
               (let [reqs (requires-of forms)]
                 (swap! units assoc ns {:ns ns :file file :forms forms :requires reqs :state :loading :lib lib})
@@ -212,27 +273,23 @@
                                           (str/join " -> " (concat (drop-while #(not= % r) path) [ns r])))
                                      {:file file})
                     (:done :skipped) nil
-                    (if-let [[f root] (find-ns-file r roots)]
-                      (let [{rforms :forms rfile :file} (load-file-forms f (symbol r))
-                          declared (some-> (ns-form rforms) second str)]
-                        (when-not (= declared r)
-                          (cerror (str "Namespace " r " not declared in " rfile
-                                       (when declared (str " (it declares " declared ")")))
-                                  {:file rfile}))
-                        (visit r rfile rforms (conj path ns) (:lib root)))
-                      (if-let [{:keys [file forms lib]} (load-bundled r)]
-                        (do (visit r file forms (conj path ns) lib)
-                            (swap! units assoc-in [r :bundled] true))
-                        (if (optional-ns? r)
-                        (swap! units assoc r {:state :skipped})
-                        (cerror (str "Could not locate " (ns->path r) ".clj or " (ns->path r)
-                                     ".cljc on source path (required by " ns ")")
-                                {:file file}))))))
+                    (load-ns r file ns path)))
                 (swap! units assoc-in [ns :state] :done)
-                (swap! order conj ns)))]
+                (swap! order conj ns)))
+            (visit-late [ns]
+              (let [{:keys [file forms]} (get @units ns)]
+                (doseq [r (late-of forms) :when (not (get @units r))]
+                  (load-ns r file ns [])
+                  (visit-late r))))]
       (doseq [{:keys [ns file forms]} entries]
         (when-not (get @units ns)
           (visit ns (str file) forms [] nil)))
+      ;; then what requiring-resolve names, and what that requires
+      (loop [seen #{}]
+        (let [nss (remove seen (filter #(= :done (get-in @units [% :state])) @order))]
+          (when (seq nss)
+            (doseq [n nss] (visit-late n))
+            (recur (into seen nss)))))
       (let [loaded (set @order)]
         {:units (mapv #(-> (get @units %)
                            (dissoc :state)
@@ -298,7 +355,14 @@
          (swap! a/*state* assoc :file file)
          (try {:ns ns :items (map :node (into (analyze-all forms) (test-hook-items ns requires)))}
               (catch clojure.lang.ExceptionInfo e
-                (throw (ex-info (.getMessage e) (assoc (ex-data e) :file file) e))))))))
+                (throw (ex-info (.getMessage e) (update (ex-data e) :file #(or % file)) e))))))))
+
+(defn- share-late-refs!
+  "The globals requiring-resolve names are seen outside their file."
+  []
+  (doseq [[ns nm] (:late-refs @a/*state*)
+          :when (get-in @a/*state* [:ns-globals ns nm])]
+    (swap! a/*state* assoc-in [:ns-globals ns nm :shared] true)))
 
 (defn- emit-units
   "{file-name text} of the C modules of analyzed units. `entry-ns` (or nil, for
@@ -313,6 +377,7 @@
                     (let [entry? (= ns entry-ns)
                           {:keys [c h]} (e/emit-ns-unit
                                          {:ns ns :items items :entry? entry?
+                                          :entry-shared? (and entry? (boolean (some #(some #{ns} (:requires %)) units)))
                                           :globals (vals (get globals ns))
                                           :requires requires
                                           :c-includes (get-in c-info [ns :includes])
@@ -363,11 +428,13 @@
   and flag the program needs; :libs tells which modules and sources belong
   to libraries (see lib-info)."
   [entry-file {:keys [source-paths] :as opts}]
-  (let [units (:units (load-program [entry-file] source-paths (dep-roots opts)))
-        entry-ns (:ns (last units))]
+  (let [{:keys [units entries]} (load-program [entry-file] source-paths (dep-roots opts))
+        entry-ns (first entries)]
     (check-c-names (map :ns units))
     (binding [a/*state* (a/new-state)]
+      (swap! a/*state* assoc :entry-ns entry-ns)
       (let [analyzed (analyze-units units)]
+        (share-late-refs!)
         {:entry (str (a/ns-c-prefix entry-ns) ".c")
          :files (emit-units analyzed units entry-ns)
          :native (native-info)
@@ -392,6 +459,7 @@
             exports (:exports @a/*state*)
             sigs (mapv #(e/export-signature prefix (assoc % :file (file-of (:ns %)))) exports)
             reserved (set (map #(str prefix %) ["_init" "_last_error" "_free"]))]
+        (share-late-refs!)
         (doseq [s sigs]
           (when (:private s)
             (cerror (str "Cannot export private " (:ns s) "/" (:sym s)) {:file (:file s) :line (:line s)}))

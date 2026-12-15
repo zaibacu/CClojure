@@ -165,6 +165,20 @@ uses `map`, links 14 of the library's 229 functions.
 A program runs its top-level forms in order. If it defines `-main`, `-main` is
 then called with the command line arguments.
 
+One namespace can be spread over several files, as `clojure.core` is: a
+top-level `(load "part")` with literal paths reads `part.clj` (or `.cljc`)
+from the namespace's directory (from the source root for `"/a/part"`) in
+its place. The part's `(in-ns 'this.ns)` is dropped, and errors in it are
+reported with its own file and line.
+
+`(requiring-resolve 'other.ns/f)` with a quoted symbol is how a namespace
+reaches one that requires it back, breaking a load cycle. The compiler adds
+`other.ns` to the program, initialized not before the caller but when the
+call first runs; the call then gives `f`'s value. With a symbol only known
+at run time, `requiring-resolve` looks it up among the public vars of the
+namespaces loaded by then, and gives nil for one not found. A program
+whose code does this registers its vars when it starts.
+
 ### Libraries from deps.edn
 
 Clojure libraries are used as source, declared in `deps.edn` as on the JVM:
@@ -404,7 +418,8 @@ Runtime environment variables:
 | --- | --- |
 | `CCLJ_STACK_MB` | stack size of the program thread (default 512) |
 | `CCLJ_THREAD_STACK_MB` | stack size of threads made by `future`, `Thread.`, agents (default 64) |
-| `CCLJ_GC_THRESHOLD_MB` | allocation between collections at startup (default 32) |
+| `CCLJ_GC_THRESHOLD_MB` | allocation between collections, fixed (default: adaptive, from 32) |
+| `CCLJ_GC_MAX_BUDGET_MB` | the most the adaptive allocation between collections grows to (default 512) |
 | `CCLJ_GC_VERBOSE` | log every collection to stderr |
 | `CCLJ_NO_GC` | disable the collector |
 | `CCLJ_GC_STRESS` | collect every n allocations (for testing the collector) |
@@ -572,8 +587,8 @@ tests, `report` and `do-report`, and assertions of your own as methods of
 `assert-expr` (evaluated by the compiler, like macros). The reports read as
 on the JVM. The differences:
 
-- There are no vars at run time: a test is a value that runs when called,
-  `#'a-test` is that value, and its `meta` has `:name`, `:ns` (a symbol),
+- A test is a value that runs when called, and `#'a-test` is the var
+  holding it: its `meta` (the value's) has `:name`, `:ns` (a symbol),
   `:file`, `:line`, `:test` and the metadata of the name. `test-vars` and
   `report`'s `:var` work with it.
 - The tests of a namespace run in the order they are defined.
@@ -736,13 +751,18 @@ with `*out*` and `*err*` discarded and an empty `*in*`.
 - Primitive vectors: `vector-of` makes a plain vector.
 - `clojure.test.junit` and `clojure.test.tap`; stack traces, so also in test
   reports (see [Testing with clojure.test](#testing-with-clojuretest)).
-- Metadata of vars, namespaces, atoms and the empty list `()`: the first two
-  do not exist at runtime, the others give none.
+- Metadata of vars, namespaces, atoms and the empty list `()`. A var's
+  metadata is its value's, plus `:name` and `:ns`; namespaces do not exist
+  at runtime; atoms and `()` give none. `alter-meta!` and `reset-meta!`
+  return the metadata they would have set, and keep nothing.
 - `*print-length*`, `*print-level*`, `*print-meta*` and friends can be
   bound, but printing ignores them.
 - Loading code at runtime: `require` and `use` must be top-level forms with
-  quoted literal specs, and are resolved at compile time; `load`,
-  `load-file` and `in-ns` are not supported.
+  quoted literal specs, and are resolved at compile time; `load` only at
+  top level with literal paths (see
+  [Programs with several namespaces](#programs-with-several-namespaces)),
+  `requiring-resolve` of a run-time symbol only among the namespaces in the
+  program; `load-file` and `in-ns` are not supported.
 
 Behavioural differences from the JVM:
 
@@ -757,6 +777,10 @@ Behavioural differences from the JVM:
   the two halves of a surrogate pair.
 - A namespace is its name, a symbol: `*ns*` is the one the code is in, and
   `ns-name` and `the-ns` return the symbol.
+- `#'x` is a var: `var?`, `deref`/`var-get` (this thread's binding of a
+  dynamic one), calling it, `=` and printing (`#'ns/x`) work as on the JVM.
+  It is made where `#'x` is written, so `identical?` on two of them is
+  false.
 - Thread-local bindings are keyed by the var's name: `get-thread-bindings`
   returns a map of symbols, and `with-bindings` takes such a map (not one
   keyed by `#'vars`).
