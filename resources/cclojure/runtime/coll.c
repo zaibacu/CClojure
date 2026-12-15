@@ -474,6 +474,7 @@ static V map_dissoc(V m, V k) {
 }
 
 static V empty_map(void) { return (V)amap_new(0); }
+static V empty_hmap(void) { return (V)NEW(HMap, T_HMAP); }
 static int64_t map_count(V m) { return m->tag == T_AMAP ? ((AMap *)m)->count : ((HMap *)m)->count; }
 
 /* a map entry is a 2-vector marked as one (map-entry?, clojure.lang.MapEntry) */
@@ -498,6 +499,25 @@ static V map_seq_with(V m, kv_fn f) {
   Collect c = {arr->items, 0};
   map_each(m, f, &c);
   return vseq_make(rt_vec_from_array(n, arr->items), 0, T_VSEQ);
+}
+
+typedef struct { uint32_t h; bool java; } HashSum;
+static void hash_entry(void *ctx, V k, V v) {
+  HashSum *s = ctx;
+  if (s->java) s->h += rt_java_hash32(k) ^ rt_java_hash32(v);
+  else s->h += rt_mix_coll(31u * (31u + rt_hash32(k)) + rt_hash32(v), 2);       /* the entry as a vector */
+}
+static void hash_key(void *ctx, V k, V v) {
+  (void)v;
+  HashSum *s = ctx;
+  s->h += s->java ? rt_java_hash32(k) : rt_hash32(k);
+}
+uint32_t rt_unordered_hash(V v, bool java) {
+  HashSum s = {0, java};
+  bool set = v->tag == T_SET;
+  V m = set ? ((Set *)v)->map : v;
+  map_each(m, set ? hash_key : hash_entry, &s);
+  return java ? s.h : rt_mix_coll(s.h, (uint32_t)map_count(m));
 }
 
 /* ----------------------------------------------------------------- sets */
@@ -531,14 +551,22 @@ V rt_array_map_n(int n, V *a) {
   }
   return (V)m;
 }
+/* (hash-map ...): in hash order from the first entry on, as on the JVM */
+V rt_hash_map_fn(int n, V *a) {
+  if (n & 1) rt_error("java.lang.IllegalArgumentException", "No value supplied for key: %s", rt_cstr(rt_pr_str_n(1, a + n - 1)));
+  if (!n) return empty_map();
+  V m = empty_hmap();
+  for (int i = 0; i < n; i += 2) m = map_assoc(m, a[i], a[i + 1]);
+  return m;
+}
 V rt_hash_set_n(int n, V *a) {
-  V s = set_make(empty_map());
+  V s = set_make(empty_hmap());
   for (int i = 0; i < n; i++) s = set_conj(s, a[i]);
   return s;
 }
 V rt_set(V c) {
   if (rt_type(c) == T_SET) return rt_put_meta(c, NIL);
-  V s = set_make(empty_map());
+  V s = set_make(empty_hmap());
   for (V q = rt_seq(c); q; q = rt_next(q)) s = set_conj(s, rt_first(q));
   return s;
 }
@@ -1037,13 +1065,14 @@ V rt_subvec2(V v, V s) { return rt_subvec3(v, s, rt_count(v)); }
 static V empty_plain(V c) {
   switch (rt_type(c)) {
   case T_VECTOR: return empty_vector();
-  case T_AMAP: case T_HMAP: return empty_map();
+  case T_AMAP: return empty_map();
+  case T_HMAP: return empty_hmap();
   case T_INSTANCE:
     if (rt_is_record(c))
       rt_error("java.lang.UnsupportedOperationException", "Can't create empty: %s", rt_instance_class(c));
     if (rt_imethod(c, IM_empty)) return rt_icall(c, IM_empty, "clojure.lang.IPersistentCollection", 0);
     break;
-  case T_SET: return set_make(empty_map());
+  case T_SET: return set_make(empty_hmap());
   case T_QUEUE: return rt_queue_empty();
   case T_EMPTY: case T_CONS: case T_LAZY: case T_VSEQ: case T_RSEQ: return EMPTY_V;
   }

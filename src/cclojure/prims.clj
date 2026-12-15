@@ -297,7 +297,7 @@
    'list {:arities {} :varargs "rt_list_n"}
    'vector {:arities {} :varargs "rt_vector_n"}
    'vec {:arities {1 "rt_vec"}}
-   'hash-map {:arities {} :varargs "rt_hash_map_n"}
+   'hash-map {:arities {} :varargs "rt_hash_map_fn"}
    'array-map {:arities {} :varargs "rt_array_map_n"}
    'hash-set {:arities {} :varargs "rt_hash_set_n"}
    'set {:arities {1 "rt_set"}}
@@ -404,7 +404,9 @@
    'set-equiv* {:arities {2 "BOOL(rt_set_equiv(%1, %2))"}}
    'hash-ordered-coll {:arities {1 "rt_hash_ordered"}}
    'hash-unordered-coll {:arities {1 "rt_hash_unordered"}}
-   'mix-collection-hash {:arities {2 "(%1)"}}
+   'mix-collection-hash {:arities {2 "rt_mix_collection_hash"}}
+   'hash-combine {:arities {2 "rt_hash_combine"}}
+   'java-hash* {:arities {1 "rt_java_hash"}}
    'tnode* {:arities {4 "rt_tnode"}}
    'tn-k* {:arities {1 "(((Array *)(%1))->items[0])"}}
    'tn-v* {:arities {1 "(((Array *)(%1))->items[1])"}}
@@ -757,7 +759,7 @@
    '.isEmpty 'empty?
    '.equals '=
    '.toString 'method-to-string*
-   '.hashCode 'hash
+   '.hashCode 'java-hash*
    '.getMessage 'ex-message
    '.getCause 'ex-cause
    '.getData 'ex-data

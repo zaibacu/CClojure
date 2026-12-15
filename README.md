@@ -675,6 +675,11 @@ on the JVM. The differences:
   `clojure.java.io/resource`: a file under a directory of
   `$CCLJ_RESOURCE_PATH` (`:`-separated), then under `resources/` beside the
   executable.
+- `hash` gives Clojure's numbers (Murmur3), and `.hashCode` Java's, so hash
+  maps and sets have the order they have on the JVM, and what is stored or
+  shared out by a hash can be used from both. What hashes by identity there
+  (functions, atoms, plain `deftype`s) does here too. The class of
+  `register-host-class!*` may give a `:hash` for its objects.
 - Metadata on collections, symbols, functions and records, kept by the
   functions that keep it in Clojure.
 - Java interop for the common cases: `Math/*` (the last digit of `sin`,

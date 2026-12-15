@@ -1009,17 +1009,27 @@ bool rt_num_equiv(V a, V b) {
   if (x == C_RATIO) return !z_cmp(num_of(a), num_of(b)) && !z_cmp(den_of(a), den_of(b));
   return TRUTHY(rt_numeq(a, b));
 }
-uint32_t rt_num_hash(V v) {
-  switch (ncat(v)) {
-  case C_RATIO: return rt_hash32(num_of(v)) * 31 + rt_hash32(den_of(v));
-  case C_DEC: { V d = dec_strip(v); return rt_hash32(DU(d)) * 31 + (uint32_t)DS(d) + 7; }
-  }
-  V n = z_norm(v);
-  if (rt_type(n) == T_LONG) return rt_hash32(n);
+/* BigInteger.hashCode, of any integer */
+static uint32_t big_hash(V n) {
   Z z; z_open(n, &z);
   uint32_t h = 0;
-  for (int64_t i = 0; i < z.n; i++) h = h * 31 + z.d[i];
+  for (int64_t i = z.n; i-- > 0;) h = h * 31 + z.d[i];
   return h * (uint32_t)z.sign;
+}
+/* what `hash` takes an integer or a BigDecimal as: a long if it can be one,
+   a decimal without its trailing zeros */
+V rt_num_plain(V v) { return ncat(v) == C_DEC ? (z_sign(DU(v)) ? dec_strip(v) : FIX(0)) : z_norm(v); }
+uint32_t rt_num_hash(V v) {               /* hashCode */
+  switch (ncat(v)) {
+  case C_RATIO: return big_hash(num_of(v)) ^ big_hash(den_of(v));
+  case C_DEC: return big_hash(DU(v)) * 31 + (uint32_t)DS(v);
+  }
+  V n = z_norm(v);
+  if (rt_type(n) == T_LONG) {
+    uint64_t x = (uint64_t)rt_to_i64(n);
+    return (uint32_t)(x ^ x >> 32);
+  }
+  return big_hash(n);
 }
 
 #define FOLD_N(fname, op, unit)                        \

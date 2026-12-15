@@ -253,6 +253,8 @@ static const struct { const char *cls, *parent; } exc_classes[] = {
   {"java.lang.AssertionError", "Error"},
   {"java.io.IOException", "Exception"},
   {"java.io.EOFException", "IOException"},
+  {"javax.imageio.IIOException", "IOException"},
+  {"java.awt.FontFormatException", "Exception"},
   {"java.io.FileNotFoundException", "IOException"},
   {"java.io.UnsupportedEncodingException", "IOException"},
   {"java.io.InterruptedIOException", "IOException"},
@@ -870,74 +872,151 @@ V rt_eq_n(int n, V *a) {
 }
 V rt_not_eq_n(int n, V *a) { return BOOL(!TRUTHY(rt_eq_n(n, a))); }
 
-static uint32_t mix64(uint64_t x) {
-  x ^= x >> 33; x *= 0xff51afd7ed558ccdull; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ull; x ^= x >> 33;
-  return (uint32_t)x;
+/* Hash values are Clojure's: clojure.lang.Murmur3 over Java's hash codes.
+   Programs store and share them (a key's partition, say), and the order of
+   hash maps and sets follows from them. */
+static inline uint32_t rotl(uint32_t x, int n) { return x << n | x >> (32 - n); }
+static inline uint32_t mix_k1(uint32_t k) { return rotl(k * 0xcc9e2d51u, 15) * 0x1b873593u; }
+static inline uint32_t mix_h1(uint32_t h, uint32_t k) { return rotl(h ^ k, 13) * 5 + 0xe6546b64u; }
+static inline uint32_t fmix(uint32_t h, uint32_t len) {
+  h ^= len;
+  h ^= h >> 16; h *= 0x85ebca6bu; h ^= h >> 13; h *= 0xc2b2ae35u;
+  return h ^ h >> 16;
 }
-static uint32_t hash_bytes(const char *s, int64_t n) {
-  uint32_t h = 2166136261u;
-  for (int64_t i = 0; i < n; i++) { h ^= (uint8_t)s[i]; h *= 16777619u; }
+static uint32_t murmur_int(uint32_t x) { return x ? fmix(mix_h1(0, mix_k1(x)), 4) : 0; }
+static uint32_t murmur_long(int64_t x) {
+  return x ? fmix(mix_h1(mix_h1(0, mix_k1((uint32_t)x)), mix_k1((uint32_t)((uint64_t)x >> 32))), 8) : 0;
+}
+/* Murmur3.mixCollHash: the end of every collection's hash */
+uint32_t rt_mix_coll(uint32_t h, uint32_t n) { return fmix(mix_h1(0, mix_k1(h)), n); }
+V rt_mix_collection_hash(V h, V n) { return FIX((int32_t)rt_mix_coll((uint32_t)rt_to_i64(h), (uint32_t)rt_to_i64(n))); }
+static uint32_t combine(uint32_t seed, uint32_t h) {
+  return seed ^ (h + 0x9e3779b9u + (seed << 6) + (uint32_t)((int32_t)seed >> 2));
+}
+V rt_hash_combine(V a, V b) { return FIX((int32_t)combine((uint32_t)rt_to_i64(a), rt_java_hash32(b))); }
+static uint32_t fold64(uint64_t x) { return (uint32_t)(x ^ x >> 32); }
+static uint32_t ptr_hash(V v) { return (uint32_t)(((uint64_t)(uintptr_t)v * 0x9E3779B97F4A7C15u) >> 33); }
+
+/* the UTF-16 units of a string's bytes at *p: one, or two in *second */
+static inline uint32_t next_unit(const unsigned char **p, uint32_t *second) {
+  uint32_t c = *(*p)++;
+  *second = 0;
+  if (c < 0x80) return c;
+  int extra = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : 1;
+  c &= 0x3Fu >> extra;
+  while (extra--) c = c << 6 | (*(*p)++ & 0x3Fu);
+  if (c < 0x10000) return c;
+  *second = 0xDC00 + ((c - 0x10000) & 0x3FF);
+  return 0xD800 + ((c - 0x10000) >> 10);
+}
+static uint32_t string_hash(V v) {        /* String.hashCode */
+  if (v->aux) return v->aux;
+  const unsigned char *p = (const unsigned char *)((Str *)v)->data, *e = p + ((Str *)v)->len;
+  uint32_t h = 0, second;
+  while (p < e) {
+    h = 31 * h + next_unit(&p, &second);
+    if (second) h = 31 * h + second;
+  }
+  v->aux = h;
   return h;
 }
+static uint32_t murmur_chars(const char *s, size_t len) {      /* Murmur3.hashUnencodedChars */
+  const unsigned char *p = (const unsigned char *)s, *e = p + len;
+  uint32_t h = 0, n = 0, held = 0;
+  while (p < e) {
+    uint32_t u[2];
+    u[0] = next_unit(&p, &u[1]);
+    for (int i = 0; i < (u[1] ? 2 : 1); i++, n++) {
+      if (n & 1) h = mix_h1(h, mix_k1(held | u[i] << 16));
+      else held = u[i];
+    }
+  }
+  if (n & 1) h ^= mix_k1(held);
+  return fmix(h, 2 * n);
+}
+/* of the symbol of this name, with no namespace */
+uint32_t rt_name_hash(const char *name) { return combine(murmur_chars(name, strlen(name)), 0); }
+static uint32_t double_hash(double d) {
+  uint64_t u;
+  if (d != d) u = 0x7ff8000000000000u;
+  else memcpy(&u, &d, 8);
+  return fold64(u);
+}
 
+/* a host object's: what its class registered, else its payload's */
+static uint32_t hobj_hash(V v) {
+  V f = rt_hobj_opt(((HObj *)v)->cls, rt_keyword(NULL, "hash"));
+  if (f != NIL) return (uint32_t)rt_to_i64(rt_call(f, 1, &v));
+  V p = ((HObj *)v)->payload;
+  return rt_type(p) == T_LONG ? fold64((uint64_t)rt_to_i64(p)) : rt_hash32(p) * 31u + string_hash(((HObj *)v)->cls);
+}
+
+/* hash: Util.hasheq */
 uint32_t rt_hash32(V v) {
+  switch (rt_type(v)) {
+  case T_LONG: return murmur_long(rt_to_i64(v));
+  case T_BIG: case T_DEC: {
+    V n = rt_num_plain(v);
+    return rt_type(n) == T_LONG ? murmur_long(rt_to_i64(n)) : rt_num_hash(n);
+  }
+  case T_DOUBLE: { double d = ((Double *)v)->d; return d == 0 ? 0 : double_hash(d); }
+  case T_STRING: return murmur_int(string_hash(v));
+  case T_KEYWORD: case T_SYMBOL: {
+    if (v->aux) return v->aux;
+    V ns = ((Named *)v)->ns;
+    uint32_t h = combine(murmur_chars(((Str *)((Named *)v)->name)->data, (size_t)((Str *)((Named *)v)->name)->len), ns == NIL ? 0 : string_hash(ns));
+    if (v->tag == T_KEYWORD) h += 0x9e3779b9u;
+    v->aux = h;
+    return h;
+  }
+  case T_INSTANCE: return rt_instance_hash(v);
+  case T_AMAP: case T_HMAP: case T_SET: return rt_unordered_hash(v, false);
+  case T_VECTOR: {
+    Vector *x = (Vector *)v;
+    uint32_t h = 1;
+    for (int64_t i = 0; i < x->count; i++) h = 31 * h + rt_hash32(x->buf->items[i]);
+    return rt_mix_coll(h, (uint32_t)x->count);
+  }
+  }
+  if (is_sequential(v)) return rt_ordered_hash(v, false);
+  return rt_java_hash32(v);
+}
+
+/* .hashCode: Java's */
+uint32_t rt_java_hash32(V v) {
   switch (rt_type(v)) {
   case T_NIL: return 0;
   case T_TRUE: return 1231;
   case T_FALSE: return 1237;
-  case T_LONG: return mix64((uint64_t)rt_to_i64(v));
-  case T_DOUBLE: {
-    double d = ((Double *)v)->d;
-    if (d == 0) d = 0;  /* -0.0 */
-    uint64_t u; memcpy(&u, &d, 8);
-    return mix64(u ^ 0x5bd1e995u);
-  }
+  case T_LONG: return fold64((uint64_t)rt_to_i64(v));
+  case T_DOUBLE: return double_hash(((Double *)v)->d);
   case T_RATIO: case T_BIG: case T_DEC: return rt_num_hash(v);
-  case T_CHAR: return mix64(((Char *)v)->cp + 0x10000u);
-  case T_POINTER: return mix64((uint64_t)(uintptr_t)((Pointer *)v)->p ^ 0x9e3779b9u);
-  case T_FILE: return rt_hash32(((File *)v)->path) ^ 1234321u;
-  case T_HOBJ: return rt_hash32(((HObj *)v)->payload) * 31u + rt_hash32(((HObj *)v)->cls);
-  case T_INSTANCE: return rt_instance_hash(v);
-  case T_TYPE: case T_PROTOCOL: return mix64((uint64_t)(uintptr_t)v);
-  case T_UUID: {  /* UUID.hashCode */
-    uint64_t x = (uint64_t)(((Uuid *)v)->msb ^ ((Uuid *)v)->lsb);
-    return (uint32_t)(x >> 32) ^ (uint32_t)x;
-  }
-  case T_STRING: {
-    if (v->aux) return v->aux;
-    uint32_t h = hash_bytes(((Str *)v)->data, ((Str *)v)->len);
-    if (!h) h = 1;
-    v->aux = h;
-    return h;
-  }
+  case T_CHAR: return ((Char *)v)->cp;
+  case T_STRING: return string_hash(v);
+  case T_FILE: return string_hash(((File *)v)->path) ^ 1234321u;
+  case T_UUID: return fold64((uint64_t)(((Uuid *)v)->msb ^ ((Uuid *)v)->lsb));
+  case T_HOBJ: return hobj_hash(v);
+  case T_INSTANCE: return rt_instance_java_hash(v);
+  case T_POINTER: return ptr_hash((V)((Pointer *)v)->p);
   case T_KEYWORD: case T_SYMBOL: {
-    if (v->aux) return v->aux;
-    uint32_t h = rt_hash32(((Named *)v)->name) * 31 + rt_hash32(((Named *)v)->ns);
-    h += v->tag == T_KEYWORD ? 0x9e3779b9u : 0;
-    if (!h) h = 1;
-    v->aux = h;
-    return h;
+    V ns = ((Named *)v)->ns;
+    return combine(string_hash(((Named *)v)->name), ns == NIL ? 0 : string_hash(ns)) + (v->tag == T_KEYWORD ? 0x9e3779b9u : 0);
   }
-  case T_AMAP: case T_HMAP: {
-    uint32_t h = 0;
-    for (V s = rt_seq(v); s; s = rt_next(s)) {
-      V e = rt_first(s);
-      h += 31u * (31u + rt_hash32(rt_key(e))) + rt_hash32(rt_val(e));   /* the entry as a vector */
-    }
-    return h;
+  case T_AMAP: case T_HMAP: case T_SET: return rt_unordered_hash(v, true);
   }
-  case T_SET: {
-    uint32_t h = 0;
-    for (V s = rt_seq(v); s; s = rt_next(s)) h += rt_hash32(rt_first(s));
-    return h;
-  }
-  }
-  if (is_sequential(v)) {
-    uint32_t h = 1;
-    for (V s = rt_seq(v); s; s = rt_next(s)) h = 31 * h + rt_hash32(rt_first(s));
-    return h;
-  }
-  return mix64((uint64_t)(uintptr_t)v);
+  if (is_sequential(v)) return rt_ordered_hash(v, true);
+  return ptr_hash(v);                     /* Object's: the object itself */
+}
+
+/* of the elements of v, in order: as a vector's */
+uint32_t rt_ordered_hash(V v, bool java) {
+  uint32_t h = 1, n = 0;
+  for (V s = rt_seq(v); s; s = rt_next(s), n++) h = 31 * h + (java ? rt_java_hash32(rt_first(s)) : rt_hash32(rt_first(s)));
+  return java ? h : rt_mix_coll(h, n);
+}
+V rt_java_hash(V v) {
+  if (v == NIL) rt_error("java.lang.NullPointerException", "hashCode: target is nil");
+  return FIX((int32_t)rt_java_hash32(v));
 }
 V rt_hash(V v) { return FIX((int32_t)rt_hash32(v)); }
 

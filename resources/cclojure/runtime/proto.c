@@ -53,6 +53,15 @@ V rt_make_type(V name, V basis, V kind) {
   t->basis = rt_vec(basis);
   t->kind = rt_to_i64(kind);
   t->cname = class_name_of(name);
+  /* a record's hash begins with that of its class's name, the namespace munged and the name not */
+  const char *nm = rt_cstr(((Named *)name)->name);
+  size_t len = strlen(t->cname);
+  char *full = malloc(len + 1);
+  if (!full) abort();
+  memcpy(full, t->cname, len + 1);
+  memcpy(full + len - strlen(nm), nm, strlen(nm));
+  t->hash = rt_name_hash(full);
+  free(full);
   return (V)t;
 }
 
@@ -284,33 +293,36 @@ static uint32_t mix_ptr(V v) {
 }
 
 uint32_t rt_instance_hash(V v) {
-  if (rt_is_record(v)) return rt_hash32(rt_record_map(v)) * 31u + rt_hash32(rt_itype(v)->name);
+  if (rt_is_record(v)) return rt_itype(v)->hash ^ rt_hash32(rt_record_map(v));
   V m = rt_imethod(v, IM_hasheq);
-  if (!m) m = rt_imethod(v, IM_hashCode);
+  return m ? (uint32_t)rt_to_i64(rt_call(m, 1, &v)) : rt_instance_java_hash(v);
+}
+uint32_t rt_instance_java_hash(V v) {
+  if (rt_is_record(v)) return rt_java_hash32(rt_record_map(v));
+  V m = rt_imethod(v, IM_hashCode);
   if (m) return (uint32_t)rt_to_i64(rt_call(m, 1, &v));
+  if (rt_iflags(v) & (IF_MAP | IF_JMAP | IF_SET | IF_JSET | IF_SEQUENTIAL)) return (uint32_t)rt_to_i64(rt_coll_java_hash(v));
   return mix_ptr(v);   /* Object.hashCode, as on the JVM */
 }
 
 /* (coll-hash* x): the hash Clojure's own maps, sets and sequences with
    x's entries / elements have: a collection type's hasheq */
-V rt_coll_hash(V v) {
+static V coll_hash(V v, bool java) {
   int64_t f = rt_iflags(v);
-  uint32_t h;
+  uint32_t h = 0, n = 0;
   if (f & (IF_MAP | IF_JMAP)) {          /* as a hash map */
-    h = 0;
-    for (V s = rt_seq(v); s; s = rt_next(s)) {
-      V e = rt_first(s);
-      h += 31u * (31u + rt_hash32(rt_key(e))) + rt_hash32(rt_val(e));
+    for (V s = rt_seq(v); s; s = rt_next(s), n++) {
+      V e = rt_first(s), k = rt_key(e), x = rt_val(e);
+      h += java ? rt_java_hash32(k) ^ rt_java_hash32(x) : rt_mix_coll(31u * (31u + rt_hash32(k)) + rt_hash32(x), 2);
     }
   } else if (f & (IF_SET | IF_JSET)) {
-    h = 0;
-    for (V s = rt_seq(v); s; s = rt_next(s)) h += rt_hash32(rt_first(s));
-  } else if (f & IF_SEQUENTIAL) {
-    h = 1;
-    for (V s = rt_seq(v); s; s = rt_next(s)) h = 31 * h + rt_hash32(rt_first(s));
-  } else h = mix_ptr(v);
-  return FIX((int32_t)h);
+    for (V s = rt_seq(v); s; s = rt_next(s), n++) h += java ? rt_java_hash32(rt_first(s)) : rt_hash32(rt_first(s));
+  } else if (f & IF_SEQUENTIAL) return FIX((int32_t)rt_ordered_hash(v, java));
+  else return FIX((int32_t)mix_ptr(v));
+  return FIX((int32_t)(java ? h : rt_mix_coll(h, n)));
 }
+V rt_coll_hash(V v) { return coll_hash(v, false); }
+V rt_coll_java_hash(V v) { return coll_hash(v, true); }
 
 int rt_instance_compare(V a, V b) {
   if (rt_type(a) == T_INSTANCE) {
@@ -692,15 +704,11 @@ V rt_tnode(V k, V v, V l, V r) {
 
 /* (hash-ordered-coll c), (hash-unordered-coll c): as the hash of a sequence
    / set of c's elements (a map's hash is that of its entries, unordered) */
-V rt_hash_ordered(V c) {
-  uint32_t h = 1;
-  for (V s = rt_seq(c); s; s = rt_next(s)) h = 31 * h + rt_hash32(rt_first(s));
-  return FIX((int32_t)h);
-}
+V rt_hash_ordered(V c) { return FIX((int32_t)rt_ordered_hash(c, false)); }
 V rt_hash_unordered(V c) {
-  uint32_t h = 0;
-  for (V s = rt_seq(c); s; s = rt_next(s)) h += rt_hash32(rt_first(s));
-  return FIX((int32_t)h);
+  uint32_t h = 0, n = 0;
+  for (V s = rt_seq(c); s; s = rt_next(s), n++) h += rt_hash32(rt_first(s));
+  return FIX((int32_t)rt_mix_coll(h, n));
 }
 
 /* (equals* a b): a.equals(b), the host's own equality: a type's equals

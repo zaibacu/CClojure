@@ -1084,7 +1084,7 @@
   (valAt [_ k nf] (case k :tag tag :form form nf))
   Object
   (equals [_ o] (and (instance? TaggedLiteral o) (= tag (:tag o)) (= form (:form o))))
-  (hashCode [_] (+ (* 31 (hash tag)) (hash form))))
+  (hashCode [_] (+ (* 31 (java-hash* tag)) (if (nil? form) 0 (java-hash* form)))))
 (defn tagged-literal [tag form] (TaggedLiteral. tag form))
 (defn tagged-literal? [x] (instance? TaggedLiteral x))
 
@@ -1661,19 +1661,19 @@
   clojure.lang.Counted (count [_] (count @m))
   clojure.lang.Seqable (seq [_] (jmap-seq m))
   Object (toString [_] (str "{" (clojure.string/join ", " (map (fn [e] (str (key e) "=" (val e))) @m)) "}"))
-  (equals [_ o] (= @m (into {} (seq o)))) (hashCode [_] (hash @m)))
+  (equals [_ o] (= @m (into {} (seq o)))) (hashCode [_] (java-hash* @m)))
 (deftype ConcurrentHashMap [m]
   clojure.lang.ILookup (valAt [_ k] (get @m k)) (valAt [_ k nf] (get @m k nf))
   clojure.lang.Counted (count [_] (count @m))
   clojure.lang.Seqable (seq [_] (jmap-seq m))
   Object (toString [_] (str "{" (clojure.string/join ", " (map (fn [e] (str (key e) "=" (val e))) @m)) "}"))
-  (equals [_ o] (= @m (into {} (seq o)))) (hashCode [_] (hash @m)))
+  (equals [_ o] (= @m (into {} (seq o)))) (hashCode [_] (java-hash* @m)))
 (deftype ConcurrentSkipListMap [m]
   clojure.lang.ILookup (valAt [_ k] (get @m k)) (valAt [_ k nf] (get @m k nf))
   clojure.lang.Counted (count [_] (count @m))
   clojure.lang.Seqable (seq [_] (jmap-seq m))
   Object (toString [_] (str "{" (clojure.string/join ", " (map (fn [e] (str (key e) "=" (val e))) @m)) "}"))
-  (equals [_ o] (= @m (into {} (seq o)))) (hashCode [_] (hash @m)))
+  (equals [_ o] (= @m (into {} (seq o)))) (hashCode [_] (java-hash* @m)))
 (defn- new-hash-map ([] (HashMap. (atom {}))) ([x] (HashMap. (atom (if (number? x) {} (into {} (seq x)))))) ([_ _] (new-hash-map)))
 (defn- new-chm ([] (ConcurrentHashMap. (atom {}))) ([x] (ConcurrentHashMap. (atom (if (number? x) {} (into {} (seq x)))))))
 (defn- new-cslm

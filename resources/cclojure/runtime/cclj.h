@@ -484,6 +484,7 @@ V rt_mul_p_n(int n, V *a);
 bool rt_is_num(V a);
 bool rt_num_equiv(V a, V b);
 uint32_t rt_num_hash(V v);
+V rt_num_plain(V v);
 V rt_num_norm(V v);                    /* a big integer that fits as the long it is */
 bool rt_long_fits(V v, int64_t *out);
 V rt_big_lit(const char *digits, int radix, bool neg, int kind);   /* kind -1: a long if it fits */
@@ -569,7 +570,15 @@ static inline V rt_nil_p(V a) { return BOOL(a == NIL); }
 static inline V rt_some_p(V a) { return BOOL(a != NIL); }
 static inline V rt_true_p(V a) { return BOOL(a == TRUE_V); }
 static inline V rt_false_p(V a) { return BOOL(a == FALSE_V); }
-uint32_t rt_hash32(V v);
+uint32_t rt_hash32(V v);                /* as Clojure's hash */
+uint32_t rt_java_hash32(V v);           /* as Java's hashCode */
+uint32_t rt_name_hash(const char *name);
+uint32_t rt_mix_coll(uint32_t h, uint32_t n);
+uint32_t rt_ordered_hash(V v, bool java);
+uint32_t rt_unordered_hash(V v, bool java);   /* of a map or set (coll.c) */
+V rt_java_hash(V v);
+V rt_mix_collection_hash(V h, V n);
+V rt_hash_combine(V a, V b);
 V rt_hash(V v);
 int rt_compare_c(V a, V b);
 V rt_compare(V a, V b);
@@ -728,7 +737,8 @@ V rt_conj_n(int n, V *a);
 V rt_list_n(int n, V *a);
 V rt_vector_n(int n, V *a);
 V rt_vec(V c);
-V rt_hash_map_n(int n, V *a);
+V rt_hash_map_n(int n, V *a);            /* a map literal: up to 8 entries as given */
+V rt_hash_map_fn(int n, V *a);           /* hash-map */
 V rt_array_map_n(int n, V *a);
 V rt_hash_set_n(int n, V *a);
 V rt_set(V c);
@@ -1012,7 +1022,7 @@ typedef struct { Obj h; V m[IM_N]; } IMethods;   /* fn or NIL, by IM_ */
 /* ifaces: the full names (symbols) of the interfaces it implements, for
    protocol dispatch; methods: their implementations; flags: IF_ */
 typedef struct {
-  Obj h; V name; V basis; int64_t kind; const char *cname;
+  Obj h; V name; V basis; int64_t kind; const char *cname; uint32_t hash;
   IMethods *methods; V ifaces; int64_t flags;
 } TypeObj;
 /* data: the map of a record, the field values (a vector) of a deftype;
@@ -1058,7 +1068,9 @@ V rt_instance_to_string(V x);            /* Object/toString, or NIL */
 void rt_print_instance(Buf *b, V v, bool readably);
 void rt_str_instance(Buf *b, V v);
 uint32_t rt_instance_hash(V v);
+uint32_t rt_instance_java_hash(V v);
 V rt_coll_hash(V v);
+V rt_coll_java_hash(V v);
 #define RT_MAP_ENTRY 1   /* h.aux of a vector that is a map entry */
 V rt_map_entry_p(V x);
 V rt_hash_ordered(V c);
