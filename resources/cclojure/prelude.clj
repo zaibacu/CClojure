@@ -555,7 +555,7 @@
     (if ks
       (let [k (first ks)]
         (recur (if (contains? m k) (assoc ret k (get m k)) ret) (next ks)))
-      ret)))
+      (with-meta ret (meta m)))))
 
 (defn zipmap [ks vs]
   (loop [m {} ks (seq ks) vs (seq vs)]
@@ -573,10 +573,10 @@
           {} coll))
 
 (defn update-vals [m f]
-  (reduce-kv (fn [acc k v] (assoc acc k (f v))) {} m))
+  (with-meta (reduce-kv (fn [acc k v] (assoc acc k (f v))) {} m) (meta m)))
 
 (defn update-keys [m f]
-  (reduce-kv (fn [acc k v] (assoc acc (f k) v)) {} m))
+  (with-meta (reduce-kv (fn [acc k v] (assoc acc (f k) v)) {} m) (meta m)))
 
 (defn sort-by
   ([keyfn coll] (sort-by keyfn compare coll))
@@ -634,7 +634,6 @@
 
 ;; ------------------------------------------------- metadata / transients
 
-;; meta / with-meta are prims: only deftypes implementing IMeta / IObj keep it
 (defn vary-meta [x f & args] (with-meta x (apply f (meta x) args)))
 (defn transient [coll] coll)
 (defn persistent! [coll] coll)
@@ -963,11 +962,11 @@
 ;; clojure.walk
 (defn clojure.walk/walk [inner outer form]
   (cond
-    (list? form) (outer (apply list (map inner form)))
-    (map? form) (outer (into {} (map (fn [e] (inner e)) form)))
-    (vector? form) (outer (mapv inner form))
-    (set? form) (outer (into #{} (map inner form)))
-    (seq? form) (outer (doall (map inner form)))
+    (list? form) (outer (with-meta (apply list (map inner form)) (meta form)))
+    (map-entry? form) (outer (map-entry (inner (key form)) (inner (val form))))
+    (seq? form) (outer (with-meta (doall (map inner form)) (meta form)))
+    (record? form) (outer (reduce (fn [r x] (conj r (inner x))) form form))
+    (coll? form) (outer (into (empty form) (map inner form)))
     :else (outer form)))
 
 (defn clojure.walk/postwalk [f form]
@@ -1100,6 +1099,62 @@
   "The next form of a PushbackReader; opts as for read-string."
   ([stream] (clojure.edn/read {} stream))
   ([opts stream] (edn-read* opts stream)))
+
+(defn read-string
+  "The first form of string s, as clojure.edn reads it: data, nothing is
+  evaluated, and the reader's shorthands for code ('x, #(), `x, @x) are not
+  there."
+  ([s] (clojure.edn/read-string {:eof ::eof} s) (read-string {} s))
+  ([opts s]
+   (let [x (clojure.edn/read-string (if (contains? opts :eof) opts (assoc opts :eof ::eof)) s)]
+     (if (= x ::eof) (throw (RuntimeException. "EOF while reading")) x))))
+
+(defn Throwable->map
+  "A throwable as data, without stack traces: there are none."
+  [e]
+  (let [chain (take-while some? (iterate ex-cause e))
+        root (last chain)]
+    (cond-> {:via (mapv (fn [e] (cond-> {:type (symbol (str (class e)))}
+                                  (ex-message e) (assoc :message (ex-message e))
+                                  (ex-data e) (assoc :data (ex-data e))))
+                        chain)
+             :trace []}
+      (ex-message root) (assoc :cause (ex-message root))
+      (ex-data root) (assoc :data (ex-data root)))))
+
+;; ------------------------------------------------- resources, programs
+
+(defn clojure.java.io/resource
+  "The file of a resource, or nil: the first there is under a directory of
+  $CCLJ_RESOURCE_PATH (:-separated), then under resources/ beside the
+  executable."
+  ([path]
+   (first (filter file-exists?*
+                  (map (fn [dir] (clojure.java.io/file dir path))
+                       (concat (remove empty? (clojure.string/split (or (System/getenv "CCLJ_RESOURCE_PATH") "") #":"))
+                               (when-let [dir (exe-dir*)] [(str dir "/resources")]))))))
+  ([path _loader] (clojure.java.io/resource path)))
+
+(defn clojure.java.shell/sh
+  "Runs a program with its arguments, strings, until it ends. Options after
+  them: :in (its input: a string, a byte array, a file or a stream), :in-enc
+  and :out-enc (charsets; :out-enc :bytes leaves the output a byte array),
+  :env (a map, or NAME=value strings, in place of this environment), :dir.
+  Returns {:exit code :out string :err string}."
+  [& args]
+  (let [[cmd opts] (split-with string? args)
+        {:keys [in in-enc out-enc env dir]} (apply hash-map opts)
+        input (cond (nil? in) nil
+                    (bytes? in) in
+                    (string? in) (if in-enc (string-bytes* in in-enc) (string-bytes* in))
+                    :else (with-open [s (clojure.java.io/input-stream in)] (read-all-bytes* s)))
+        vars (cond (nil? env) nil
+                   (map? env) (mapv (fn [e] (str (if (keyword? (key e)) (name (key e)) (key e)) "=" (val e))) env)
+                   :else (vec env))
+        [exit out err] (sh* (vec cmd) input vars dir)]
+    {:exit exit
+     :out (cond (= :bytes out-enc) out out-enc (bytes->string* out out-enc) :else (bytes->string* out))
+     :err (bytes->string* err)}))
 
 ;; ---------------------------------------------------- sorted collections
 ;;
@@ -1353,3 +1408,355 @@
   [iter]
   (when (.hasNext iter)
     (cons (.next iter) (lazy-seq (iterator-seq iter)))))
+
+;; ----------------------------------------- java.util.concurrent, Random
+;;
+;; Host objects and their methods, as functions (see java-class* in the
+;; analyzer).
+
+(defn- new-latch [n]
+  (when (neg? n) (throw (IllegalArgumentException. "count < 0")))
+  (host-object* "java.util.concurrent.CountDownLatch" (atom (long n))))
+(defn- latch-count [l] @(host-payload* l))
+(defn- latch-down [l]
+  (let [c (host-payload* l)]
+    (locking c
+      (when (and (pos? @c) (zero? (swap! c dec)))
+        (monitor-notify-all* c)))
+    nil))
+
+(defn- new-unit [nm nanos] (host-object* "java.util.concurrent.TimeUnit" [nm nanos]))
+(register-host-class!* "java.util.concurrent.TimeUnit"
+                       {:str (fn [u] (nth (host-payload* u) 0))
+                        :compare (fn [a b] (compare (nth (host-payload* a) 1) (nth (host-payload* b) 1)))})
+(def ^:private unit-ns (new-unit "NANOSECONDS" 1))
+(def ^:private unit-us (new-unit "MICROSECONDS" 1000))
+(def ^:private unit-ms (new-unit "MILLISECONDS" 1000000))
+(def ^:private unit-s (new-unit "SECONDS" 1000000000))
+(def ^:private unit-min (new-unit "MINUTES" 60000000000))
+(def ^:private unit-h (new-unit "HOURS" 3600000000000))
+(def ^:private unit-d (new-unit "DAYS" 86400000000000))
+(defn- unit-convert
+  "n of unit `from` in unit `to`, toward 0, held at Long's ends."
+  [to n from]
+  (let [a (nth (host-payload* from) 1) b (nth (host-payload* to) 1)]
+    (if (<= a b)
+      (quot n (quot b a))
+      (let [k (quot a b)]
+        (cond (> n (quot Long/MAX_VALUE k)) Long/MAX_VALUE
+              (< n (quot Long/MIN_VALUE k)) Long/MIN_VALUE
+              :else (* n k))))))
+(defn- unit-to-ns [u n] (unit-convert unit-ns n u))
+(defn- unit-to-us [u n] (unit-convert unit-us n u))
+(defn- unit-to-ms [u n] (unit-convert unit-ms n u))
+(defn- unit-to-s [u n] (unit-convert unit-s n u))
+(defn- unit-to-min [u n] (unit-convert unit-min n u))
+(defn- unit-to-h [u n] (unit-convert unit-h n u))
+(defn- unit-to-d [u n] (unit-convert unit-d n u))
+(defn- unit-sleep [u n] (when (pos? n) (Thread/sleep (unit-to-ms u n))))
+
+(defn- latch-await
+  ([l]
+   (let [c (host-payload* l)]
+     (locking c
+       (loop [] (when (pos? @c) (monitor-wait* c) (recur))))))
+  ([l n unit]
+   (let [c (host-payload* l)
+         end (+' (nano-time*) (unit-to-ns unit n))]
+     (locking c
+       (loop []
+         (or (zero? @c)
+             (let [left (- end (nano-time*))]
+               (if (pos? left)
+                 (do (monitor-wait* c (max 1 (quot left 1000000))) (recur))
+                 false))))))))
+
+;; the atomics: an atom inside
+(defn- new-atomic-long ([] (new-atomic-long 0)) ([n] (host-object* "java.util.concurrent.atomic.AtomicLong" (atom (long n)))))
+(defn- new-atomic-int ([] (new-atomic-int 0)) ([n] (host-object* "java.util.concurrent.atomic.AtomicInteger" (atom (int n)))))
+(defn- new-atomic-bool ([] (new-atomic-bool false)) ([b] (host-object* "java.util.concurrent.atomic.AtomicBoolean" (atom (boolean b)))))
+(defn- new-atomic-ref ([] (new-atomic-ref nil)) ([x] (host-object* "java.util.concurrent.atomic.AtomicReference" (atom x))))
+(doseq [c ["Long" "Integer" "Boolean" "Reference"]]
+  (register-host-class!* (str "java.util.concurrent.atomic.Atomic" c) {:str (fn [x] (str @(host-payload* x)))}))
+(defn- cell-get [x] @(host-payload* x))
+(defn- cell-set [x v] (reset! (host-payload* x) v) nil)
+(defn- cell-get-set [x v] (nth (reset-vals! (host-payload* x) v) 0))
+(defn- cell-update [x f] (swap! (host-payload* x) f))
+(defn- cell-get-update [x f] (nth (swap-vals! (host-payload* x) f) 0))
+(defn- number-cas
+  "Numbers are compared by value, as the fields hold primitives."
+  [x old new]
+  (let [a (host-payload* x)]
+    (loop [] (let [v @a] (cond (not= v old) false (compare-and-set! a v new) true :else (recur))))))
+(defn- ref-cas [x old new] (compare-and-set! (host-payload* x) old new))
+(defn- long-inc [x] (swap! (host-payload* x) unchecked-inc))
+(defn- long-dec [x] (swap! (host-payload* x) unchecked-dec))
+(defn- long-add [x n] (swap! (host-payload* x) unchecked-add n))
+(defn- long-get-inc [x] (nth (swap-vals! (host-payload* x) unchecked-inc) 0))
+(defn- long-get-dec [x] (nth (swap-vals! (host-payload* x) unchecked-dec) 0))
+(defn- long-get-add [x n] (nth (swap-vals! (host-payload* x) unchecked-add n) 0))
+(defn- int-inc [x] (swap! (host-payload* x) unchecked-inc-int))
+(defn- int-dec [x] (swap! (host-payload* x) unchecked-dec-int))
+(defn- int-add [x n] (swap! (host-payload* x) unchecked-add-int n))
+(defn- int-get-inc [x] (nth (swap-vals! (host-payload* x) unchecked-inc-int) 0))
+(defn- int-get-dec [x] (nth (swap-vals! (host-payload* x) unchecked-dec-int) 0))
+(defn- int-get-add [x n] (nth (swap-vals! (host-payload* x) unchecked-add-int n) 0))
+
+;; java.util.Random: [seed, the second gaussian of a pair]; the same seed
+;; draws the same numbers as on the JVM
+(def ^:private random-mask 0xFFFFFFFFFFFF)
+(defn- random-scramble [seed] (bit-and (bit-xor seed 0x5DEECE66D) random-mask))
+(defn- new-random
+  ([] (new-random (crypto-random-long*)))
+  ([seed] (host-object* "java.util.Random" [(atom (random-scramble (long seed))) (atom nil)])))
+(defn- random-set-seed [r seed]
+  (let [[s g] (host-payload* r)] (reset! s (random-scramble (long seed))) (reset! g nil)))
+(defn- random-bits [r n]
+  (unchecked-int (bit-shift-right
+                  (swap! (nth (host-payload* r) 0)
+                         (fn [s] (bit-and (unchecked-add (unchecked-multiply s 0x5DEECE66D) 0xB) random-mask)))
+                  (- 48 n))))
+(defn- random-int
+  ([r] (random-bits r 32))
+  ([r bound]
+   (when-not (pos? bound) (throw (IllegalArgumentException. "bound must be positive")))
+   (let [x (random-bits r 31)]
+     (if (zero? (bit-and bound (dec bound)))
+       (bit-shift-right (* bound x) 31)
+       (loop [u x]
+         (let [v (rem u bound)]
+           (if (> (+ (- u v) (dec bound)) Integer/MAX_VALUE) (recur (random-bits r 31)) v))))))
+  ([r origin bound]
+   (when-not (< origin bound) (throw (IllegalArgumentException. "bound must be greater than origin")))
+   (let [n (- bound origin) x (random-bits r 32)]
+     (cond (zero? (bit-and n (dec n))) (+ origin (bit-and x (dec n)))
+           (<= n Integer/MAX_VALUE)
+           (loop [u (bit-shift-right (bit-and x 0xFFFFFFFF) 1)]
+             (let [v (rem u n)]
+               (if (> (+ (- u v) (dec n)) Integer/MAX_VALUE)
+                 (recur (bit-shift-right (bit-and (random-bits r 32) 0xFFFFFFFF) 1))
+                 (+ origin v))))
+           :else (loop [x x] (if (and (<= origin x) (< x bound)) x (recur (random-bits r 32))))))))
+(defn- random-long [r]
+  (let [high (random-bits r 32)] (unchecked-add (bit-shift-left high 32) (random-bits r 32))))
+(defn- random-double [r]
+  (let [high (random-bits r 26)]
+    (* (double (+ (bit-shift-left high 27) (random-bits r 27))) 1.1102230246251565E-16)))
+(defn- random-float [r] (/ (random-bits r 24) 16777216.0))
+(defn- random-boolean [r] (not (zero? (random-bits r 1))))
+(defn- random-gaussian [r]
+  (let [kept (nth (host-payload* r) 1)]
+    (if-let [g @kept]
+      (do (reset! kept nil) g)
+      (loop []
+        (let [x (- (* 2.0 (random-double r)) 1.0)
+              y (- (* 2.0 (random-double r)) 1.0)
+              s (+ (* x x) (* y y))]
+          (if (or (>= s 1.0) (zero? s))
+            (recur)
+            (let [m (Math/sqrt (/ (* -2.0 (StrictMath/log s)) s))]
+              (reset! kept (* y m))
+              (* x m))))))))
+(defn- random-bytes [r b]
+  (let [n (alength b)]
+    (loop [i 0 x 0]
+      (when (< i n)
+        (let [x (if (zero? (rem i 4)) (random-bits r 32) x)]
+          (aset b i (unchecked-byte x))
+          (recur (inc i) (bit-shift-right x 8)))))))
+
+;; java.util.Base64
+
+(def ^:private base64-std "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+(def ^:private base64-url "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+(defn- base64-encoder ([] (base64-encoder false true)) ([url? pad?] (host-object* "java.util.Base64$Encoder" [url? pad?])))
+(defn- base64-url-encoder [] (base64-encoder true true))
+(defn- base64-unpadded [e] (base64-encoder (nth (host-payload* e) 0) false))
+(defn- base64-encode-str [e b]
+  (let [[url? pad?] (host-payload* e)
+        alphabet (if url? base64-url base64-std)
+        n (alength b)
+        sb (string-builder*)
+        at (fn [i] (bit-and (aget b i) 0xff))
+        put (fn [x] (sb-append* sb (nth alphabet (bit-and x 63))))]
+    (loop [i 0]
+      (when (< i n)
+        (let [left (- n i)
+              x (bit-or (bit-shift-left (at i) 16)
+                        (if (> left 1) (bit-shift-left (at (+ i 1)) 8) 0)
+                        (if (> left 2) (at (+ i 2)) 0))]
+          (put (bit-shift-right x 18))
+          (put (bit-shift-right x 12))
+          (if (> left 1) (put (bit-shift-right x 6)) (when pad? (sb-append* sb \=)))
+          (if (> left 2) (put x) (when pad? (sb-append* sb \=)))
+          (recur (+ i 3)))))
+    (str sb)))
+(defn- base64-encode [e b] (string-bytes* (base64-encode-str e b)))
+(defn- base64-table [alphabet]
+  (into {(int \=) -2} (map-indexed (fn [i c] [(int c) i]) alphabet)))
+(def ^:private base64-tables (delay [(base64-table base64-std) (base64-table base64-url)]))
+(defn- base64-decoder [] (host-object* "java.util.Base64$Decoder" 0))
+(defn- base64-url-decoder [] (host-object* "java.util.Base64$Decoder" 1))
+(defn- base64-fail [& more] (throw (IllegalArgumentException. (apply str more))))
+(defn- base64-decode
+  "Base64.Decoder.decode0, with its messages."
+  [d x]
+  (let [table (nth @base64-tables (host-payload* d))
+        src (if (string? x) (string-bytes* x "ISO-8859-1") x)
+        sl (alength src)
+        out (sink* (inc (* 3 (quot sl 4))) false)
+        emit (fn [x] (write-byte* out (bit-and x 0xff)))]
+    (cond
+      (zero? sl) (byte-array 0)
+      (< sl 2) (base64-fail "Input byte[] should at least have 2 bytes for base64 bytes")
+      :else
+      (let [[sp shift bits]
+            (loop [sp 0 bits 0 shift 18]
+              (if (>= sp sl)
+                [sp shift bits]
+                (let [raw (aget src sp) sp (inc sp) b (get table raw -1)]
+                  (cond
+                    (= b -2) (if (or (and (= shift 6) (or (= sp sl) (not= (int \=) (aget src sp)))) (= shift 18))
+                               (base64-fail "Input byte array has wrong 4-byte ending unit")
+                               [(if (= shift 6) (inc sp) sp) shift bits])
+                    (neg? b) (base64-fail "Illegal base64 character " (if (neg? raw) "-" "") (format "%x" (abs raw)))
+                    :else (let [bits (bit-or bits (bit-shift-left b shift)) shift (- shift 6)]
+                            (if (neg? shift)
+                              (do (emit (bit-shift-right bits 16)) (emit (bit-shift-right bits 8)) (emit bits)
+                                  (recur sp 0 18))
+                              (recur sp bits shift)))))))]
+        (case shift
+          6 (emit (bit-shift-right bits 16))
+          0 (do (emit (bit-shift-right bits 16)) (emit (bit-shift-right bits 8)))
+          12 (base64-fail "Last unit does not have enough valid bits")
+          nil)
+        (when (< sp sl) (base64-fail "Input byte array has incorrect ending byte at " sp))
+        (sink-bytes* out)))))
+
+(java-class* java.util.Base64
+  {:static {getEncoder base64-encoder getUrlEncoder base64-url-encoder getDecoder base64-decoder getUrlDecoder base64-url-decoder}})
+(java-class* java.util.Base64$Encoder
+  {:methods {encode base64-encode encodeToString base64-encode-str withoutPadding base64-unpadded}})
+(java-class* java.util.Base64$Decoder {:methods {decode base64-decode}})
+
+;; java.util.UUID's other getters
+
+(defn- uuid-version [u] (bit-and (bit-shift-right (uuid-msb* u) 12) 15))
+(defn- uuid-variant [u]
+  (let [l (uuid-lsb* u)]
+    (bit-and (unsigned-bit-shift-right l (- 64 (unsigned-bit-shift-right l 62))) (bit-shift-right l 63))))
+(java-class* java.util.UUID {:instance uuid? :methods {version uuid-version variant uuid-variant}})
+
+;; java.util's mutable maps: an atom of a persistent one, sorted or not
+
+(defn- jmap-seq [m] (seq @m))
+(defn- jmap-put [m k v] (get (nth (swap-vals! m assoc k v) 0) k))
+(defn- jmap-put-new [m k v]
+  (let [[old] (swap-vals! m (fn [m] (if (some? (get m k)) m (assoc m k v))))] (get old k)))
+(defn- jmap-remove [m k] (get (nth (swap-vals! m dissoc k) 0) k))
+(defn- jmap-put-all [m other] (swap! m into (seq other)) nil)
+(defn- jmap-clear [m] (swap! m empty) nil)
+(deftype HashMap [m]
+  clojure.lang.ILookup (valAt [_ k] (get @m k)) (valAt [_ k nf] (get @m k nf))
+  clojure.lang.Counted (count [_] (count @m))
+  clojure.lang.Seqable (seq [_] (jmap-seq m))
+  Object (toString [_] (str "{" (clojure.string/join ", " (map (fn [e] (str (key e) "=" (val e))) @m)) "}"))
+  (equals [_ o] (= @m (into {} (seq o)))) (hashCode [_] (hash @m)))
+(deftype ConcurrentHashMap [m]
+  clojure.lang.ILookup (valAt [_ k] (get @m k)) (valAt [_ k nf] (get @m k nf))
+  clojure.lang.Counted (count [_] (count @m))
+  clojure.lang.Seqable (seq [_] (jmap-seq m))
+  Object (toString [_] (str "{" (clojure.string/join ", " (map (fn [e] (str (key e) "=" (val e))) @m)) "}"))
+  (equals [_ o] (= @m (into {} (seq o)))) (hashCode [_] (hash @m)))
+(deftype ConcurrentSkipListMap [m]
+  clojure.lang.ILookup (valAt [_ k] (get @m k)) (valAt [_ k nf] (get @m k nf))
+  clojure.lang.Counted (count [_] (count @m))
+  clojure.lang.Seqable (seq [_] (jmap-seq m))
+  Object (toString [_] (str "{" (clojure.string/join ", " (map (fn [e] (str (key e) "=" (val e))) @m)) "}"))
+  (equals [_ o] (= @m (into {} (seq o)))) (hashCode [_] (hash @m)))
+(defn- new-hash-map ([] (HashMap. (atom {}))) ([x] (HashMap. (atom (if (number? x) {} (into {} (seq x)))))) ([_ _] (new-hash-map)))
+(defn- new-chm ([] (ConcurrentHashMap. (atom {}))) ([x] (ConcurrentHashMap. (atom (if (number? x) {} (into {} (seq x)))))))
+(defn- new-cslm
+  ([] (ConcurrentSkipListMap. (atom (sorted-map))))
+  ([x] (ConcurrentSkipListMap. (atom (if (fn? x) (sorted-map-by x) (into (sorted-map) (seq x)))))))
+(defn- jm-put [x k v] (jmap-put (.-m x) k v))
+(defn- jm-put-new [x k v] (jmap-put-new (.-m x) k v))
+(defn- jm-get-or [x k d] (get x k d))
+(defn- jm-remove [x k] (jmap-remove (.-m x) k))
+(defn- jm-clear [x] (jmap-clear (.-m x)))
+(defn- jm-put-all [x other] (jmap-put-all (.-m x) other))
+(defn- jm-has [x k] (contains? @(.-m x) k))
+(defn- jm-keys [x] (or (keys @(.-m x)) ()))
+(defn- jm-vals [x] (or (vals @(.-m x)) ()))
+(defn- jm-entries [x] (or (seq @(.-m x)) ()))
+(java-class* java.util.HashMap
+  {:type HashMap :new new-hash-map
+   :methods {put jm-put putIfAbsent jm-put-new getOrDefault jm-get-or remove jm-remove clear jm-clear putAll jm-put-all
+             containsKey jm-has keySet jm-keys values jm-vals entrySet jm-entries}})
+(java-class* java.util.concurrent.ConcurrentHashMap
+  {:type ConcurrentHashMap :new new-chm
+   :methods {put jm-put putIfAbsent jm-put-new getOrDefault jm-get-or remove jm-remove clear jm-clear putAll jm-put-all
+             containsKey jm-has keySet jm-keys values jm-vals entrySet jm-entries}})
+(java-class* java.util.concurrent.ConcurrentSkipListMap
+  {:type ConcurrentSkipListMap :new new-cslm
+   :methods {put jm-put putIfAbsent jm-put-new getOrDefault jm-get-or remove jm-remove clear jm-clear putAll jm-put-all
+             containsKey jm-has keySet jm-keys values jm-vals entrySet jm-entries}})
+
+;; java.nio.file.Files, java.io.RandomAccessFile
+
+(def ^:private replace-existing (symbol "REPLACE_EXISTING"))
+(def ^:private copy-attributes (symbol "COPY_ATTRIBUTES"))
+(def ^:private atomic-move (symbol "ATOMIC_MOVE"))
+(def ^:private open-append (symbol "APPEND"))
+(def ^:private open-create (symbol "CREATE"))
+(def ^:private open-truncate (symbol "TRUNCATE_EXISTING"))
+(def ^:private open-write (symbol "WRITE"))
+(defn- files-copy [from to options]
+  (cond (not (file-exists?* from)) (throw (make-exception* "java.nio.file.NoSuchFileException" (str from) nil))
+        (and (file-exists?* to) (not (some #{replace-existing} options)))
+        (throw (make-exception* "java.nio.file.FileAlreadyExistsException" (str to) nil))
+        (file-directory?* from) (do (file-mkdir* to) to)
+        :else (do (with-open [in (open-file* from 0) out (open-file* to 1)] (clojure.java.io/copy in out)) to)))
+(defn- files-write [file data options]
+  (with-open [out (open-file* file (if (some #{open-append} options) 2 1))]
+    (write-bytes* out data 0 (alength data)))
+  file)
+(defn- files-exists [f _options] (file-exists?* f))
+(java-class* java.nio.file.Files {:static {copy files-copy write files-write exists files-exists}})
+(java-class* java.nio.file.StandardCopyOption
+  {:static {REPLACE_EXISTING replace-existing COPY_ATTRIBUTES copy-attributes ATOMIC_MOVE atomic-move}})
+(java-class* java.nio.file.StandardOpenOption
+  {:static {APPEND open-append CREATE open-create TRUNCATE_EXISTING open-truncate WRITE open-write}})
+(defn- raf? [x] (= :random-access (stream-kind* x)))
+(java-class* java.io.RandomAccessFile
+  {:instance raf? :new raf-open* :methods {seek raf-seek* getFilePointer raf-pointer*}})
+
+(java-class* java.util.concurrent.CountDownLatch
+  {:new new-latch :methods {await latch-await countDown latch-down getCount latch-count}})
+(java-class* java.util.concurrent.TimeUnit
+  {:static {NANOSECONDS unit-ns MICROSECONDS unit-us MILLISECONDS unit-ms SECONDS unit-s MINUTES unit-min
+            HOURS unit-h DAYS unit-d}
+   :methods {toNanos unit-to-ns toMicros unit-to-us toMillis unit-to-ms toSeconds unit-to-s toMinutes unit-to-min
+             toHours unit-to-h toDays unit-to-d convert unit-convert sleep unit-sleep}})
+(java-class* java.util.concurrent.atomic.AtomicLong
+  {:new new-atomic-long
+   :methods {get cell-get set cell-set getAndSet cell-get-set compareAndSet number-cas
+             incrementAndGet long-inc decrementAndGet long-dec addAndGet long-add
+             getAndIncrement long-get-inc getAndDecrement long-get-dec getAndAdd long-get-add
+             longValue cell-get intValue cell-get}})
+(java-class* java.util.concurrent.atomic.AtomicInteger
+  {:new new-atomic-int
+   :methods {get cell-get set cell-set getAndSet cell-get-set compareAndSet number-cas
+             incrementAndGet int-inc decrementAndGet int-dec addAndGet int-add
+             getAndIncrement int-get-inc getAndDecrement int-get-dec getAndAdd int-get-add
+             longValue cell-get intValue cell-get}})
+(java-class* java.util.concurrent.atomic.AtomicBoolean
+  {:new new-atomic-bool :methods {get cell-get set cell-set getAndSet cell-get-set compareAndSet number-cas}})
+(java-class* java.util.concurrent.atomic.AtomicReference
+  {:new new-atomic-ref
+   :methods {get cell-get set cell-set getAndSet cell-get-set compareAndSet ref-cas
+             updateAndGet cell-update getAndUpdate cell-get-update}})
+(java-class* java.util.Random
+  {:new new-random
+   :methods {nextInt random-int nextLong random-long nextDouble random-double nextFloat random-float
+             nextBoolean random-boolean nextGaussian random-gaussian nextBytes random-bytes setSeed random-set-seed}})

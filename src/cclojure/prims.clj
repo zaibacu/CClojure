@@ -239,7 +239,7 @@
    'remove-shutdown-hook* {:arities {1 "rt_remove_shutdown_hook"}}
    'start-time-ms* {:arities {0 "rt_start_time_ms()"}}
    'heap-stats* {:arities {1 "rt_heap_stats"}}
-   'Thread/sleep {:arities {1 "rt_sleep"}}
+   'Thread/sleep {:arities {1 "rt_sleep" 2 "rt_sleep2"}}
 
    ;; equality / predicates
    '= {:arities {1 "((void)%1, TRUE_V)" 2 "rt_eq"} :varargs "rt_eq_n"}
@@ -298,7 +298,7 @@
    'vector {:arities {} :varargs "rt_vector_n"}
    'vec {:arities {1 "rt_vec"}}
    'hash-map {:arities {} :varargs "rt_hash_map_n"}
-   'array-map {:arities {} :varargs "rt_hash_map_n"}
+   'array-map {:arities {} :varargs "rt_array_map_n"}
    'hash-set {:arities {} :varargs "rt_hash_set_n"}
    'set {:arities {1 "rt_set"}}
    'get {:arities {2 "rt_get2" 3 "rt_get3"}}
@@ -504,6 +504,7 @@
    'host-object* {:arities {2 "rt_hobj_new"}}
    'host-class* {:arities {1 "rt_hobj_class"}}
    'host-payload* {:arities {1 "rt_hobj_payload"}}
+   'host-reset!* {:arities {2 "rt_hobj_reset"}}
    'register-host-class!* {:arities {2 "rt_hobj_register"}}
    'host-class-opt* {:arities {2 "rt_hobj_opt"}}
    're-groups {:arities {1 "rt_re_groups"}}
@@ -644,6 +645,12 @@
    'file-real* {:arities {1 "rt_file_real"}}
    'file-temp* {:arities {4 "rt_file_temp"}}
    'file-delete-on-exit* {:arities {1 "rt_file_delete_on_exit"}}
+   'raf-open* {:arities {2 "rt_raf_open"}}
+   'raf-seek* {:arities {2 "rt_raf_seek"}}
+   'raf-pointer* {:arities {1 "rt_raf_pointer"}}
+   'method-set-length* {:arities {2 "rt_method_set_length"}}
+   'exe-dir* {:arities {0 "rt_exe_dir()"}}
+   'sh* {:arities {4 "rt_sh"}}
    'method-length* {:arities {1 "rt_method_length"}}
    'pop-out! {:arities {0 "rt_pop_out()"}}
    'read-line {:arities {0 "rt_read_line()"}}
@@ -798,7 +805,7 @@
    '.wait 'monitor-wait*
    '.notify 'monitor-notify*
    '.notifyAll 'monitor-notify-all*
-   '.setLength 'sb-set-length*
+   '.setLength 'method-set-length*
    '.get 'get
    '.count 'count
    '.nth 'nth

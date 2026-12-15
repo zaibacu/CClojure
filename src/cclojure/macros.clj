@@ -584,7 +584,7 @@
         news (map (fn [_] (gensym "new__")) pairs)
         olds (map (fn [_] (gensym "old__")) pairs)]
     (list (cc 'let) (vec (concat (mapcat (fn [n [_ v]] [n v]) news pairs)
-                                 (mapcat (fn [o [s _]] [o s]) olds pairs)))
+                                 (mapcat (fn [o [s _]] [o (list 'clojure.core/var-root* s)]) olds pairs)))
           (list* 'do (map (fn [n [s _]] (list 'clojure.core/set-root!* s n)) news pairs))
           (list 'try (list* 'do body)
                 (list* 'finally (map (fn [o [s _]] (list 'clojure.core/set-root!* s o)) olds pairs))))))
@@ -600,6 +600,16 @@
                      Float/TYPE float-array Double/TYPE double-array Boolean/TYPE boolean-array
                      Character/TYPE char-array} type 'object-array))
           n)))
+
+(defn expand-into-array
+  "(into-array Type coll): an array of a primitive type, else of any objects."
+  [[_ type coll :as form]]
+  (if (= 2 (count form))
+    (list (cc 'object-array) (list (cc 'vec) type))
+    (let [p (second (re-find #"^(Byte|Short|Integer|Long|Float|Double|Boolean|Character)/TYPE$" (str type)))]
+      (list (cc (get {"Integer" 'int-array "Character" 'char-array} p
+                     (if p (symbol (str (clojure.string/lower-case p) "-array")) 'object-array)))
+            (list (cc 'vec) coll)))))
 
 (defn- var-sym [v] (if (and (seq? v) (= 'var (first v))) (second v) v))
 
@@ -648,6 +658,7 @@
    'binding expand-binding
    'with-redefs expand-with-redefs
    'make-array expand-make-array
+   'into-array expand-into-array
    'with-precision expand-with-precision
    'alter-var-root (fn [[_ v f & args]]
                      (let [sym (var-sym v)]

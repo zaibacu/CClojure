@@ -653,6 +653,30 @@ on the JVM. The differences:
   class with an `=` payload, hashes and `compare`s by the payload, and
   `(register-host-class!* cls {:str f :print f :compare f :inst-ms f})`
   gives its class `str`, printing, a comparator and `inst?`/`inst-ms`.
+- Java classes written in Clojure: the ones above and, from the prelude,
+  `CountDownLatch`, `TimeUnit`, `AtomicLong`, `AtomicInteger`,
+  `AtomicBoolean`, `AtomicReference`, `java.util.Random` (a seed draws what
+  it draws on the JVM), `Base64`, `HashMap`, `ConcurrentHashMap`,
+  `ConcurrentSkipListMap`, `RandomAccessFile`, and of `Files` `copy`,
+  `write`, `exists`, `readAllBytes` and `createTempDirectory`. A library
+  adds its own at the top level of a namespace:
+
+  ```clojure
+  (java-class* java.time.LocalDate
+    {:static {of local-date, EPOCH epoch-date}    ; LocalDate/of, LocalDate/EPOCH
+     :methods {plusDays plus-days}                ; (.plusDays d 1) => (plus-days d 1)
+     :instance local-date?})                      ; or :type, a deftype; else host objects
+  ```
+
+  Code compiled after the form can use the class by its Java name. `:new`
+  would name the function that `(LocalDate. ...)` calls. A type the program
+  defines goes before a Java class of the same simple name.
+- `clojure.java.shell/sh`, `Throwable->map` (with an empty `:trace`), and
+  `clojure.java.io/resource`: a file under a directory of
+  `$CCLJ_RESOURCE_PATH` (`:`-separated), then under `resources/` beside the
+  executable.
+- Metadata on collections, symbols, functions and records, kept by the
+  functions that keep it in Clojure.
 - Java interop for the common cases: `Math/*` (the last digit of `sin`,
   `cbrt` and the like is the C library's; `StrictMath/log` is Java's),
   `System/*`, the statics of `Long`, `Integer`, `Double` and `Character` for
@@ -697,9 +721,9 @@ with `*out*` and `*err*` discarded and an empty `*in*`.
   beyond Clojure's own (see [Protocols and types](#protocols-and-types));
   `definterface`, `proxy`, `gen-class`.
 - Mutable `deftype` fields (`^:volatile-mutable`); use an atom.
-- core.async, executors and the rest of `java.util.concurrent`.
-- `eval`, and `clojure.core/read-string` at runtime (`clojure.edn/read-string`
-  works).
+- core.async, executors and most of the rest of `java.util.concurrent`.
+- `eval`; `read-string` reads data as `clojure.edn` does, not code (`'x`,
+  `#()`, `@x`).
 - Parts of `java.math`: prime tests and random BigIntegers, `sqrt`, the
   `...ValueExact` methods. A `RoundingMode` is a symbol (`'HALF_UP`) and a
   `MathContext` a vector (`[10 HALF_UP]`), though both are written as on the
@@ -707,8 +731,8 @@ with `*out*` and `*err*` discarded and an empty `*in*`.
 - Primitive vectors: `vector-of` makes a plain vector.
 - `clojure.test.junit` and `clojure.test.tap`; stack traces, so also in test
   reports (see [Testing with clojure.test](#testing-with-clojuretest)).
-- Metadata: it is accepted and ignored, except `^:private`. Only types
-  implementing `IMeta`/`IObj` keep it (`meta` and `with-meta` call them).
+- Metadata of vars, namespaces, atoms and the empty list `()`: the first two
+  do not exist at runtime, the others give none.
 - `*print-length*`, `*print-level*`, `*print-meta*` and friends can be
   bound, but printing ignores them.
 - Loading code at runtime: `require` and `use` must be top-level forms with

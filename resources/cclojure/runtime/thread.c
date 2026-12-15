@@ -786,7 +786,7 @@ V rt_pop_bindings(void) {
 
 V rt_get_thread_bindings(void) { return rt_self->bindings ? rt_self->bindings : rt_hash_map_n(0, NULL); }
 
-static Obj unbound = {T_FALSE, 0xB0B0};
+static Obj unbound = {T_FALSE, 0, 0xB0B0};
 
 V rt_dyn_get_slow(V sym, V root) {
   V v = rt_get3(rt_self->bindings, sym, (V)&unbound);

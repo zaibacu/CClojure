@@ -29,7 +29,13 @@
 #include <sys/ioctl.h>
 #include <sys/utsname.h>
 #include <sys/stat.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 enum { SK_FD, SK_STDIO, SK_BYTES, SK_SINK, SK_BUFIN, SK_BUFOUT, SK_DECODE, SK_ENCODE, SK_PUSH, SK_FN };
 enum { CS_UTF8, CS_LATIN1, CS_ASCII, CS_UTF16, CS_UTF16BE, CS_UTF16LE };
@@ -926,8 +932,162 @@ V rt_system_property(V name) {
   return NIL;
 }
 
-/* .length: of a string, a StringBuilder or a file */
-V rt_method_length(V x) { return rt_type(x) == T_FILE ? rt_file_stat(FIX(3), x) : rt_count(x); }
+/* java.io.RandomAccessFile: a stream on a descriptor, read and written at its position */
+V rt_raf_open(V path, V mode) {
+  const char *p = path_of(path), *m = rt_cstr(mode);
+  if (strcmp(m, "r") && strcmp(m, "rw") && strcmp(m, "rws") && strcmp(m, "rwd"))
+    rt_error("java.lang.IllegalArgumentException",
+             "Illegal mode \"%s\" must be one of \"r\", \"rw\", \"rws\", or \"rwd\"", m);
+  int fd = open(p, (m[1] ? O_RDWR | O_CREAT : O_RDONLY) | (m[1] && m[2] ? O_SYNC : 0) | O_CLOEXEC, 0666);
+  struct stat st;
+  if (fd >= 0 && fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) { close(fd); fd = -1; errno = EISDIR; }
+  if (fd < 0) rt_error("java.io.FileNotFoundException", "%s (%s)", p, strerror(errno));
+  return rt_io_fd_stream5(FIX(fd), FIX(S_IN | S_OUT | S_CHAN), TRUE_V, rt_str_cstr("java.io.RandomAccessFile"), NIL);
+}
+static int raf_fd(V x, const char *m) {
+  if (rt_type(x) != T_STREAM || !(((Stream *)x)->dir & S_CHAN))
+    rt_error("java.lang.IllegalArgumentException", "No matching method %s found for class %s", m, rt_type_name(x));
+  ensure_open((Stream *)x);
+  return ((Stream *)x)->fd;
+}
+V rt_raf_seek(V x, V pos) {
+  int fd = raf_fd(x, "seek");
+  int64_t n = rt_to_i64(pos);
+  if (n < 0) io_error("Negative seek offset");
+  if (lseek(fd, (off_t)n, SEEK_SET) < 0) io_error(strerror(errno));
+  return NIL;
+}
+V rt_raf_pointer(V x) { return rt_from_i64((int64_t)lseek(raf_fd(x, "getFilePointer"), 0, SEEK_CUR)); }
+V rt_raf_set_length(V x, V n) {
+  int fd = raf_fd(x, "setLength");
+  if (ftruncate(fd, (off_t)rt_to_i64(n)) != 0) io_error(strerror(errno));
+  if (lseek(fd, 0, SEEK_CUR) > (off_t)rt_to_i64(n)) lseek(fd, 0, SEEK_END);
+  return NIL;
+}
+V rt_method_set_length(V x, V n) { return rt_type(x) == T_STREAM ? rt_raf_set_length(x, n) : rt_sb_set_length(x, n); }
+
+/* .length: of a string, a StringBuilder, a file or a random-access file */
+V rt_method_length(V x) {
+  if (rt_type(x) == T_FILE) return rt_file_stat(FIX(3), x);
+  if (rt_type(x) == T_STREAM) {
+    struct stat st;
+    return rt_from_i64(fstat(raf_fd(x, "length"), &st) == 0 ? (int64_t)st.st_size : 0);
+  }
+  return rt_count(x);
+}
+
+/* the directory of this executable */
+V rt_exe_dir(void) {
+  char p[PATH_MAX], r[PATH_MAX];
+#ifdef __APPLE__
+  uint32_t n = sizeof p;
+  if (_NSGetExecutablePath(p, &n) != 0) return NIL;
+#else
+  ssize_t n = readlink("/proc/self/exe", p, sizeof p - 1);
+  if (n < 0) return NIL;
+  p[n] = 0;
+#endif
+  if (!realpath(p, r)) return NIL;
+  char *slash = strrchr(r, '/');
+  if (slash) *(slash == r ? slash + 1 : slash) = 0;
+  return rt_str_cstr(r);
+}
+
+static V bytes_from(const char *p, size_t n) {
+  V a = rt_parr_new(PA_BYTE, (int64_t)n);
+  if (n) memcpy(((PArr *)a)->data, p, n);
+  return a;
+}
+/* (sh* argv in env dir): runs a program with the bytes `in` (or nil) as its
+   input; [exit-code output errors], the last two byte arrays. env: a vector
+   of "NAME=value" or nil for this process's. A signal n that ended it is 128 + n. */
+extern char **environ;
+static char **string_array(V v) {
+  int64_t n = rt_count_c(v);
+  char **a = malloc(sizeof(char *) * (size_t)(n + 1));
+  for (int64_t i = 0; i < n; i++) a[i] = strdup(rt_cstr(rt_nth2(v, FIX(i))));
+  a[n] = NULL;
+  return a;
+}
+static void free_strings(char **a) {
+  if (a) for (char **p = a; *p; p++) free(*p);
+  free(a);
+}
+V rt_sh(V argv, V in, V env, V dir) {
+  int p[4][2];                        /* its input, output, errors; why it could not start */
+  for (int i = 0; i < 4; i++) {
+    if (pipe(p[i]) != 0) {
+      int e = errno;
+      while (i--) { close(p[i][0]); close(p[i][1]); }
+      io_error(strerror(e));
+    }
+    fcntl(p[i][0], F_SETFD, FD_CLOEXEC); fcntl(p[i][1], F_SETFD, FD_CLOEXEC);
+  }
+  char **args = string_array(argv), **vars = env == NIL ? NULL : string_array(env);
+  char *cwd = dir == NIL ? NULL : strdup(path_of(dir));
+  size_t in_n = in == NIL ? 0 : (size_t)((PArr *)in)->n, in_at = 0;
+  char *in_p = malloc(in_n + 1);
+  if (in_n) memcpy(in_p, ((PArr *)in)->data, in_n);
+  pid_t pid = fork();
+  if (pid == 0) {
+    sigset_t none;
+    sigemptyset(&none);
+    sigprocmask(SIG_SETMASK, &none, NULL);
+    signal(SIGPIPE, SIG_DFL);
+    dup2(p[0][0], 0); dup2(p[1][1], 1); dup2(p[2][1], 2);
+    int e = 0;
+    if (cwd && chdir(cwd) != 0) e = errno;
+    if (!e) { if (vars) environ = vars; execvp(args[0], args); e = errno; }
+    (void)!write(p[3][1], &e, sizeof e);
+    _exit(127);
+  }
+  int fork_errno = errno, start_errno = 0, status = 0;
+  close(p[0][0]); close(p[1][1]); close(p[2][1]); close(p[3][1]);
+  Buf got[2] = {{0}, {0}};
+  if (pid > 0) {
+    rt_blocking_enter();
+    if (read(p[3][0], &start_errno, sizeof start_errno) != sizeof start_errno) start_errno = 0;
+    fcntl(p[0][1], F_SETFL, O_NONBLOCK);
+#ifdef F_SETNOSIGPIPE
+    fcntl(p[0][1], F_SETNOSIGPIPE, 1);
+#endif
+    struct pollfd f[3] = {{p[0][1], POLLOUT, 0}, {p[1][0], POLLIN, 0}, {p[2][0], POLLIN, 0}};
+    if (!in_n) { close(p[0][1]); f[0].fd = -1; }
+    while (f[0].fd >= 0 || f[1].fd >= 0 || f[2].fd >= 0) {
+      if (poll(f, 3, -1) < 0 && errno != EINTR) break;
+      if (f[0].fd >= 0 && f[0].revents) {
+        ssize_t w = write(f[0].fd, in_p + in_at, in_n - in_at);
+        if (w > 0) in_at += (size_t)w;
+        if ((w < 0 && errno != EAGAIN && errno != EINTR) || in_at == in_n) { close(f[0].fd); f[0].fd = -1; }
+      }
+      for (int i = 1; i < 3; i++)
+        if (f[i].fd >= 0 && f[i].revents) {
+          char b[16384];
+          ssize_t r = read(f[i].fd, b, sizeof b);
+          if (r > 0) {
+            Buf *g = &got[i - 1];
+            if (g->len + (size_t)r > g->cap) g->data = realloc(g->data, g->cap = (g->len + (size_t)r) * 2);
+            memcpy(g->data + g->len, b, (size_t)r);
+            g->len += (size_t)r;
+          } else if (r == 0 || errno != EINTR) { close(f[i].fd); f[i].fd = -1; }
+        }
+    }
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    rt_blocking_leave();
+  } else for (int i = 0; i < 3; i++) close(i ? p[i][0] : p[i][1]);
+  close(p[3][0]);
+  V out = bytes_from(got[0].data, got[0].len), err = bytes_from(got[1].data, got[1].len);
+  free(got[0].data); free(got[1].data); free(in_p); free(cwd);
+  free_strings(args); free_strings(vars);
+  if (pid < 0) io_error(strerror(fork_errno));
+  if (start_errno) {
+    char where[PATH_MAX + 32] = "";
+    if (dir != NIL) snprintf(where, sizeof where, " (in directory \"%s\")", path_of(dir));
+    rt_error("java.io.IOException", "Cannot run program \"%s\"%s: error=%d, %s",
+             rt_cstr(rt_nth2(argv, FIX(0))), where, start_errno, strerror(start_errno));
+  }
+  return rt_vector_n(3, (V[]){FIX(WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status)), out, err});
+}
 
 V rt_file_p(V x) { return BOOL(rt_type(x) == T_FILE); }
 V rt_file_path(V x) {

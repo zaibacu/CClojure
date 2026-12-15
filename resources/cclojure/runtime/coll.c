@@ -194,7 +194,7 @@ V rt_realized_p(V d) {
 /* ----------------------------------------------------------------- maps */
 
 #define AMAP_MAX 8
-static Obj hsub_marker = {T_NIL, 0xC0DE};
+static Obj hsub_marker = {T_NIL, 0, 0xC0DE};
 #define HSUB ((V)&hsub_marker)
 
 static inline bool keq(V a, V b) { return a == b || rt_equiv(a, b); }
@@ -419,7 +419,7 @@ static V map_get(V m, V k, V nf) {
   return nf;
 }
 static bool map_has(V m, V k) {
-  static Obj sentinel = {T_FALSE, 2};
+  static Obj sentinel = {T_FALSE, 0, 2};
   return map_get(m, k, (V)&sentinel) != (V)&sentinel;
 }
 
@@ -519,13 +519,25 @@ V rt_hash_map_n(int n, V *a) {
   for (int i = 0; i < n; i += 2) m = map_assoc(m, a[i], a[i + 1]);
   return m;
 }
+/* array-map: in the order given, however many */
+V rt_array_map_n(int n, V *a) {
+  if (n & 1) rt_error("java.lang.IllegalArgumentException", "No value supplied for key: %s", rt_cstr(rt_pr_str_n(1, a + n - 1)));
+  AMap *m = amap_new(n / 2);
+  m->count = 0;
+  for (int i = 0; i < n; i += 2) {
+    int64_t at = amap_index(m, a[i]);
+    if (at < 0) { at = m->count++; m->kvs[2 * at] = a[i]; }
+    m->kvs[2 * at + 1] = a[i + 1];
+  }
+  return (V)m;
+}
 V rt_hash_set_n(int n, V *a) {
   V s = set_make(empty_map());
   for (int i = 0; i < n; i++) s = set_conj(s, a[i]);
   return s;
 }
 V rt_set(V c) {
-  if (rt_type(c) == T_SET) return c;
+  if (rt_type(c) == T_SET) return rt_put_meta(c, NIL);
   V s = set_make(empty_map());
   for (V q = rt_seq(c); q; q = rt_next(q)) s = set_conj(s, rt_first(q));
   return s;
@@ -766,7 +778,7 @@ static V queue_seq(V c) {
 }
 
 V rt_conj1(V c) { return c == NIL ? rt_vec_from_array(0, NULL) : c; }
-V rt_conj(V c, V x) {
+static V conj_plain(V c, V x) {
   switch (rt_type(c)) {
   case T_NIL: return list_cons(x, EMPTY_V, 1);
   case T_VECTOR: return vec_conj(c, x);
@@ -797,6 +809,11 @@ V rt_conj(V c, V x) {
   }
   bad_type("conj", c);
 }
+V rt_conj(V c, V x) {
+  /* a Cons or another seq starts a new one, without */
+  if (rt_type(c) == T_CONS ? ((Cons *)c)->count < 0 : rt_type(c) == T_VSEQ || rt_type(c) == T_RSEQ) return conj_plain(c, x);
+  return rt_keep_meta(c, conj_plain(c, x));
+}
 V rt_conj_n(int n, V *a) {
   if (n == 0) return rt_vec_from_array(0, NULL);
   V c = a[0];
@@ -807,7 +824,7 @@ V rt_conj_n(int n, V *a) {
 
 V rt_vector_n(int n, V *a) { return rt_vec_from_array(n, a); }
 V rt_vec(V c) {
-  if (rt_type(c) == T_VECTOR) return c;
+  if (rt_type(c) == T_VECTOR) return rt_put_meta(c, NIL);
   V v = empty_vector();
   for (V s = rt_seq(c); s; s = rt_next(s)) v = vec_conj(v, rt_first(s));
   return v;
@@ -856,7 +873,7 @@ V rt_get3(V m, V k, V nf) {
 }
 V rt_get2(V m, V k) { return rt_get3(m, k, NIL); }
 
-V rt_assoc(V m, V k, V v) {
+static V assoc_plain(V m, V k, V v) {
   switch (rt_type(m)) {
   case T_NIL: return map_assoc(empty_map(), k, v);
   case T_AMAP: case T_HMAP: return map_assoc(m, k, v);
@@ -869,13 +886,16 @@ V rt_assoc(V m, V k, V v) {
   }
   bad_type("assoc", m);
 }
+V rt_assoc(V m, V k, V v) {
+  return rt_keep_meta(m, assoc_plain(m, k, v));
+}
 V rt_assoc_n(int n, V *a) {
   if (n < 3 || !(n & 1)) rt_error("java.lang.IllegalArgumentException", "assoc expects even number of arguments after map/vector");
   V m = a[0];
   for (int i = 1; i < n; i += 2) m = rt_assoc(m, a[i], a[i + 1]);
   return m;
 }
-V rt_dissoc(V m, V k) {
+static V dissoc_plain(V m, V k) {
   switch (rt_type(m)) {
   case T_NIL: return NIL;
   case T_AMAP: case T_HMAP: return map_dissoc(m, k);
@@ -892,18 +912,24 @@ V rt_dissoc(V m, V k) {
   }
   bad_type("dissoc", m);
 }
+V rt_dissoc(V m, V k) {
+  return rt_keep_meta(m, dissoc_plain(m, k));
+}
 V rt_dissoc_n(int n, V *a) {
   V m = a[0];
   for (int i = 1; i < n; i++) m = rt_dissoc(m, a[i]);
   return m;
 }
-V rt_disj(V s, V k) {
+static V disj_plain(V s, V k) {
   if (s == NIL) return NIL;
   if (rt_type(s) == T_INSTANCE) return rt_icall(s, IM_disjoin, "clojure.lang.IPersistentSet", 1, k);
   if (rt_type(s) != T_SET) bad_type("disj", s);
   V m = ((Set *)s)->map;
   V nm = map_dissoc(m, k);
   return nm == m ? s : set_make(nm);
+}
+V rt_disj(V s, V k) {
+  return rt_keep_meta(s, disj_plain(s, k));
 }
 V rt_disj_n(int n, V *a) {
   V s = a[0];
@@ -981,7 +1007,7 @@ V rt_peek(V c) {
   }
   bad_type("peek", c);
 }
-V rt_pop(V c) {
+static V pop_plain(V c) {
   switch (rt_type(c)) {
   case T_NIL: return NIL;
   case T_VECTOR: {
@@ -996,6 +1022,9 @@ V rt_pop(V c) {
   }
   bad_type("pop", c);
 }
+V rt_pop(V c) {
+  return rt_type(c) == T_CONS ? pop_plain(c) : rt_keep_meta(c, pop_plain(c));
+}
 V rt_subvec3(V v, V s, V e) {
   if (rt_type(v) != T_VECTOR) bad_type("subvec", v);
   int64_t a = rt_to_i64(s), b = rt_to_i64(e), n = ((Vector *)v)->count;
@@ -1005,7 +1034,7 @@ V rt_subvec3(V v, V s, V e) {
 }
 V rt_subvec2(V v, V s) { return rt_subvec3(v, s, rt_count(v)); }
 
-V rt_empty(V c) {
+static V empty_plain(V c) {
   switch (rt_type(c)) {
   case T_VECTOR: return empty_vector();
   case T_AMAP: case T_HMAP: return empty_map();
@@ -1019,6 +1048,9 @@ V rt_empty(V c) {
   case T_EMPTY: case T_CONS: case T_LAZY: case T_VSEQ: case T_RSEQ: return EMPTY_V;
   }
   return NIL;
+}
+V rt_empty(V c) {
+  return rt_keep_meta(c, empty_plain(c));
 }
 V rt_rseq(V c) {
   if (rt_type(c) == T_INSTANCE) return rt_icall(c, IM_rseq, "clojure.lang.Reversible", 0);
@@ -1099,7 +1131,7 @@ V rt_sort2(V cmp, V c) {
   sort_cmp = cmp;
   merge_sort(a->items, t->items, a->n);
   sort_cmp = saved;
-  return rt_list_n((int)a->n, a->items);
+  return rt_keep_meta(c, rt_list_n((int)a->n, a->items));
 }
 V rt_sort1(V c) { return rt_sort2(NIL, c); }
 V rt_shuffle(V c) {

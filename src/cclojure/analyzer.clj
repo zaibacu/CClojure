@@ -59,7 +59,8 @@
 (def lib-prefixes
   "C name prefix of each library namespace (see lib-cname)."
   {"clojure.core" "core" "clojure.string" "str" "clojure.set" "set"
-   "clojure.walk" "walk" "clojure.java.io" "io" "clojure.edn" "edn"})
+   "clojure.walk" "walk" "clojure.java.io" "io" "clojure.edn" "edn"
+   "clojure.java.shell" "shell"})
 
 (def ^:private lib-char-names
   {\- "_" \? "_p" \! "_bang" \* "_star" \> "_gt" \< "_lt" \= "_eq" \+ "_plus"
@@ -156,15 +157,42 @@
           (= s "java.util.UUID") "UUID"
           :else s)))
 
+(def ^:private ^:dynamic *private-ok*
+  "Whether a private name of another namespace resolves: in #'ns/name."
+  false)
+
+;; Java classes written in Clojure: (java-class* java.time.LocalDate {...})
+
+(defn java-class
+  "What java-class* declared of the class `nm` (a string) names, in full or
+  simply (LocalDate), or nil."
+  [nm]
+  (let [{:keys [java java-simple]} @*state*]
+    (or (get java nm) (get java (get java-simple nm)))))
+
+(declare resolve-symbol const)
+
+(defn- java-class-node
+  "The value of the class java-class* declared as `nm`, what (class x) gives, or nil."
+  [nm]
+  (when-let [{:keys [name type]} (java-class nm)]
+    (if type
+      (binding [*private-ok* true] (resolve-symbol type {}))
+      (const (symbol name)))))
+
+(defn- java-static
+  "The global that is the static method or field `sym` (LocalDate/of), or nil."
+  [sym]
+  (when-let [f (and (not (get-in @*state* [:ns-globals (namespace sym)]))
+                    (get-in (java-class (str (get (:aliases @*state*) (symbol (namespace sym)) (namespace sym))))
+                            [:static (symbol (name sym))]))]
+    (binding [*private-ok* true] (resolve-symbol f {}))))
+
 (defn- c-fn-node
   "A C function declared with cclojure.c/defn in namespace `ns`."
   [ns nm]
   (when-let [spec (get-in @*state* [:c-fns ns nm])]
     {:op :prim-val :sym (symbol ns (str nm)) :spec spec}))
-
-(def ^:private ^:dynamic *private-ok*
-  "Whether a private name of another namespace resolves: in #'ns/name."
-  false)
 
 (defn- ns-global
   "Global `nm` of program namespace `ns`, as seen from the current namespace."
@@ -202,12 +230,12 @@
                          (-> s (update :order conj (:cname info)) (update :set conj (:cname info))))))))
     {:op :local :cname (:cname info) :sym sym}))
 
-(defn resolve-symbol [sym env]
+(defn resolve-symbol* [sym env]
   (or (when-not (namespace sym)
         (when-let [info (get-in env [:locals sym])]
           (local-node sym info env)))
       (if (namespace sym)
-        (resolve-qualified sym)
+        (or (java-static sym) (resolve-qualified sym))
         (or (when (user-mode?)
               (if-let [info (get-in @*state* [:ns-globals (cur-ns) sym])]
                 (global-node info)
@@ -217,6 +245,13 @@
             (when (user-mode?) (refer-all-lookup sym))
             (core-lookup sym)))
       (error (str "Unable to resolve symbol: " sym " in this context"))))
+
+(defn resolve-symbol
+  "The node of what `sym` names. One marked ::any names a private global too."
+  [sym env]
+  (if (::any (meta sym))
+    (binding [*private-ok* true] (resolve-symbol* sym env))
+    (resolve-symbol* sym env)))
 
 ;; ------------------------------------------------------------------ AST
 
@@ -846,11 +881,58 @@
   '#{. def if do let* loop* recur fn* letfn* quote throw try var new set! ns in-ns
      require use import refer-clojure defmacro exception-instance? monitor-enter monitor-exit
      clojure.core/set-root!* clojure.core/var-key* clojure.core/var-root* clojure.core/exception-instance?
-     clojure.core/qualified-sym* clojure.core/instance-check* clojure.core/class-key*})
+     java-class* clojure.core/java-class* clojure.core/qualified-sym* clojure.core/instance-check* clojure.core/class-key*})
 
 ;; these a local can shadow, as they are functions or macros on the JVM
 (def ^:private shadowable-forms
   '#{ns in-ns require use import refer-clojure defmacro exception-instance?})
+
+(defn- declare-java-class!
+  "(java-class* java.time.LocalDate
+     {:new f, :static {of f, EPOCH v}, :methods {plusDays f}, :type T or :instance p})
+  Says which functions and values of this namespace stand for a Java class in
+  the code compiled after it: (LocalDate. ...) is (f ...), LocalDate/of is f,
+  (.plusDays d 1) is (f d 1) when d is one. One is an instance of the deftype
+  T, or what p is true of, or else a host object of the class (host-object*).
+  All are names of functions or values, none is an expression."
+  [[_ cls {:keys [static methods type instance] ctor :new :as spec} & more]]
+  (when-not (and (symbol? cls) (map? spec) (empty? more) (every? symbol? (concat (vals static) (vals methods))))
+    (error "Usage: (java-class* java.pkg.Class {:new f :static {name f} :methods {name f} :type T :instance p})"))
+  (let [here (if (user-mode?) (cur-ns) "clojure.core")
+        full (fn [s]
+               (when s
+                 (let [node (binding [*private-ok* true] (resolve-symbol s {}))]
+                   (cond (:user-ns node) (with-meta (symbol (:user-ns node) (str (:sym node))) {::any true})
+                         (= :global (:op node)) (symbol (:name node))
+                         (= :prim-val (:op node)) (symbol "clojure.core" (name s))
+                         :else (error (str s " is not a global of " here))))))
+        nm (str cls)]
+    (swap! *state*
+           #(-> %
+                (assoc-in [:java nm] {:name nm :new (full ctor) :type (full type) :instance (full instance)
+                                      :static (update-vals static full) :methods (update-vals methods full)})
+                (assoc-in [:java-simple (last (str/split nm #"\."))] nm)
+                (update :java-methods
+                        (fn [t] (reduce (fn [t m] (update t m (fnil (comp vec distinct conj) []) nm)) t (keys methods))))))
+    (const nil)))
+
+(defn- java-instance-form [{:keys [type instance name]} x]
+  (cond type (list 'clojure.core/instance-of* type x)
+        instance (list instance x)
+        :else (list 'clojure.core/class-instance?* (list 'quote (symbol name)) x)))
+
+(defn- java-method-form
+  "The call (.m target args) of a method some java-class* has: its function
+  when target is of the class, else `(other target args)`."
+  [m target args other]
+  (let [t (gensym "target__")
+        as (mapv (fn [_] (gensym "arg__")) args)]
+    (list 'let* (into [t target] (interleave as args))
+          (reduce (fn [else nm]
+                    (let [c (java-class nm)]
+                      (list 'if (java-instance-form c t) (list* (get (:methods c) m) t as) else)))
+                  (other t as)
+                  (reverse (get-in @*state* [:java-methods m]))))))
 
 (defn- analyze-interop [[op & args :as form] env]
   (let [nm (name op)]
@@ -861,6 +943,21 @@
           (analyze (with-meta (list 'clojure.core/field* (first args) (keyword (subs nm 2))) (meta form)) env))
       ;; (.method obj args)
       (and (str/starts-with? nm ".") (> (count nm) 1) (not= nm ".."))
+      (if-let [target (and (not (::plain (meta op))) (get-in @*state* [:java-methods (symbol (subs nm 1))]))]
+        (do (when (empty? args) (error (str "Method call " nm " needs an object")))
+            (analyze (with-meta
+                       (java-method-form (symbol (subs nm 1)) (first args) (rest args)
+                                         (if (if-let [f (get p/methods (symbol nm))]
+                                               ;; (.get x) is no call of get: only the classes have it
+                                               (let [{:keys [arities varargs]} (when-not (get-in @*state* [:core-globals f])
+                                                                                 (get p/prims f))]
+                                                 (or (nil? arities) varargs (contains? arities (count args))))
+                                               (contains? m/interface-methods (symbol (subs nm 1))))
+                                           (fn [t as] (list* (with-meta op {::plain true}) t as))
+                                           (fn [t as] (list 'clojure.core/imethod-call* t (list 'quote (symbol (subs nm 1)))
+                                                            (list* 'clojure.core/list as)))))
+                       (meta form))
+                     env))
       (if-let [target (get p/methods (symbol nm))]
         (analyze (with-meta (list* (if (namespace target) target (symbol "clojure.core" (name target))) args)
                    (meta form))
@@ -872,7 +969,7 @@
                                         (list* 'clojure.core/list (rest args)))
                          (meta form))
                        env))
-          (error (str "Unsupported Java interop method: " nm))))
+          (error (str "Unsupported Java interop method: " nm)))))
       ;; (Class. args)
       (and (str/ends-with? nm ".") (> (count nm) 1))
       (analyze (with-meta (list* 'new (symbol (subs nm 0 (dec (count nm)))) args) (meta form)) env))))
@@ -927,7 +1024,9 @@
   (if-let [ctor (and (contains? #{"java.io" "java.lang" "java.math" "clojure.lang" nil} (some->> (str cls) (re-find #"^(.*)\.[^.]+$") second))
                      (io-constructors (last (str/split (str cls) #"\."))))]
     (analyze (with-meta (apply ctor raw-args) (meta form)) env)
-    (analyze-new* form env)))
+    (if-let [ctor (and (not (:user-ns (type-node cls env))) (:new (java-class (str cls))))]
+      (analyze (with-meta (list* ctor raw-args) (meta form)) env)
+      (analyze-new* form env))))
 
 (defn- analyze-new* [[_ cls & args] env]
   (let [full (class-name cls)
@@ -938,7 +1037,7 @@
       ;; a fresh object for (locking ...)
       (and (#{"Object" "java.lang.Object"} (str cls)) (empty? args))
       {:op :prim-call :c "rt_atom(NIL)" :args []}
-      (#{"StringBuilder" "java.lang.StringBuilder"} (str cls))
+      (#{"StringBuilder" "java.lang.StringBuilder" "StringBuffer" "java.lang.StringBuffer"} (str cls))
       (do (when (> (count args) 1) (error "StringBuilder takes at most one argument"))
           (prim-call 'string-builder* (get p/prims 'string-builder*) args))
       (#{"UUID" "java.util.UUID"} (str cls))
@@ -986,7 +1085,7 @@
   (symbol (:name node)))
 
 (defn- set-root [target value env]
-  (let [node (when (symbol? target) (resolve-symbol target env))]
+  (let [node (when (symbol? target) (binding [*private-ok* true] (resolve-symbol target env)))]
     (when-not (= :global (:op node)) (error (str "Can't change the root of " target)))
     {:op :set-global :id (:id node) :cname (:cname node) :lib-ns (:lib-ns node)
      :user-ns (:user-ns node) :val (analyze value (non-tail env))}))
@@ -1054,6 +1153,7 @@
         clojure.core/class-key*
         (let [t (second form)]
           (or (type-node t env)
+              (java-class-node (str t))
               (if (or (namespace t) (re-find #"\." (name t)))
                 (const (symbol (str t)))
                 (error (str "Unable to resolve class or type: " t)))))
@@ -1070,11 +1170,15 @@
             (= :global (:op node))
             (prim-call 'instance-of* (get p/prims 'instance-of*) [node (analyze x (non-tail env))])
             :else
-            (let [full (m/class-full-name cls)]
+            (let [full (or (:name (java-class (str cls))) (m/class-full-name cls))]
               (if (and full (not (re-find #"(Exception|Error|Throwable|ExceptionInfo)$" full)))
-                (analyze (list 'clojure.core/class-instance?* (list 'quote (symbol full)) x) env)
+                (analyze (if-let [c (java-class full)]
+                           (java-instance-form c x)
+                           (list 'clojure.core/class-instance?* (list 'quote (symbol full)) x))
+                         env)
                 (analyze (list 'clojure.core/exception-instance? x (last (str/split (str cls) #"\."))) env)))))
-        clojure.core/var-root* (let [node (resolve-symbol (second form) env)]
+        (java-class* clojure.core/java-class*) (declare-java-class! form)
+        clojure.core/var-root* (let [node (binding [*private-ok* true] (resolve-symbol (second form) env))]
                                  (if (= :global (:op node)) (assoc node :dynamic false) node))
         defmacro (define-macro! form)
         (exception-instance? clojure.core/exception-instance?)
@@ -1117,7 +1221,32 @@
 
 (defn- all-const? [nodes] (every? #(= :const (:op %)) nodes))
 
-(defn analyze [form env]
+(defn- form-meta
+  "The metadata written on a form, without the reader's own and type hints."
+  [form]
+  (when (and (instance? clojure.lang.IObj form) (not-any? #(= "cclojure.analyzer" (namespace %)) (filter keyword? (keys (meta form)))))
+    (not-empty (dissoc (meta form) :line :column :end-line :end-column :file :tag :rettag))))
+
+(defn- with-meta-form? [form]
+  (and (or (vector? form) (map? form) (set? form)
+           (and (seq? form) (or (= 'fn* (first form))
+                                (and (= 'quote (first form)) (form-meta (second form))))))
+       (or (form-meta form) (= 'quote (when (seq? form) (first form))))))
+
+(declare analyze*)
+
+(defn analyze
+  "The node of a form. The metadata on a literal collection, a function or
+  what is quoted becomes its value's."
+  [form env]
+  (if (with-meta-form? form)
+    (let [quoted? (and (seq? form) (= 'quote (first form)))
+          m (form-meta (if quoted? (second form) form))]
+      (prim-call 'with-meta (get p/prims 'with-meta)
+                 [(analyze* form (non-tail env)) (if quoted? (const m) (analyze m (non-tail env)))]))
+    (analyze* form env)))
+
+(defn- analyze* [form env]
   (binding [*form* (if (and (seq? form) (meta form)) form *form*)]
     (cond
       (and (symbol? form) (#{"clojure.lang.PersistentQueue" "PersistentQueue"} (namespace form))
@@ -1134,11 +1263,12 @@
         instance? (if (get-in env [:locals form])
                     (resolve-symbol form env)
                     (resolve-symbol 'clojure.core/instance-of-value* env))
-        (if-let [cls (m/class-full-name form)]
+        (if-let [cls (or (:name (java-class (str form))) (m/class-full-name form))]
           ;; a class as a value is what (class x) gives: a symbol, unless
           ;; the program has a type or a var of that name
           (or (try (resolve-symbol form env) (catch clojure.lang.ExceptionInfo _ nil))
               (type-node form env)
+              (java-class-node cls)
               (const (symbol cls)))
           (resolve-symbol form env)))
 

@@ -790,7 +790,7 @@ bool rt_map_equiv(V a, V b) {
   int64_t fb = rt_iflags(b);
   if (!(is_map(b) || (fb & IF_MAPEQUIV) || ((fb & IF_JMAP) && !(fb & IF_MAP)))) return false;
   if (rt_count_c(a) != rt_count_c(b)) return false;
-  static Obj sentinel = {T_FALSE, 1};
+  static Obj sentinel = {T_FALSE, 0, 1};
   for (V s = rt_seq(a); s; s = rt_next(s)) {
     V e = rt_first(s);
     V bv = rt_get3(b, rt_key(e), (V)&sentinel);
@@ -1138,6 +1138,12 @@ V rt_hobj_payload(V x) {
   if (rt_type(x) != T_HOBJ) rt_error("java.lang.ClassCastException", "%s is not a host object", rt_type_name(x));
   return ((HObj *)x)->payload;
 }
+/* for the few JVM classes that are mutable: java.sql.Timestamp.setNanos */
+V rt_hobj_reset(V x, V payload) {
+  rt_hobj_payload(x);
+  ((HObj *)x)->payload = payload;
+  return NIL;
+}
 #define HOBJ_MAX 128
 static V hobj_classes[HOBJ_MAX], hobj_opts[HOBJ_MAX];
 static int hobj_n;
@@ -1218,13 +1224,53 @@ V rt_class_p(V v) {
   if (rt_type(v) == T_TYPE) return TRUE_V;
   return BOOL(rt_type(v) == T_SYMBOL && !((Named *)v)->ns && strchr(rt_cstr(((Named *)v)->name), '.'));
 }
+/* Metadata. An object that has some is a copy of it, one word longer. */
+static size_t meta_offset(V x) {        /* the object's size without it; 0: it can have none */
+  switch (rt_type(x)) {
+  case T_VECTOR: return sizeof(Vector);
+  case T_HMAP: return sizeof(HMap);
+  case T_AMAP: return sizeof(AMap) + sizeof(V) * 2 * (size_t)((AMap *)x)->count;
+  case T_SET: return sizeof(Set);
+  case T_CONS: return sizeof(Cons);
+  case T_VSEQ: case T_RSEQ: return sizeof(VSeq);
+  case T_QUEUE: return sizeof(Queue);
+  case T_SYMBOL: return sizeof(Named);
+  case T_FN: return sizeof(Fn) + sizeof(V) * (size_t)((Fn *)x)->nfree;
+  case T_INSTANCE: return rt_is_record(x) ? sizeof(Instance) : 0;
+  }
+  return 0;
+}
 V rt_meta(V x) {
-  V f = rt_type(x) == T_INSTANCE ? rt_imethod(x, IM_meta) : NIL;
+  if (!IS_OBJ(x)) return NIL;
+  if (x->flags & HAS_META) return *(V *)((char *)x + meta_offset(x));
+  V f = x->tag == T_INSTANCE ? rt_imethod(x, IM_meta) : NIL;
   return f ? rt_call(f, 1, &x) : NIL;
 }
+V rt_put_meta(V x, V m) {
+  size_t n = IS_OBJ(x) ? meta_offset(x) : 0;
+  if (!n || (m == NIL && !(x->flags & HAS_META))) return x;
+  V y = rt_alloc(n + (m == NIL ? 0 : sizeof(V)));
+  memcpy(y, x, n);
+  y->flags &= (uint16_t)~HAS_META;
+  if (m != NIL) {
+    y->flags |= HAS_META;
+    *(V *)((char *)y + n) = m;
+  }
+  return y;
+}
 V rt_with_meta(V x, V m) {
+  if (m != NIL && !TRUTHY(rt_map_p(m)))
+    rt_error("java.lang.ClassCastException", "class %s cannot be cast to class clojure.lang.IPersistentMap", rt_type_name(m));
+  if (rt_type(x) == T_LAZY) {           /* its elements, as a seq */
+    V s = rt_seq(x);
+    return s ? rt_with_meta(s, m) : EMPTY_V;
+  }
+  if (rt_type(x) == T_EMPTY) return x;  /* there is one (): it has none */
   V f = rt_type(x) == T_INSTANCE ? rt_imethod(x, IM_withMeta) : NIL;
-  return f ? rt_call(f, 2, (V[]){x, m}) : x;
+  if (f) return rt_call(f, 2, (V[]){x, m});
+  if (x == NIL) rt_error("java.lang.NullPointerException", "Cannot invoke \"clojure.lang.IObj.withMeta(clojure.lang.IPersistentMap)\" because \"x\" is null");
+  if (!meta_offset(x)) rt_error("java.lang.ClassCastException", "class %s cannot be cast to class clojure.lang.IObj", rt_type_name(x));
+  return rt_put_meta(x, m);
 }
 V rt_seqable_p(V v) {
   int t = rt_type(v);
@@ -1248,6 +1294,11 @@ V rt_getenv(V name) {
   return v ? rt_str_cstr(v) : NIL;
 }
 V rt_sleep(V ms) { return rt_thread_sleep(ms); }
+V rt_sleep2(V ms, V nanos) {             /* to the nearest millisecond, as the JDK up to 20 */
+  int64_t m = rt_to_i64(ms), n = rt_to_i64(nanos);
+  if (n < 0 || n > 999999) rt_error("java.lang.IllegalArgumentException", "nanosecond timeout value out of range");
+  return rt_thread_sleep(rt_from_i64(m + (n >= 500000 || (n && !m))));
+}
 V rt_command_line(void) { return rt_command_line_args; }
 
 V rt_floor_div(V a, V b) {

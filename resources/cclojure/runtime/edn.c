@@ -223,7 +223,7 @@ static V interpret_token(const char *s) {
 /* --------------------------------------------------------------- forms */
 
 /* what a comment or #_ reads as: nothing */
-static Obj no_form_obj = {T_FALSE, 2};
+static Obj no_form_obj = {T_FALSE, 0, 2};
 #define NO_FORM (&no_form_obj)
 
 static V read_form(Rd *r, bool eof_error, V eof_value);
@@ -498,7 +498,7 @@ static V read_form(Rd *r, bool eof_error, V eof_value) {
 }
 
 static V read_top(Rd *r) {
-  static Obj none = {T_FALSE, 3};
+  static Obj none = {T_FALSE, 0, 3};
   V eof = rt_get3(r->opts, rt_keyword(NULL, "eof"), (V)&none);
   return read_form(r, eof == (V)&none, eof);
 }

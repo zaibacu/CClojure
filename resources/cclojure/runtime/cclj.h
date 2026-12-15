@@ -52,7 +52,8 @@ enum {
   T_NTYPES
 };
 
-struct Obj { uint32_t tag; uint32_t aux; };
+struct Obj { uint16_t tag; uint16_t flags; uint32_t aux; };
+#define HAS_META 1   /* a flag: the object's metadata is in one more word at its end */
 
 #define NIL ((V)0)
 extern Obj rt_true_obj, rt_false_obj, rt_empty_obj;
@@ -69,6 +70,14 @@ extern Obj rt_true_obj, rt_false_obj, rt_empty_obj;
 #define TAG(v)      (((Obj *)(v))->tag)
 static inline bool IS_OBJ(V v) { return v != NIL && !IS_FIX(v); }
 static inline bool TRUTHY(V v) { return v != NIL && v != FALSE_V; }
+
+V rt_meta(V x);
+V rt_with_meta(V x, V m);
+V rt_put_meta(V x, V m);                /* a copy of x with metadata m, or none if nil */
+/* r, made from `from`, with its metadata */
+static inline V rt_keep_meta(V from, V r) {
+  return __builtin_expect(IS_OBJ(from) && (from->flags & HAS_META) && r != from, 0) ? rt_put_meta(r, rt_meta(from)) : r;
+}
 
 static inline int rt_type(V v) {
   if (v == NIL) return T_NIL;
@@ -147,6 +156,7 @@ V rt_all_threads(void);
 int rt_thread_objects(V *out, int max);
 V rt_hobj_class(V x);
 V rt_hobj_payload(V x);
+V rt_hobj_reset(V x, V payload);
 V rt_hobj_register(V cls, V opts);
 V rt_hobj_opt(V cls, V key);
 typedef struct ReProg ReProg;   /* a compiled pattern (regex.c) */
@@ -588,8 +598,6 @@ V rt_sorted_p(V v);
 V rt_reversible_p(V v);
 V rt_indexed_p(V v);
 V rt_class_p(V v);
-V rt_meta(V x);
-V rt_with_meta(V x, V m);
 V rt_seqable_p(V v);
 V rt_atom_p(V v);
 V rt_type_of(V v);
@@ -721,6 +729,7 @@ V rt_list_n(int n, V *a);
 V rt_vector_n(int n, V *a);
 V rt_vec(V c);
 V rt_hash_map_n(int n, V *a);
+V rt_array_map_n(int n, V *a);
 V rt_hash_set_n(int n, V *a);
 V rt_set(V c);
 V rt_get2(V m, V k);
@@ -850,6 +859,13 @@ V rt_file_rename(V from, V to);
 V rt_file_real(V path);
 V rt_file_temp(V dir, V prefix, V suffix, V directory);
 V rt_file_delete_on_exit(V file);
+V rt_raf_open(V path, V mode);
+V rt_raf_seek(V x, V pos);
+V rt_raf_pointer(V x);
+V rt_raf_set_length(V x, V n);
+V rt_method_set_length(V x, V n);
+V rt_exe_dir(void);
+V rt_sh(V argv, V in, V env, V dir);
 V rt_system_property(V name);
 V rt_method_length(V x);
 V rt_reduce_kv(V f, V init, V m);
@@ -908,6 +924,7 @@ V rt_nano_time(void);
 V rt_system_exit(V code);
 V rt_getenv(V name);
 V rt_sleep(V ms);
+V rt_sleep2(V ms, V nanos);
 V rt_command_line(void);
 
 /* ------------------------------------------------------------------ */

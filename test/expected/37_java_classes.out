@@ -1,0 +1,91 @@
+(.getCount done) => 8
+(.await done 5 TimeUnit/MILLISECONDS) => false
+(.get sum) => 0
+(.countDown go) => nil
+(.await done 10 TimeUnit/SECONDS) => true
+(.await done) => nil
+(.getCount done) => 0
+(.countDown done) => nil
+(.getCount done) => 0
+(.get sum) => 28000
+(instance? CountDownLatch go) => true
+(instance? CountDownLatch sum) => false
+(instance? AtomicLong sum) => true
+(instance? AtomicInteger sum) => false
+(= (class go) CountDownLatch) => true
+(class sum) => java.util.concurrent.atomic.AtomicLong
+(CountDownLatch. -1) => java.lang.IllegalArgumentException: count < 0
+false true
+(str TimeUnit/SECONDS) => "SECONDS"
+(.toMillis TimeUnit/SECONDS 90) => 90000
+(.toSeconds TimeUnit/MILLISECONDS 1999) => 1
+(.toSeconds TimeUnit/MILLISECONDS -1999) => -1
+(.toNanos TimeUnit/DAYS 365000000) => 9223372036854775807
+(.toNanos TimeUnit/DAYS -365000000) => -9223372036854775808
+(.toDays TimeUnit/HOURS 49) => 2
+(.toMinutes TimeUnit/HOURS 2) => 120
+(.convert TimeUnit/MILLISECONDS 5 TimeUnit/MINUTES) => 300000
+(.toMicros TimeUnit/MICROSECONDS 7) => 7
+(.toHours TimeUnit/DAYS 1) => 24
+(= TimeUnit/SECONDS TimeUnit/SECONDS) => true
+(map str (sort [TimeUnit/DAYS TimeUnit/NANOSECONDS])) => ("NANOSECONDS" "DAYS")
+(.sleep TimeUnit/MILLISECONDS 1) => nil
+(.incrementAndGet a) => 6
+(.getAndIncrement a) => 6
+(.decrementAndGet a) => 6
+(.getAndDecrement a) => 6
+(.getAndAdd a 10) => 5
+(.addAndGet a -3) => 12
+(.get a) => 12
+(.compareAndSet a 12 100) => true
+(.compareAndSet a 12 200) => false
+(.getAndSet a 7) => 100
+(str a) => "7"
+(.set a 9) => nil
+(.longValue a) => 9
+(.intValue a) => 9
+(do (.set a Long/MAX_VALUE) (.incrementAndGet a)) => -9223372036854775808
+(.incrementAndGet i) => -2147483648
+(.get i) => -2147483648
+(.getAndAdd i -1) => -2147483648
+(str i) => "2147483647"
+(.compareAndSet i 2147483647 0) => true
+(.get i) => 0
+(.get b) => false
+(.compareAndSet b false true) => true
+(.compareAndSet b false true) => false
+(.getAndSet b false) => true
+(str b) => "false"
+(.get r) => :x
+(.compareAndSet r :x :y) => true
+(.compareAndSet r :x :z) => false
+(.getAndSet r [1]) => :y
+(str r) => "[1]"
+(.set r nil) => nil
+(.get r) => nil
+(.get (AtomicReference.)) => nil
+(.get {:a 1} :a) => 1
+(.get [5 6] 1) => 6
+(= a a) => true
+(count (set [a a i])) => 2
+0 -1155484576 8 15 1302116447 1368843515 5700976833288827063 0.11700660880722513 true -1.5663059655859255 -1.0782296385818608 0.17268833153399873
+[88 103 -1 32 -10 -88 51 94 -104 -81 -121] 0.7051747441291809
+-1155099828 (2 0 1 0 0)
+7 -1156638823 4 47 20678044 747989380 9050065214052234305 0.7425885008003883 true -0.3296998861075654 -0.8444008029551802 0.6064170431208248
+[7 5 -26 -56 -73 28 -8 -67 -4 -105 -58] 0.6966581344604492
+-1155099828 (2 0 1 0 0)
+-1 1155099827 5 0 1176895439 1421815604 -7364023878800395366 0.3992884878242895 false -0.41248250255208085 0.2201849758113252 1.2416441164027534
+[-66 -109 36 -18 -50 -65 73 116 48 -113 40] 0.3354935050010681
+-1155099828 (2 0 1 0 0)
+42 -1170105035 3 43 102948884 662969970 -1068554554583376509 0.7077105889551186 false 0.7712775326519722 -0.25089675133752143 -1.7534879738855944
+[15 64 108 -56 -29 -95 -120 -1 -15 16 89] 0.15195822715759277
+-1155099828 (2 0 1 0 0)
+-9223372036854775808 -1155484576 8 15 1302116447 1368843515 5700976833288827063 0.11700660880722513 true -1.5663059655859255 -1.0782296385818608 0.17268833153399873
+[88 103 -1 32 -10 -88 51 94 -104 -81 -121] 0.7051747441291809
+-1155099828 (2 0 1 0 0)
+(.nextInt (Random. 1) 0) => java.lang.IllegalArgumentException: bound must be positive
+(instance? Random (Random.)) => true
+(class (Random. 1)) => java.util.Random
+(:latch :random :other)
+5 true
+1 [:target :arg]
