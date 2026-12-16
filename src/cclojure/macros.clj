@@ -230,11 +230,13 @@
    "StringBuilder" 'string-builder?* "UUID" 'uuid? "Date" 'date?*})
 
 (defn expand-instance? [[_ cls x]]
-  (let [simple (last (clojure.string/split (name cls) #"\."))]
-    (if-let [p (instance-preds simple)]
-      (list (cc p) x)
-      ;; a defrecord / deftype, else an exception class
-      (list 'clojure.core/instance-check* cls x))))
+  (if-not (symbol? cls)
+    (list 'clojure.core/instance-of-value* cls x)   ; a class some expression gives
+    (let [simple (last (clojure.string/split (name cls) #"\."))]
+      (if-let [p (instance-preds simple)]
+        (list (cc p) x)
+        ;; a defrecord / deftype, else an exception class
+        (list 'clojure.core/instance-check* cls x)))))
 
 (defn expand-defmulti [[_ name & more]]
   (let [more (if (string? (first more)) (rest more) more)
@@ -307,6 +309,12 @@
            (into {} (for [c math] [c (str "java.math." c)]))
            (into {} (for [c io] [c (str "java.io." c)]))
            (into {} (for [c util] [c (str "java.util." c)])))))
+
+(defn known-classes
+  "The full names of the JVM classes that exist in every program, but for the
+  exceptions, which the runtime knows."
+  []
+  (vals class-keys))
 
 (defn class-full-name
   "The full name, a string, of the JVM class symbol `t` names (String,

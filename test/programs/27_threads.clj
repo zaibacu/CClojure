@@ -30,4 +30,8 @@
 (let [t (Thread. (fn []) "named")]
   (println (clojure.string/replace (str t) #"#\d+" "#N") (.getName t) (.isDaemon t)
            (do (.start t) (.join t) (.setDaemon t true) (.isDaemon t)) (clojure.string/replace (str t) #"#\d+" "#N")))
+(deftype Later [a]
+  clojure.lang.IDeref (deref [_] [:now a])
+  clojure.lang.IBlockingDeref (deref [_ ms v] [ms v a]))
+(println @(->Later 1) (deref (->Later 1) 10 :no))
 (shutdown-agents)

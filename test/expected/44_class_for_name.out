@@ -1,0 +1,15 @@
+java.lang.String true
+[true org.nowhere.Driver]
+true true
+"java.lang.Long" true
+"java.util.UUID" true
+"java.util.HashMap" true
+"java.io.IOException" true
+"java.util.concurrent.TimeoutException" true
+"clojure.lang.PersistentHashMap" true
+"String" String
+"org.h2.Driver" org.h2.Driver
+"" 
+clojure.test/testing clojure.string/join clojure.string/join clojure.set/union class-for-name/on-each class-for-name/nowhere
+A-B true
+{:test 1, :pass 4, :fail 0, :error 0}

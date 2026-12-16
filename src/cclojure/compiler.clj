@@ -47,6 +47,20 @@
         (try (require lib) (find-ns lib) (catch Throwable _ nil)))
       (create-ns lib)))
 
+(defn- refer-vars!
+  "Refers in `n` what its ns form says it refers of `lib`, so that
+  syntax-quote qualifies `deftest as clojure.test/deftest. A namespace of the
+  program is not read yet: its vars are made here, unbound (see
+  cclojure.analyzer/mirror-refer!, which refers them again once they have
+  values), and what `:refer :all` would take of it is not known."
+  [^clojure.lang.Namespace n lib refer]
+  (let [from (lib-ns lib)]
+    (doseq [s (if (= :all refer) (keys (ns-publics from)) refer)
+            :let [v (or (get (ns-interns from) s)
+                        (when-not (protected-ns? lib) (intern from (with-meta s nil))))]
+            :when v]
+      (a/refer-var! n s v))))
+
 (defn- reading-ns
   "The JVM namespace a program namespace is read in, and in which its
   definitions are evaluated at compile time for macros (see
@@ -59,9 +73,10 @@
          clauses (drop 2 ns-form)
          rc (some #(when (and (seq? %) (= :refer-clojure (first %))) (apply hash-map (rest %))) clauses)]
      (binding [*ns* n] (apply refer 'clojure.core (mapcat identity rc)))
-     (doseq [{:keys [lib as]} (when ns-form (:requires (a/parse-ns-form ns-form)))
-             :when (and as (not= (symbol (str as)) sym))]
-       (.addAlias n (symbol (str as)) (lib-ns lib)))
+     (doseq [{:keys [lib as refer]} (when ns-form (:requires (a/parse-ns-form ns-form)))]
+       (when (and as (not= (symbol (str as)) sym))
+         (.addAlias n (symbol (str as)) (lib-ns lib)))
+       (when refer (refer-vars! n lib refer)))
      n)))
 
 (declare ns->path display-path)

@@ -12,3 +12,4 @@ true true
 [true false]
 [true false true] [false true true] [false true true]
 Thread[#N,named,5,main] named false true Thread[#N,named,5,]
+[:now 1] [10 :no 1]

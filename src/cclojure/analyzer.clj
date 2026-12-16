@@ -173,7 +173,7 @@
   (let [{:keys [java java-simple]} @*state*]
     (or (get java nm) (get java (get java-simple nm)))))
 
-(declare resolve-symbol const)
+(declare resolve-symbol const type-node)
 
 (defn- java-class-node
   "The value of the class java-class* declared as `nm`, what (class x) gives, or nil."
@@ -460,11 +460,18 @@
 (def ^:private null-writer
   (proxy [java.io.Writer] [] (write ([_]) ([_ _ _])) (flush []) (close [])))
 
+(defn refer-var!
+  "Makes `s` name the var `v` in namespace `n`, whatever it named before."
+  [^clojure.lang.Namespace n s ^clojure.lang.Var v]
+  (when-not (identical? v (.getMapping n s))
+    (.unmap n s)
+    (.refer n s v)))
+
 (defn- mirror-refer! [n {:keys [lib refer]}]
   (when-let [from (find-ns lib)]
     (doseq [[s v] (if (= :all refer) (ns-publics from) (map (fn [s] [s (get (ns-publics from) s)]) refer))
             :when v]
-      (try (.refer n s v) (catch Throwable _ nil)))))
+      (refer-var! n s v))))
 
 (defn mirror-flush!
   "Evaluates on the JVM the noted definitions of `ns` and of the namespaces
@@ -885,6 +892,7 @@
      require use import refer-clojure defmacro exception-instance? monitor-enter monitor-exit
      requiring-resolve clojure.core/requiring-resolve
      clojure.core/set-root!* clojure.core/var-key* clojure.core/var-root* clojure.core/exception-instance?
+     Class/forName java.lang.Class/forName
      java-class* clojure.core/java-class* clojure.core/qualified-sym* clojure.core/instance-check* clojure.core/class-key*})
 
 ;; these a local can shadow, as they are functions or macros on the JVM
@@ -937,6 +945,19 @@
                       (list 'if (java-instance-form c t) (list* (get (:methods c) m) t as) else)))
                   (other t as)
                   (reverse (get-in @*state* [:java-methods m]))))))
+
+(defn- class-for-name-form
+  "(Class/forName name): the class, as its name in the program gives it, if it
+  is one the compiler knows or the program has by here, else a
+  ClassNotFoundException."
+  [[_ nm :as form]]
+  (when (not= 2 (count form)) (error "Class/forName takes one argument, the name"))
+  (let [known (into (sorted-set) (concat (m/known-classes) (keys (:java @*state*))))]
+    (if (string? nm)
+      (if-let [t (and (re-find #"\." nm) (type-node (symbol nm) {}))]
+        (if (:user-ns t) (symbol (:user-ns t) (str (:sym t))) (symbol nm))
+        (if (known nm) (symbol nm) (list 'clojure.core/class-for-name* nm #{})))
+      (list 'clojure.core/class-for-name* nm (list 'quote (set known))))))
 
 (defn- analyze-interop [[op & args :as form] env]
   (let [nm (name op)]
@@ -1212,6 +1233,7 @@
                          env)
                 (analyze (list 'clojure.core/exception-instance? x (last (str/split (str cls) #"\."))) env)))))
         (java-class* clojure.core/java-class*) (declare-java-class! form)
+        (Class/forName java.lang.Class/forName) (analyze (class-for-name-form form) env)
         clojure.core/var-root* (let [node (binding [*private-ok* true] (resolve-symbol (second form) env))]
                                  (if (= :global (:op node)) (assoc node :dynamic false) node))
         defmacro (define-macro! form)

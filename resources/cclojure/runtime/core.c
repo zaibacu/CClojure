@@ -1313,6 +1313,13 @@ V rt_counted_p(V v) {
 V rt_sorted_p(V v) { return BOOL(rt_iflags(v) & IF_SORTED); }
 V rt_reversible_p(V v) { return BOOL(rt_type(v) == T_VECTOR || (rt_iflags(v) & IF_REVERSIBLE)); }
 V rt_indexed_p(V v) { return BOOL(rt_type(v) == T_VECTOR || (rt_iflags(v) & IF_INDEXED)); }
+/* whether the string names in full one of the exception classes above */
+V rt_exc_class_p(V name) {
+  if (rt_type(name) == T_STRING)
+    for (int i = 0; i < N_EXC_CLASSES; i++)
+      if (!strcmp(exc_classes[i].cls, rt_cstr(name))) return TRUE_V;
+  return FALSE_V;
+}
 /* a class: a type, or the symbol (class x) gives for a built-in value */
 V rt_class_p(V v) {
   if (rt_type(v) == T_TYPE) return TRUE_V;

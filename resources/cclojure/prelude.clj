@@ -2120,6 +2120,12 @@
       (int n)
       (throw (ArithmeticException. (if (decimal? x) "Overflow" "BigInteger out of int range"))))))
 
+(defn class-for-name*
+  "Class/forName of a name that is not a literal: `known` has the names of the
+  classes there are, but for the exceptions."
+  [nm known]
+  (if (or (contains? known nm) (exception-class?* nm)) (symbol nm) (throw (ClassNotFoundException. nm))))
+
 (defn class-simple-name*
   "Class.getSimpleName of what (class x) gives: a symbol, or a type."
   [c]

@@ -263,6 +263,7 @@ V rt_deref_future(V v) {
 }
 
 V rt_deref_timeout(V r, V ms, V timeout_val) {
+  if (rt_type(r) == T_INSTANCE) return rt_icall(r, IM_deref, "clojure.lang.IBlockingDeref", 2, ms, timeout_val);
   if (rt_type(r) != T_FUTURE || ((Future *)r)->kind == F_THREAD)
     rt_error("java.lang.ClassCastException", "deref with a timeout needs a future or a promise");
   Future *f = (Future *)r;

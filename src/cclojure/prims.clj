@@ -273,6 +273,7 @@
    'sorted? {:arities {1 "rt_sorted_p"}}
    'indexed? {:arities {1 "rt_indexed_p"}}
    'class? {:arities {1 "rt_class_p"}}
+   'exception-class?* {:arities {1 "rt_exc_class_p"}}
    'meta {:arities {1 "rt_meta"}}
    'with-meta {:arities {2 "rt_with_meta"}}
    'type {:arities {1 "rt_type_of"}}

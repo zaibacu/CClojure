@@ -618,6 +618,7 @@ V rt_sorted_p(V v);
 V rt_reversible_p(V v);
 V rt_indexed_p(V v);
 V rt_class_p(V v);
+V rt_exc_class_p(V name);
 V rt_seqable_p(V v);
 V rt_atom_p(V v);
 V rt_volatile_p(V v);

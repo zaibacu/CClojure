@@ -700,6 +700,10 @@ on the JVM. The differences:
   so depends on that one, as if it required it (unless that one requires
   it): code written for the JVM, which imports `java.time` and requires
   nothing more, compiles after the library that gives the class.
+- `(Class/forName name)` finds the classes above, the exceptions, those of
+  `java-class*` forms compiled before it, and, when the name is a literal,
+  the program's own types; any other is a `ClassNotFoundException`, so the
+  usual test for a driver on the classpath works.
 - `clojure.java.shell/sh`, `Throwable->map` (with an empty `:trace`), and
   `clojure.java.io/resource`: a file under a directory of
   `$CCLJ_RESOURCE_PATH` (`:`-separated), then under `resources/` beside the
