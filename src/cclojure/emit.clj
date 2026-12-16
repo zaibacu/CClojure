@@ -8,17 +8,37 @@
   statements and gotos."
   (:refer-clojure :exclude [ident? deliver])
   (:require [cclojure.analyzer :as a]
+            [clojure.java.io :as io]
             [clojure.string :as str]))
 
 (def ^:dynamic *ctx* nil)   ; atom, see new-ctx
 (def ^:dynamic *sb* nil)    ; StringBuilder of the C function being written
 (def ^:dynamic *indent* "  ")
 
+(def ^:dynamic *debug*
+  "nil, or for a --debug build what its debug symbols show: :clj, the Clojure
+  source (by #line directives), or :c, the generated C."
+  nil)
+(def ^:private ^:dynamic *at* nil)   ; volatile: [file line] of the code being written
+
 (defn new-ctx []
   (atom {:consts [] :const-index {} :fn-defs [] :fn-decls []
          :prim-wrappers {} :wrapper-defs [] :tmp 0}))
 
+(declare c-string)
+
+(def ^:private source-path
+  "Absolute path of a source file, so that a debugger finds it from anywhere."
+  (memoize
+   (fn [file]
+     (let [f (io/file file) r (io/resource file)]
+       (cond (.isFile f) (.getCanonicalPath f)
+             (and r (= "file" (.getProtocol r))) (.getPath (io/file r))
+             :else file)))))
+
 (defn- line [& parts]
+  (when-let [[file l] (and (= :clj *debug*) *at* @*at*)]
+    (.append ^StringBuilder *sb* (str "#line " l " " (c-string (source-path file)) "\n")))
   (.append ^StringBuilder *sb* ^String *indent*)
   (doseq [p parts] (.append ^StringBuilder *sb* (str p)))
   (.append ^StringBuilder *sb* "\n"))
@@ -28,6 +48,32 @@
 
 (defn- tmp [prefix]
   (str prefix "_t" (:tmp (swap! *ctx* update :tmp inc))))
+
+;; ------------------------------------------------------------ debug builds
+;;
+;; Each function of a --debug build puts a frame on its thread's stack of
+;; them (RT_FRAME, cclj.h), with its Clojure name, file and the line it is at,
+;; which is set before whatever can throw or crash.
+
+(defn- frame!
+  "Writes the frame of the function that begins here."
+  [name file l]
+  (when *debug*
+    (when *at* (vreset! *at* (when (and file l) [file l])))
+    (line "RT_FRAME(" (c-string name) ", " (if file (c-string file) "NULL") ", " (or l 0) ");")))
+
+(defn- at-line!
+  "The code that follows is of the node's line."
+  [node]
+  (when-let [l (and *debug* *at* @*at* (:line node))]
+    (vreset! *at* [(first @*at*) l])
+    (line "fr_.line = " l ";")))
+
+(defn- end-lines!
+  "After a function: what follows is of no Clojure line."
+  []
+  (when (= :clj *debug*)
+    (.append ^StringBuilder *sb* "#line 1 \"<generated C>\"\n")))
 
 ;; --------------------------------------------------------------- C text
 
@@ -148,6 +194,7 @@
           (line "static V " fname "(V self, int argc, V *argv) {")
           (indented
            (line "(void)argv;")
+           (frame! (str (if (namespace sym) sym (str "clojure.core/" sym))) nil nil)
            (line "switch (argc) {")
            (doseq [[n c] (sort-by key arities)]
              (line "case " n ": {"
@@ -212,6 +259,7 @@
     :prim-call
     (let [args (mapv emit-expr (:args node))]
       (c-ns-ref (:c-ns node))
+      (at-line! node)
       (cond
         (:fold node) (reduce (fn [acc a] (str (:fold node) "(" acc ", " a ")")) args)
         (:varargs node) (str (:varargs node) "(" (array-arg args) ")")
@@ -219,6 +267,7 @@
     :invoke
     (let [f (emit-expr (:fn node))
           args (mapv emit-expr (:args node))]
+      (at-line! node)
       (if (<= (count args) 64)
         (do (doseq [[i a] (map-indexed vector args)]
               (line "rt_argbuf[" i "] = " a ";"))
@@ -259,6 +308,7 @@
     :c-expr
     (let [from (:from (a/c-types (:type node)))
           t (when from (tmp "v"))]
+      (at-line! node)
       (if from
         (line "V " t " = " (fill from (str "(" (:code node) ")")) ";")
         (line "(void)(" (:code node) ");"))
@@ -270,6 +320,7 @@
       t)
     :throw
     (let [e (emit-expr (:expr node))]
+      (at-line! node)
       (line "rt_throw(" e ");")
       "NIL")
     :fn (emit-fn-create node)
@@ -383,7 +434,9 @@
         (deliver dest "NIL"))
 
     :throw
-    (line "rt_throw(" (emit-expr (:expr node)) ");")
+    (let [e (emit-expr (:expr node))]
+      (at-line! node)
+      (line "rt_throw(" e ");"))
 
     :set-global
     (let [v (emit-expr (:val node))]
@@ -402,10 +455,12 @@
 (defn- emit-fn-body [node]
   (let [sb (StringBuilder.)
         free (:order @(:free node))]
-    (binding [*sb* sb *indent* ""]
+    (binding [*sb* sb *indent* "" *at* (volatile! nil)]
+      (when (and (:file node) (:line node)) (vreset! *at* [(:file node) (:line node)]))
       (line "static V " (:id node) "(V self, int argc, V *argv) {")
       (indented
        (line "(void)self; (void)argv;")
+       (frame! (:frame-name node) (:file node) (:line node))
        (line "RT_POLL();")
        (doseq [[i v] (map-indexed vector free)]
          (line "V " v " = FN_FREE(self, " i ");"))
@@ -426,8 +481,10 @@
             (line label ": ;")
             (emit-to body [:return]))
            (line "}")))
+       (at-line! node)
        (line "rt_arity_error(self, argc);"))
-      (line "}"))
+      (line "}")
+      (end-lines!))
     (swap! *ctx* #(-> %
                       (update :fn-decls conj (str "static V " (:id node) "(V self, int argc, V *argv);"))
                       (update :fn-defs conj (str sb))))))
@@ -467,10 +524,13 @@
         (fn [i node]
           (let [sb (StringBuilder.)
                 name (str "top_" i)]
-            (binding [*sb* sb *indent* ""]
+            (binding [*sb* sb *indent* "" *at* (volatile! nil)]
               (line "static void " name "(void) {")
-              (indented (emit-to node [:discard]))
-              (line "}"))
+              (indented
+               (frame! (str (:unit-ns @*ctx*) " (top level)") (:top-file node) (:top-line node))
+               (emit-to node [:discard]))
+              (line "}")
+              (end-lines!))
             (flush-pending-fns)
             [name (str sb)]))
         items)))
@@ -534,6 +594,8 @@
   [{:keys [c-name ret params file line] :as d}]
   ;; C compiler errors (say, an undeclared function) point at the c/defn
   (str (c-wrapper-proto d) " {\n"
+       (when *debug*
+         (str "  RT_FRAME(" (c-string (str "C function " c-name)) ", " (if file (c-string (str file)) "NULL") ", " (or line 0) ");\n"))
        (when (and file line) (str "#line " line " " (c-string (str file)) "\n"))
        (c-call-body c-name ret params)
        "}"))

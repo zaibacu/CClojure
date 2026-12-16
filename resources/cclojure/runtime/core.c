@@ -12,6 +12,12 @@
 #include <signal.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#if defined(RT_DEBUG) && defined(__has_include)
+#if __has_include(<execinfo.h>)
+#include <execinfo.h>
+#define HAVE_BACKTRACE
+#endif
+#endif
 
 Obj rt_true_obj = {T_TRUE, 0};
 Obj rt_false_obj = {T_FALSE, 0};
@@ -49,17 +55,118 @@ static struct { int argc; char **argv; void (*program)(void); char *stack_lo, *s
 
 static void write_err(const char *s) { ssize_t r = write(2, s, strlen(s)); (void)r; }
 
+#ifdef RT_DEBUG
+/* Calls out(arg, text) with a line for each of a thread's frames, as the JVM
+   prints a stack trace; calls from the same line in a row are one line. After
+   `lines` of them come only the outermost `last` frames, or with last = 0
+   none, nor are then more than 10000 frames looked at (an exception is made
+   often, deep in a recursion too). Allocates nothing: a crash may have left
+   the heap locked. */
+static void frames_text(const rt_frame *f, long lines, long last, void (*out)(void *, const char *), void *arg) {
+  long depth = 0, i = 0, n = 0;
+  if (last) for (const rt_frame *g = f; g; g = g->prev) depth++;
+  while (f) {
+    if (last ? n == lines && depth - i > last : n == lines || i >= 10000) {
+      if (!last) { out(arg, "\t...\n"); return; }
+      char s[64];
+      snprintf(s, sizeof s, "\t... %ld more\n", depth - i - last);
+      out(arg, s);
+      for (; depth - i > last; i++) f = f->prev;
+    }
+    n++;
+    const rt_frame *g = f;
+    long same = 0;
+    for (; g && g->name == f->name && g->line == f->line && (last || i < 10000); g = g->prev) { same++; i++; }
+    char s[512], at[160];
+    if (!f->file) snprintf(at, sizeof at, "native");
+    else if (!f->line) snprintf(at, sizeof at, "%.150s", f->file);
+    else snprintf(at, sizeof at, "%.140s:%d", f->file, f->line);
+    if (same > 1) snprintf(s, sizeof s, "\tat %.240s (%s), %ld times\n", f->name, at, same);
+    else snprintf(s, sizeof s, "\tat %.240s (%s)\n", f->name, at);
+    out(arg, s);
+    f = g;
+  }
+}
+static void frames_err(void *unused, const char *s) { (void)unused; write_err(s); }
+static void frames_buf(void *b, const char *s) { buf_puts(b, s); }
+
+static V frames_here(void) {
+  if (!rt_self || !rt_self->frames) return NIL;
+  Buf b = {0};
+  frames_text(rt_self->frames, 100, 0, frames_buf, &b);
+  V s = rt_str_cstr(b.data);
+  free(b.data);
+  return s;
+}
+
+__attribute__((used)) void cclj_stack(void) {
+  if (rt_self) frames_text(rt_self->frames, 1000, 10, frames_err, NULL);
+}
+__attribute__((used)) void cclj_p(V v) {
+  Buf b = {0};
+  rt_print_to(&b, v, true);
+  buf_putc(&b, '\n');
+  fwrite(b.data, 1, b.len, stderr);
+  free(b.data);
+}
+
+static void thread_name_err(void) {
+  if (!rt_self) write_err("a thread not running Clojure code");
+  else if (rt_self->id == 0) write_err("thread \"main\"");
+  else { char n[48]; snprintf(n, sizeof n, "thread \"Thread-%d\"", rt_self->id - 1); write_err(n); }
+}
+
+/* What was running when the process crashed, and then the crash itself,
+   for a core dump or the system's report. */
+static void crash_report(int sig, siginfo_t *si) {
+  static volatile sig_atomic_t crashed;
+  if (!__sync_bool_compare_and_swap(&crashed, 0, 1)) {       /* in here, or on another thread */
+    signal(sig, SIG_DFL);
+    raise(sig);
+    return;
+  }
+  char s[160];
+  const char *what = sig == SIGSEGV ? "segmentation fault" : sig == SIGBUS ? "bus error" : sig == SIGABRT ? "aborted"
+                   : sig == SIGILL ? "illegal instruction" : sig == SIGFPE ? "arithmetic fault" : "trap";
+  if (sig == SIGSEGV || sig == SIGBUS) snprintf(s, sizeof s, "cclj: %s at address %p in ", what, si->si_addr);
+  else snprintf(s, sizeof s, "cclj: %s in ", what);
+  write_err(s);
+  thread_name_err();
+  write_err("\nClojure stack:\n");
+  if (rt_self && rt_self->frames) frames_text(rt_self->frames, 60, 10, frames_err, NULL);
+  else write_err("\t(none)\n");
+#ifdef HAVE_BACKTRACE
+  void *pc[64];
+  int n = backtrace(pc, 64);
+  write_err("C stack:\n");
+  backtrace_symbols_fd(pc, n, 2);
+#endif
+  signal(sig, SIG_DFL);
+  raise(sig);
+}
+#endif
+
 static void on_fault(int sig, siginfo_t *si, void *ctx) {
   (void)ctx;
   char *a = (char *)si->si_addr;
   rt_thread *t = rt_self;
+#ifdef RT_DEBUG
+  if (sig != SIGSEGV && sig != SIGBUS) { crash_report(sig, si); return; }
+#endif
   fflush(stdout);
   if (t && t->stack_size && a < t->stack_bottom && a >= t->stack_bottom - t->stack_size - (16 << 20)) {
     write_err("Exception in thread \"");
     if (t->id == 0) write_err("main");
     else { char n[32]; snprintf(n, sizeof n, "Thread-%d", t->id - 1); write_err(n); }
     write_err("\" java.lang.StackOverflowError\n");
+#ifdef RT_DEBUG
+    frames_text(t->frames, 60, 10, frames_err, NULL);
+#endif
   } else {
+#ifdef RT_DEBUG
+    crash_report(sig, si);
+    return;
+#endif
     write_err(sig == SIGBUS ? "cclj: bus error\n" : "cclj: segmentation fault\n");
   }
   _exit(1);
@@ -83,7 +190,24 @@ static void install_fault_handler(void) {
   sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
   sigaction(SIGSEGV, &sa, NULL);
   sigaction(SIGBUS, &sa, NULL);
+#ifdef RT_DEBUG
+  static const int more[] = {SIGABRT, SIGILL, SIGFPE, SIGTRAP};
+  for (int i = 0; i < 4; i++) sigaction(more[i], &sa, NULL);
+#endif
 }
+
+#ifdef RT_DEBUG
+/* In a C program that uses a library: only the signals it leaves alone. */
+static void install_lib_fault_handler(void) {
+  static const int sigs[] = {SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE, SIGTRAP};
+  struct sigaction sa, old;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_sigaction = on_fault;
+  sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+  for (int i = 0; i < 6; i++)
+    if (!sigaction(sigs[i], NULL, &old) && !(old.sa_flags & SA_SIGINFO) && old.sa_handler == SIG_DFL) sigaction(sigs[i], &sa, NULL);
+}
+#endif
 
 static void *program_thread(void *unused) {
   (void)unused;
@@ -207,6 +331,9 @@ V rt_ex_info3(V msg, V data, V cause) {
   Exc *e = NEW(Exc, T_EXC);
   e->msg = msg; e->data = data ? data : rt_hash_map_n(0, NULL); e->cause = cause;
   e->cls = "clojure.lang.ExceptionInfo";
+#ifdef RT_DEBUG
+  e->trace = frames_here();
+#endif
   return (V)e;
 }
 V rt_ex_info(V msg, V data) { return rt_ex_info3(msg, data, NIL); }
@@ -214,6 +341,9 @@ V rt_ex_info(V msg, V data) { return rt_ex_info3(msg, data, NIL); }
 V rt_make_exception(const char *cls, V msg) {
   Exc *e = NEW(Exc, T_EXC);
   e->msg = msg; e->data = NIL; e->cause = NIL; e->cls = cls;
+#ifdef RT_DEBUG
+  e->trace = frames_here();
+#endif
   return (V)e;
 }
 V rt_ex_message(V e) { return rt_type(e) == T_EXC ? ((Exc *)e)->msg : NIL; }
@@ -422,6 +552,29 @@ void rt_exc_text(Buf *b, V e) {
   }
 }
 
+V rt_exc_trace(V e) {
+#ifdef RT_DEBUG
+  if (rt_type(e) == T_EXC) return ((Exc *)e)->trace;
+#endif
+  (void)e;
+  return NIL;
+}
+
+static void exc_report(Buf *b, V e) {
+  rt_exc_text(b, e);
+#ifdef RT_DEBUG
+  for (int causes = 0; rt_type(e) == T_EXC; causes++) {
+    buf_putc(b, '\n');
+    if (((Exc *)e)->trace) buf_puts(b, rt_cstr(((Exc *)e)->trace));
+    if (b->data[b->len - 1] == '\n') b->len--;              /* the caller ends the line */
+    e = ((Exc *)e)->cause;
+    if (e == NIL || causes == 20) break;
+    buf_puts(b, "\nCaused by: ");
+    rt_exc_text(b, e);
+  }
+#endif
+}
+
 static void print_uncaught(V e) {
   static __thread bool printing;
   if (printing) rt_print_table(NIL);     /* a print-method threw in here */
@@ -429,7 +582,7 @@ static void print_uncaught(V e) {
   rt_flush_all();
   Buf b = {0};
   buf_puts(&b, "Exception in thread \"main\" ");
-  rt_exc_text(&b, e);
+  exc_report(&b, e);
   buf_putc(&b, '\n');
   fwrite(b.data, 1, b.len, stderr);
   free(b.data);
@@ -469,6 +622,12 @@ char *rt_describe_exception(V e) {
   return copy_buf(&b);
 }
 
+char *rt_report_exception(V e) {
+  Buf b = {0};
+  exc_report(&b, e);
+  return copy_buf(&b);
+}
+
 /* Initializes the runtime and the library once; other threads wait. */
 static void lib_init(void (*init)(void)) {
   if (__atomic_load_n(&lib_state, __ATOMIC_ACQUIRE) == LIB_READY) return;
@@ -480,6 +639,9 @@ static void lib_init(void (*init)(void)) {
   rt_push_handler(&h);
   if (_setjmp(h.jb) == 0) {
     rt_init(0, NULL, NULL);
+#ifdef RT_DEBUG
+    install_lib_fault_handler();
+#endif
     if (lib_state == LIB_NEW && init) {
       lib_state = LIB_FAILED;           /* until init returns */
       init();
@@ -491,7 +653,7 @@ static void lib_init(void (*init)(void)) {
     rt_pop_handler(&h);
     pthread_mutex_unlock(&lib_init_lock);
   } else {
-    if (lib_state == LIB_FAILED && !lib_init_error) lib_init_error = rt_describe_exception(rt_exc);
+    if (lib_state == LIB_FAILED && !lib_init_error) lib_init_error = rt_report_exception(rt_exc);
     pthread_mutex_unlock(&lib_init_lock);
     rt_throw(rt_exc);
   }
@@ -523,7 +685,7 @@ bool __attribute__((noinline)) rt_lib_call(void (*fn)(void *), void *arg, void (
     rt_pop_handler(&h);
   } else {
     ok = false;
-    lib_error = rt_describe_exception(rt_exc);
+    lib_error = rt_report_exception(rt_exc);
     rt_exc = NIL;
   }
   rt_flush_all();
@@ -566,6 +728,9 @@ void rt_throw(V e) {
   while (rt_out_depth > h->out_depth) rt_pop_out();
   rt_release_realizing(h->realizing);
   rt_self->bindings = h->bindings; rt_self->binding_stack = h->binding_stack;
+#ifdef RT_DEBUG
+  rt_self->frames = h->frames;
+#endif
   _longjmp(h->jb, 1);
 }
 
@@ -1183,7 +1348,7 @@ static int64_t uuid_part(const char *s, int64_t b, int64_t e, bool *ok) {
   return neg ? (int64_t)(0 - v) : (int64_t)v;
 }
 /* UUID.fromString; NULL where it throws, with the message in *why */
-static V uuid_parse(V sv, const char **why) {
+static V uuid_of_text(V sv, const char **why) {
   if (rt_type(sv) != T_STRING) { *why = NULL; return NULL; }
   Str *s = (Str *)sv;
   const char *p = s->data;
@@ -1204,7 +1369,7 @@ static V uuid_parse(V sv, const char **why) {
 }
 V rt_parse_uuid(V s) {
   const char *why;
-  V u = uuid_parse(s, &why);
+  V u = uuid_of_text(s, &why);
   if (!u && s == NIL) rt_error("java.lang.NullPointerException", "Cannot invoke \"String.length()\" because \"name\" is null");
   if (!u && rt_type(s) != T_STRING)
     rt_error("java.lang.ClassCastException", "class %s cannot be cast to class java.lang.String", rt_type_name(s));
@@ -1212,7 +1377,7 @@ V rt_parse_uuid(V s) {
 }
 V rt_uuid_from_string(V s) {
   const char *why;
-  V u = uuid_parse(s, &why);
+  V u = uuid_of_text(s, &why);
   if (u) return u;
   if (rt_type(s) != T_STRING) rt_error("java.lang.NullPointerException", "Cannot invoke \"String.length()\" because \"name\" is null");
   if (why[0] == 'I') rt_error("java.lang.IllegalArgumentException", "Invalid UUID string: %s", rt_cstr(s));

@@ -486,6 +486,7 @@
    'exception-fields* {:arities {1 "rt_exc_fields"}}
    'set-exception-fields!* {:arities {2 "rt_set_exc_fields"}}
    'exception-class* {:arities {1 "rt_exc_class"}}
+   'exception-trace* {:arities {1 "rt_exc_trace"}}
 
    ;; strings, symbols, keywords
    'str {:arities {0 "rt_str_n(0, NULL)"} :varargs "rt_str_n"}

@@ -1,0 +1,17 @@
+{"exception" ["Exception in thread \"main\" java.lang.ClassCastException"
+              "\tat my-app.crash/price (test/debug/crash.clj:13)"
+              "\tat clojure.core/map/fn (cclojure/prelude.clj:"
+              "\tat my-app.crash/total (test/debug/crash.clj:15)"
+              "\tat my-app.crash/-main (test/debug/crash.clj:24)"]
+ ;; the frames of what was caught are gone: -main comes right after
+ "caught" ["java.lang.ClassCastException" "\tat my-app.crash/-main (test/debug/crash.clj:26)"]
+ "cause" ["ExceptionInfo: wrapped {:x 1}" "\tat my-app.crash/-main (test/debug/crash.clj:27)"
+          "Caused by: java.lang.ClassCastException" "\tat my-app.crash/price (test/debug/crash.clj:13)"]
+ "method" ["\tat my-app.crash/Sq.area (test/debug/crash.clj:9)"]
+ "multi" ["\tat my-app.crash/cost :big (test/debug/crash.clj:11)"]
+ "thread" ["Exception in thread \"Thread-0\"" "\tat my-app.crash/price (" "\tat my-app.crash/-main/fn (test/debug/crash.clj:30)"]
+ "overflow" ["java.lang.StackOverflowError" "\tat my-app.crash/deep (test/debug/crash.clj:18), " "\tat my-app.crash/-main (test/debug/crash.clj:31)"]
+ "segv" ["cclj: segmentation fault at address 0x8 in thread \"main\""
+         "\tat C function boom (test/debug/crash.clj:6)" "\tat my-app.crash/touch/fn (test/debug/crash.clj:20)"
+         "\tat my-app.crash/touch (test/debug/crash.clj:21)" "C stack:"]
+ "abort" ["cclj: aborted in thread \"main\"" "\tat C function die (test/debug/crash.clj:7)"]}

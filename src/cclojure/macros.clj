@@ -246,10 +246,16 @@
     (list 'def name (list (cc 'make-multi) (list 'quote name) dispatch default))))
 
 (defn expand-defmethod [[_ name dv & fn-tail]]
-  (list (cc 'add-method) name dv (list* (cc 'fn) fn-tail)))
+  (list (cc 'add-method) name dv (with-meta (list* (cc 'fn) fn-tail)
+                                   {:cclojure.analyzer/frame (str name " " (pr-str dv))})))
 
 
 ;; ------------------------------------------------- protocols and types
+
+(defn- frame-named
+  "A (fn ...) form that the stack traces of a --debug build call `n`."
+  [n form]
+  (with-meta form {:cclojure.analyzer/frame n}))
 
 (defn- eager
   "Expansion `f`, realized now: a macro's errors must surface while it
@@ -448,15 +454,16 @@
 (defn- method-fns
   "{:method (fn ...)} of method definitions; several definitions (or one with
   several arities) of a method become one multi-arity fn. `wrap` turns a
-  [params body] arity into the arity used."
-  [methods wrap]
+  [params body] arity into the arity used, and `of` names the type they are of."
+  [of methods wrap]
   (into {}
         (for [[m defs] (group-by first methods)]
           [(keyword (name m))
-           (list* (cc 'fn)
-                  (for [[_ & tail] defs
-                        arity (if (vector? (first tail)) [tail] tail)]
-                    (wrap (first arity) (rest arity))))])))
+           (frame-named (str (if (nil? of) "nil" of) "." (name m))
+                        (list* (cc 'fn)
+                               (for [[_ & tail] defs
+                                     arity (if (vector? (first tail)) [tail] tail)]
+                                 (wrap (first arity) (rest arity)))))])))
 
 (defn- split-impls
   "[[protocol methods] ...] and [interfaces methods] of a type's body: the
@@ -520,9 +527,9 @@
               (let [m (gensym "m__")]
                 [(list (cc 'defn) (symbol (str "map->" tname)) [m] (list (cc 'map->record*) tname m))]))
             (when (seq ifaces)
-              [(list (cc 'implement*) tname (list 'quote (vec ifaces)) (method-fns imethods wrap))])
+              [(list (cc 'implement*) tname (list 'quote (vec ifaces)) (method-fns tname imethods wrap))])
             (for [[p methods] protocols]
-              (list (cc 'extend*) tname p (method-fns methods wrap)))
+              (list (cc 'extend*) tname p (method-fns tname methods wrap)))
             [tname]))))
 
 (defn expand-defrecord [form] (expand-type :record form))
@@ -544,14 +551,14 @@
     (list (cc 'reify*)
           (list (cc 'reify-type*) (list 'clojure.core/qualified-sym* (gensym "reify__"))
                 (list 'quote (vec ifaces)))
-          (into {} (for [[p methods] protocols] [p (method-fns methods plain)]))
-          (method-fns imethods plain))))
+          (into {} (for [[p methods] protocols] [p (method-fns "reify" methods plain)]))
+          (method-fns "reify" imethods plain))))
 
 (defn expand-extend-type [[_ t & body]]
   (list* 'do
          (concat
           (for [[p methods] (impl-groups body)]
-            (list (cc 'extend*) (class-key t) p (method-fns methods (fn [params body] (list* params body)))))
+            (list (cc 'extend*) (class-key t) p (method-fns t methods (fn [params body] (list* params body)))))
           [nil])))
 
 (defn expand-extend-protocol [[_ p & body]]

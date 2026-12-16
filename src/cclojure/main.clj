@@ -18,7 +18,12 @@
   directory of in.clj, any --src DIR (also -I DIR), then the classpath of
   deps.edn: the one in the working directory, or --deps FILE, with aliases
   from -A:alias... (--no-deps ignores it). Libraries from deps.edn are
-  compiled once and cached."
+  compiled once and cached.
+
+  --debug, with any command, makes a debug build: an uncaught exception and a
+  crash in C say which Clojure functions were running and at what lines, and
+  the program has debug symbols, which show the Clojure source, or with
+  --keep-c the generated C."
   (:require [cclojure.compiler :as c]
             [clojure.java.io :as io]
             [clojure.string :as str])
@@ -31,6 +36,7 @@
   (println "       cclj test    [file|dir...] [-n NS]... [-o program] [--cc CC] [source options]")
   (println "       cclj lib     <file.clj>... [-o libname.a|.so|.dylib] [--prefix name] [--cc CC] [--keep-c] [source options]")
   (println "       cclj runtime <dir>")
+  (println "any command: --debug, a build for finding what crashed: Clojure stack traces, debug symbols")
   (println "source options: --src DIR (also -I DIR), --deps deps.edn, -A:alias..., --no-deps"))
 
 (defn- parse-opts [args]
@@ -40,6 +46,7 @@
         "-o" (recur (rest more) (assoc opts :out (first more)))
         "-n" (recur (rest more) (update opts :only (fnil conj []) (first more)))
         "--cc" (recur (rest more) (assoc opts :cc (first more)))
+        "--debug" (recur more (assoc opts :debug true))
         "--keep-c" (recur more (assoc opts :keep-c true))
         "--prefix" (recur (rest more) (assoc opts :prefix (first more)))
         ("--src" "-I") (recur (rest more) (update opts :source-paths (fnil conj []) (first more)))
@@ -117,10 +124,12 @@
 
 (defn -main [& argv]
   (let [[cmd & args] argv
-        {:keys [positional out cc keep-c prefix] :as opts} (parse-opts args)
+        {:keys [positional out cc keep-c prefix debug] :as opts} (parse-opts args)
         file (first positional)
-        copts (select-keys opts [:source-paths :deps-file :aliases :no-deps])
-        build-opts (fn [program] (cond-> (select-keys program [:native :libs]) cc (assoc :cc cc)))
+        ;; the C, if it stays, is what a debugger shows
+        debug (when debug (if (or keep-c (= cmd "compile")) :c :clj))
+        copts (cond-> (select-keys opts [:source-paths :deps-file :aliases :no-deps]) debug (assoc :debug debug))
+        build-opts (fn [program] (cond-> (select-keys program [:native :libs]) cc (assoc :cc cc) debug (assoc :debug debug)))
         status
         (try
           (case cmd
@@ -162,7 +171,7 @@
                          "(pkg-config --libs gives them too)"))
               0)
             "runtime"
-            (do (c/write-runtime file) 0)
+            (do (c/write-runtime file debug) 0)
             (do (usage) 2))
           (catch Exception e (report-error e file)))]
     (shutdown-agents)

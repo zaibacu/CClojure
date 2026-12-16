@@ -491,12 +491,13 @@
   namespace. Library functions are not included: modules include the
   library headers and link against libcclj.a. :native holds every C source
   and flag the program needs; :libs tells which modules and sources belong
-  to libraries (see lib-info)."
-  [entry-file {:keys [source-paths] :as opts}]
+  to libraries (see lib-info). `debug` is nil, or for a debug build what its
+  symbols show: :clj (the Clojure source) or :c (the generated C)."
+  [entry-file {:keys [source-paths debug] :as opts}]
   (let [{:keys [units entries]} (load-program [entry-file] source-paths (dep-roots opts))
         entry-ns (first entries)]
     (check-c-names (map :ns units))
-    (binding [a/*state* (a/new-state)]
+    (binding [a/*state* (a/new-state) e/*debug* debug]
       (swap! a/*state* assoc :entry-ns entry-ns)
       (let [analyzed (analyze-units units)]
         (share-late-refs!)
@@ -513,13 +514,13 @@
   Returns {:prefix :header text :exports [c names]
            :files {file-name text}}, :files holding the modules, the wrappers
   (cclj_lib_api.c) and the header (as include/<prefix>.h)."
-  [files {:keys [source-paths prefix] :as opts}]
+  [files {:keys [source-paths prefix debug] :as opts}]
   (let [{:keys [units entries]} (load-program files source-paths (dep-roots opts))
         file-of (into {} (map (juxt :ns :file) units))]
     (check-c-names (map :ns units))
     (when-not (re-matches #"[A-Za-z_][A-Za-z0-9_]*" prefix)
       (cerror (str "Library prefix \"" prefix "\" is not a C identifier (use --prefix)")))
-    (binding [a/*state* (a/new-state)]
+    (binding [a/*state* (a/new-state) e/*debug* debug]
       (let [analyzed (analyze-units units)
             exports (:exports @a/*state*)
             sigs (mapv #(e/export-signature prefix (assoc % :file (file-of (:ns %)))) exports)
@@ -564,8 +565,8 @@
 (defn compile-library
   "Compiles the prelude into one C module per namespace.
   Returns {file-name text}: <ns>.c and <ns>.h for each namespace."
-  []
-  (binding [a/*state* (a/new-state)]
+  [debug]
+  (binding [a/*state* (a/new-state) e/*debug* debug]
     (let [items (analyze-prelude)
           globals (vals (:core-globals @a/*state*))
           clashes (for [[c gs] (group-by :cname globals) :when (> (count gs) 1)] [c (map :sym gs)])
@@ -588,10 +589,13 @@
    "cclojure/macros.clj" "cclojure/prims.clj" "cclojure/test_macros.clj"])
 
 (defn- runtime-sources
-  "Every C file of the runtime: the hand-written runtime plus the compiled library."
-  []
+  "Every C file of the runtime: the hand-written runtime plus the compiled
+  library. A debug build's cclj.h says it is one, so all that includes it agrees."
+  [debug]
   (merge (into {} (for [f runtime-files] [f (slurp (io/resource (str "cclojure/runtime/" f)))]))
-         (compile-library)))
+         (when debug
+           {"cclj.h" (str "#define RT_DEBUG 1\n#line 1\n" (slurp (io/resource "cclojure/runtime/cclj.h")))})
+         (compile-library debug)))
 
 (defn- sha1 [^String s]
   (let [d (.digest (MessageDigest/getInstance "SHA-1") (.getBytes s "UTF-8"))]
@@ -609,9 +613,9 @@
 
 (defn write-runtime
   "Writes the runtime and library sources (C files and headers) into `dir`."
-  [dir]
+  [dir & [debug]]
   (.mkdirs (io/file dir))
-  (doseq [[f s] (runtime-sources)] (spit (io/file dir f) s)))
+  (doseq [[f s] (runtime-sources debug)] (spit (io/file dir f) s)))
 
 (def ^:private mac? (str/includes? (str/lower-case (System/getProperty "os.name")) "mac"))
 
@@ -625,8 +629,8 @@
 (defn runtime-lib
   "Returns the directory holding the runtime headers and a compiled
   libcclj.a, building and caching it on first use."
-  [{:keys [cc cflags]}]
-  (let [key (sha1 (str cc " " (str/join " " cflags) "\n"
+  [{:keys [cc cflags debug]}]
+  (let [key (sha1 (str cc " " (str/join " " cflags) (when debug (str " debug " debug)) "\n"
                        (str/join (map #(slurp (io/resource (str "cclojure/runtime/" %))) runtime-files))
                        (str/join (map #(slurp (io/resource %)) compiler-sources))))
         cache (deps/cache-root)
@@ -634,11 +638,12 @@
         lib (io/file dir "libcclj.a")]
     (when-not (.exists lib)
       (let [tmp (io/file cache (str key ".tmp" (System/nanoTime)))
-            _ (write-runtime tmp)
+            _ (write-runtime tmp debug)
+            map-dir (when debug [(str "-fdebug-prefix-map=" tmp "=" dir)])
             c-files (sort (filter #(str/ends-with? % ".c") (seq (.list tmp))))
             objs (doall (for [f c-files]
                           (let [o (str (subs f 0 (- (count f) 2)) ".o")]
-                            (apply sh! (concat [cc "-c"] cflags section-flags [f "-o" o] [:dir tmp]))
+                            (apply sh! (concat [cc "-c"] cflags section-flags map-dir [f "-o" o] [:dir tmp]))
                             o)))]
         (apply sh! (concat ["ar" "rcs" "libcclj.a"] objs [:dir tmp]))
         (when-not (.renameTo tmp dir)
@@ -647,6 +652,14 @@
     (.getPath dir)))
 
 (def default-cflags ["-O2" "-std=gnu11" "-w" "-fno-strict-aliasing"])
+
+(def debug-cflags
+  "-Og, not -O0: unoptimized code keeps every value a function has had, the
+  heads of long lazy seqs among them, from the collector."
+  ["-Og" "-g" "-std=gnu11" "-w" "-fno-strict-aliasing" "-fno-omit-frame-pointer" "-fno-inline" "-fno-optimize-sibling-calls"])
+
+(defn- cflags-of [{:keys [cflags debug]}]
+  (or cflags (if debug debug-cflags default-cflags)))
 
 (defn- file-base [path] (str/replace (.getName (io/file path)) #"\.[^.]*$" ""))
 
@@ -692,8 +705,9 @@
   "Compiles and links C files `c-paths` (one path or several) into executable
   `exe-path`. Headers of program namespaces must sit next to their .c files.
   `native` is compile-program's :native (C sources and flags from cclojure.c)."
-  [c-paths exe-path {:keys [cc cflags native libs] :or {cc "cc" cflags default-cflags} :as opts}]
-  (let [opts (assoc opts :cc cc :cflags cflags)
+  [c-paths exe-path {:keys [cc native libs debug] :or {cc "cc"} :as opts}]
+  (let [cflags (cflags-of opts)
+        opts (assoc opts :cc cc :cflags cflags)
         rt (runtime-lib opts)
         c-paths (if (string? c-paths) [c-paths] c-paths)
         {:keys [objects c-paths sources]} (library-objects c-paths (:sources native) libs
@@ -701,7 +715,9 @@
     ;; link flags of libraries' namespaces are in :ldflags too
     (apply sh! (concat [cc] cflags (:cflags native) ["-I" rt] c-paths sources objects
                        [(str rt "/libcclj.a")] (:ldflags native) ["-lm" "-lpthread"]
-                       dead-strip-flags ["-o" exe-path]))
+                       dead-strip-flags
+                       (when (and debug (not mac?)) ["-rdynamic"])     ; names for backtrace()
+                       ["-o" exe-path]))
     exe-path))
 
 (defn write-program
@@ -762,18 +778,26 @@
   .dylib) library at `out`, and writes its header (<prefix>.h) and a
   pkg-config file (<prefix>.pc) next to it. Returns {:lib path :header path
   :pc path :exports [names] :host-ldflags [...]}."
-  [files out {:keys [cc cflags source-paths prefix keep-c]
-              :or {cc "cc" cflags default-cflags} :as opts}]
-  (let [kind (lib-kind out)
+  [files out {:keys [cc source-paths prefix keep-c debug] :or {cc "cc"} :as opts}]
+  (let [cflags (cflags-of opts)
+        kind (lib-kind out)
         prefix (or prefix (default-prefix out))
-        lib (compile-lib files {:source-paths source-paths :prefix prefix})
+        lib (compile-lib files {:source-paths source-paths :prefix prefix :debug debug})
         rt (runtime-lib (assoc opts :cc cc :cflags cflags))
         out-file (.getAbsoluteFile (io/file out))
         out-dir (.getParentFile out-file)
-        tmp (.toFile (java.nio.file.Files/createTempDirectory "cclj-lib" (make-array java.nio.file.attribute.FileAttribute 0)))
+        ;; on a Mac the debug symbols of a static library stay in its objects
+        keep-objects (when (and debug mac? (= kind :static)) (io/file out-dir (str prefix "_debug")))
+        tmp (or keep-objects
+                (.toFile (java.nio.file.Files/createTempDirectory "cclj-lib" (make-array java.nio.file.attribute.FileAttribute 0))))
+        src-dir (io/file out-dir (str prefix "_c"))
+        cflags (cond-> cflags
+                 (and debug keep-c) (conj (str "-fdebug-prefix-map=" (.getCanonicalPath tmp) "=" src-dir)
+                                          (str "-fdebug-prefix-map=" tmp "=" src-dir)))
         sym (fn [n] (if mac? (str "_" n) n))]
     (try
       (.mkdirs out-dir)
+      (when keep-objects (delete-tree keep-objects) (.mkdirs keep-objects))
       (doseq [[name text] (:files lib)]
         (let [f (io/file tmp name)] (.mkdirs (.getParentFile f)) (spit f text)))
       (let [native (:native lib)
@@ -781,7 +805,7 @@
                       (str (io/file tmp name)))
             {cached :objects c-paths :c-paths sources :sources}
             (library-objects c-paths (:sources native) (:libs lib)
-                             {:cc cc :cflags cflags :rt rt})
+                             {:cc cc :cflags (cflags-of opts) :rt rt})
             objs (doall (concat
                          (for [p c-paths]
                            (let [o (str (subs p 0 (- (count p) 2)) ".o")]
@@ -819,15 +843,15 @@
                                ["-Wl,-exported_symbols_list,exports.txt" "-Wl,-dead_strip"]
                                ["-Wl,--version-script=exports.map" "-Wl,--gc-sections"])
                              [:dir tmp])))
+        (when (and debug mac? (= kind :shared)) (sh! "dsymutil" (str out-file)))
         (let [header (io/file out-dir (str prefix ".h"))
               pc (io/file out-dir (str prefix ".pc"))]
           (spit header (:header lib))
           (spit pc (pkg-config prefix out-file kind (:ldflags native)))
           (when keep-c
-            (let [src-dir (io/file out-dir (str prefix "_c"))]
-              (delete-tree src-dir)
-              (doseq [[name text] (:files lib)]
-                (let [f (io/file src-dir name)] (.mkdirs (.getParentFile f)) (spit f text)))))
+            (delete-tree src-dir)
+            (doseq [[name text] (:files lib)]
+              (let [f (io/file src-dir name)] (.mkdirs (.getParentFile f)) (spit f text))))
           {:lib (str out-file) :header (str header) :pc (str pc) :exports (:exports lib)
            :host-ldflags (when (= kind :static) (:ldflags native))}))
-      (finally (delete-tree tmp)))))
+      (finally (when-not keep-objects (delete-tree tmp))))))

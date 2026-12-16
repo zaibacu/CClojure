@@ -91,9 +91,52 @@ bin/cclj lib     a.clj... [-o libx.a|libx.so|libx.dylib] [--prefix x] [--src DIR
 bin/cclj runtime DIR                                                     # copy the runtime sources
 ```
 
-Every command except `runtime` also takes `--deps FILE`, `-A:alias...` and
+Every command takes `--debug` ([below](#finding-what-crashed---debug)), and
+every one except `runtime` also takes `--deps FILE`, `-A:alias...` and
 `--no-deps`, which choose the `deps.edn` libraries come from (see
 [Libraries from deps.edn](#libraries-from-depsedn)).
+
+### Finding what crashed: `--debug`
+
+With `--debug`, any of the commands makes a debug build. In it every function
+compiled from Clojure, the library's included, notes its name and the line it
+is at, so that an uncaught exception prints a stack trace and a crash in C
+says which Clojure code was running:
+
+```
+$ bin/cclj run app.clj --debug
+cclj: segmentation fault at address 0x8 in thread "main"
+Clojure stack:
+	at C function boom (app.clj:6)
+	at my-app/touch/fn (app.clj:20)
+	at my-app/touch (app.clj:21)
+	at my-app/-main (app.clj:32)
+C stack:
+3   app      0x000000010222c980 boom + 24
+...
+```
+
+- A function within another is `outer/fn`, or `outer/name`; a method is
+  `Type.method`, a `defmethod` `cost :big`. A function implemented in C
+  that is called directly has no line of its own: the trace begins at its
+  caller's. A recursion's calls from one line are counted on one line.
+- Reported are segmentation faults, bus errors, `abort()`, illegal
+  instructions, arithmetic faults and stack overflows, on any thread. The
+  process then dies of the signal, so a core dump is still made.
+- Exceptions keep the trace of where they were made: `cclj test --debug`
+  prints it for errors, a library's `<prefix>_last_error()` ends with it,
+  `(exception-trace* e)` gives it as a string (nil in other builds).
+- The program has debug symbols, which show the Clojure source: in lldb,
+  `breakpoint set -f app.clj -l 20`, `bt` and stepping go by its lines. With
+  `--keep-c` (and for `compile`) they show the generated C instead. In the
+  debugger `expr cclj_stack()` prints the Clojure stack and `expr cclj_p(x)`
+  a value (gdb: `call`).
+- It is built with `-Og` and without inlining, and runs some 1.5 to 3 times
+  slower. Other builds have none of this in them.
+- The debug symbols are beside the program on a Mac (`app.dSYM`); for a
+  static library there, keep the `<prefix>_debug` directory next to it.
+
+Building by hand, give `--debug` to both `compile` and `runtime`.
 
 ### Programs with several namespaces
 
@@ -890,6 +933,7 @@ static V fn_fib_1246(V self, int argc, V *argv) {
 ```
 clojure -M:test                 # build and run every program in test/programs
 clojure -M:test 03 strings      # only tests whose name contains an argument
+clojure -M:test --debug         # the same programs as --debug builds
 clojure -M:test --regen         # regenerate expected output with JVM Clojure
 CCLJ_GC_THRESHOLD_MB=1 clojure -M:test   # same, with very frequent collections
 ```

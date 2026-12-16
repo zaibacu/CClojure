@@ -171,7 +171,7 @@ static Future *as_future(V v, const char *op) {
 }
 
 static void print_uncaught(Future *f, V e) {
-  char *d = rt_describe_exception(e);
+  char *d = rt_report_exception(e);
   fflush(stdout);
   fprintf(stderr, "Exception in thread \"%s\" %s\n", rt_cstr(rt_thread_name((V)f)), d);
   fflush(stderr);

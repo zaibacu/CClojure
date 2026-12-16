@@ -29,6 +29,7 @@
   (atom {:core-globals {} :ns-globals {} :ns-macros {} :user-nss #{} :next-global 0
          :aliases {} :refers {} :refer-all #{} :ns 'user :mode :core :counter 0}))
 
+(def ^:private ^:dynamic *fn-path* "names of the functions around the form, outermost first" [])
 (def ^:dynamic *toplevel-file* "file of the top-level form, when not the namespace's own (load)" nil)
 
 (defn error [msg & [data]]
@@ -310,6 +311,9 @@
     {:op :recur :label label :targets targets
      :args (mapv #(analyze % (non-tail env)) args)}))
 
+(defn- source-file []
+  (or *toplevel-file* (:file @*state*) "cclojure/prelude.clj"))
+
 (defn- analyze-fn [[_ & more :as form] env def-name]
   (let [[nm arities] (if (symbol? (first more)) [(first more) (rest more)] [nil more])
         arities (if (vector? (first arities)) [arities] arities)
@@ -319,6 +323,7 @@
         base-env (cond-> (assoc env :depth depth :scopes (conj (:scopes env) scope) :loop nil)
                    nm (assoc-in [:locals nm] {:cname self-cname :depth depth}))
         id (uniq (str "fn_" (or nm def-name "anon")))
+        path (conj *fn-path* (str (or (::frame (meta form)) def-name nm "fn")))
         arity-nodes
         (mapv (fn [arity]
                 (when-not (and (seq? arity) (vector? (first arity)))
@@ -334,7 +339,8 @@
                       label (uniq "arity")
                       targets (cond-> fixed-c rest-c (conj rest-c))]
                   {:params fixed-c :rest rest-c :label label
-                   :body (analyze-body body (assoc env :loop {:label label :targets targets}))}))
+                   :body (binding [*fn-path* path]
+                           (analyze-body body (assoc env :loop {:label label :targets targets})))}))
               arities)
         variadic (filter :rest arity-nodes)
         fixed-counts (map (comp count :params) (remove :rest arity-nodes))]
@@ -346,6 +352,9 @@
       (error "Can't have fixed arity function with more params than variadic function"))
     {:op :fn :id id
      :name (str (if (user-mode?) (:ns @*state*) "clojure.core") "/" (or def-name nm "fn"))
+     ;; for the frames of a --debug build: a function within others is outer/inner
+     :line (or (:line (meta form)) (:line (meta *form*)) *toplevel-line*) :file (source-file)
+     :frame-name (str (if (user-mode?) (:ns @*state*) "clojure.core") "/" (str/join "/" path))
      :self self-cname :arities arity-nodes :free scope}))
 
 (defn- analyze-letfn [[_ bindings & body] env]
@@ -1291,7 +1300,19 @@
                                 (and (= 'quote (first form)) (form-meta (second form))))))
        (or (form-meta form) (= 'quote (when (seq? form) (first form))))))
 
-(declare analyze*)
+(declare analyze-form)
+
+(defn- analyze*
+  "analyze-form, the node marked with its :line if it is of a kind that can
+  throw, for the frames of a --debug build."
+  [form env]
+  (binding [*form* (if (and (seq? form) (meta form)) form *form*)]
+    (let [node (analyze-form form env)]
+      (if (and (#{:prim-call :invoke :throw :c-expr} (:op node)) (not (:line node)))
+        (if-let [l (or (:line (meta *form*)) *toplevel-line*)]
+          (assoc node :line l)
+          node)
+        node))))
 
 (defn analyze
   "The node of a form. The metadata on a literal collection, a function or
@@ -1304,58 +1325,57 @@
                  [(analyze* form (non-tail env)) (if quoted? (const m) (analyze m (non-tail env)))]))
     (analyze* form env)))
 
-(defn- analyze* [form env]
-  (binding [*form* (if (and (seq? form) (meta form)) form *form*)]
-    (cond
-      (and (symbol? form) (#{"clojure.lang.PersistentQueue" "PersistentQueue"} (namespace form))
-           (= "EMPTY" (name form)))
-      {:op :prim-call :c "rt_queue_empty()" :args []}
+(defn- analyze-form [form env]
+  (cond
+    (and (symbol? form) (#{"clojure.lang.PersistentQueue" "PersistentQueue"} (namespace form))
+         (= "EMPTY" (name form)))
+    {:op :prim-call :c "rt_queue_empty()" :args []}
 
-      (symbol? form)
-      (case (symbol (name form))
-        *command-line-args* {:op :prim-call :c "rt_command_line()" :args []}
-        *in* {:op :prim-call :c "rt_cur_in()" :args []}
-        *out* {:op :prim-call :c "rt_cur_out()" :args []}
-        *err* {:op :prim-call :c "rt_cur_err()" :args []}
-        *ns* (const (symbol (if (user-mode?) (cur-ns) "clojure.core")))
-        instance? (if (get-in env [:locals form])
-                    (resolve-symbol form env)
-                    (resolve-symbol 'clojure.core/instance-of-value* env))
-        (if-let [cls (or (:name (java-class (str form))) (m/class-full-name form))]
-          ;; a class as a value is what (class x) gives: a symbol, unless
-          ;; the program has a type or a var of that name
-          (or (try (resolve-symbol form env) (catch clojure.lang.ExceptionInfo _ nil))
-              (type-node form env)
-              (java-class-node cls)
-              (const (symbol cls)))
-          (resolve-symbol form env)))
+    (symbol? form)
+    (case (symbol (name form))
+      *command-line-args* {:op :prim-call :c "rt_command_line()" :args []}
+      *in* {:op :prim-call :c "rt_cur_in()" :args []}
+      *out* {:op :prim-call :c "rt_cur_out()" :args []}
+      *err* {:op :prim-call :c "rt_cur_err()" :args []}
+      *ns* (const (symbol (if (user-mode?) (cur-ns) "clojure.core")))
+      instance? (if (get-in env [:locals form])
+                  (resolve-symbol form env)
+                  (resolve-symbol 'clojure.core/instance-of-value* env))
+      (if-let [cls (or (:name (java-class (str form))) (m/class-full-name form))]
+        ;; a class as a value is what (class x) gives: a symbol, unless
+        ;; the program has a type or a var of that name
+        (or (try (resolve-symbol form env) (catch clojure.lang.ExceptionInfo _ nil))
+            (type-node form env)
+            (java-class-node cls)
+            (const (symbol cls)))
+        (resolve-symbol form env)))
 
-      (seq? form)
-      (if (empty? form) (const ()) (analyze-seq form env))
+    (seq? form)
+    (if (empty? form) (const ()) (analyze-seq form env))
 
-      (vector? form)
-      (let [items (mapv #(analyze % (non-tail env)) form)]
-        (if (all-const? items)
-          (const (mapv :val items))
-          {:op :prim-call :varargs "rt_vector_n" :args items}))
+    (vector? form)
+    (let [items (mapv #(analyze % (non-tail env)) form)]
+      (if (all-const? items)
+        (const (mapv :val items))
+        {:op :prim-call :varargs "rt_vector_n" :args items}))
 
-      (map? form)
-      (let [items (mapv #(analyze % (non-tail env)) (mapcat identity form))]
-        (if (all-const? items)
-          (const (apply array-map (map :val items)))
-          {:op :prim-call :varargs "rt_hash_map_n" :args items}))
+    (map? form)
+    (let [items (mapv #(analyze % (non-tail env)) (mapcat identity form))]
+      (if (all-const? items)
+        (const (apply array-map (map :val items)))
+        {:op :prim-call :varargs "rt_hash_map_n" :args items}))
 
-      (set? form)
-      (let [items (mapv #(analyze % (non-tail env)) form)]
-        (if (all-const? items)
-          (const (set (map :val items)))
-          {:op :prim-call :varargs "rt_hash_set_n" :args items}))
+    (set? form)
+    (let [items (mapv #(analyze % (non-tail env)) form)]
+      (if (all-const? items)
+        (const (set (map :val items)))
+        {:op :prim-call :varargs "rt_hash_set_n" :args items}))
 
-      (or (nil? form) (boolean? form) (number? form) (string? form) (keyword? form)
-          (char? form) (instance? java.util.regex.Pattern form) (uuid? form) (instance? java.util.Date form))
-      (const form)
+    (or (nil? form) (boolean? form) (number? form) (string? form) (keyword? form)
+        (char? form) (instance? java.util.regex.Pattern form) (uuid? form) (instance? java.util.Date form))
+    (const form)
 
-      :else (error (str "Unsupported literal: " (pr-str form) " (" (type form) ")")))))
+    :else (error (str "Unsupported literal: " (pr-str form) " (" (type form) ")"))))
 
 ;; ------------------------------------------------------------ top level
 
@@ -1392,7 +1412,7 @@
       (binding [*refs* (atom #{})
                 *form* form]
         (let [node (analyze form empty-env)]
-          [{:node node
+          [{:node (assoc node :top-line *toplevel-line* :top-file (source-file))
             :defines (when (= :def (:op node)) (:id node))
             :refs @*refs*
             :mode (:mode @*state*)}])))))

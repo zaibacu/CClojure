@@ -10,13 +10,20 @@
   compiled with `cclj lib` into lib<name>.a and a shared library, host.c is
   linked against each, and its output must equal expected.out.
 
+  test/debug/crash.clj is built with --debug and made to crash in each way
+  crash.edn lists, which also has what it must then print.
+
     clojure -M:test            run all tests
     clojure -M:test 03 seqs    run tests whose name contains any argument
+    clojure -M:test --debug    the same, all of it built with --debug
     clojure -M:test --regen    regenerate expected output with JVM Clojure"
   (:require [cclojure.compiler :as c]
+            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.java.shell :as sh]
             [clojure.string :as str]))
+
+(def ^:private ^:dynamic *debug* nil)     ; as compile-program's :debug
 
 (defn- programs [filters]
   (->> (.listFiles (io/file "test/programs"))
@@ -47,6 +54,11 @@
          "    expected: " (get e i "<end of output>") "\n"
          "    actual:   " (get a i "<end of output>"))))
 
+(defn- plain
+  "The output without the stack traces a debug build adds to it."
+  [out]
+  (if *debug* (str/replace out #"(?m)^\t(at |\.\.\.).*\n" "") out))
+
 (defn- run-test [f tmp]
   (let [name (base f)
         expected (slurp (io/file "test/expected" (str name ".out")))
@@ -54,14 +66,14 @@
         t0 (System/nanoTime)]
     (try
       (let [program (c/compile-program (str (entry f))
-                                       (if-let [d (deps-file f)] {:deps-file d} {:no-deps true}))]
+                                       (assoc (if-let [d (deps-file f)] {:deps-file d} {:no-deps true}) :debug *debug*))]
         (c/build-c (c/write-program program (str tmp "/" name "_c/" name ".c"))
-                   exe (select-keys program [:native :libs])))
+                   exe (assoc (select-keys program [:native :libs]) :debug *debug*)))
       (let [{:keys [exit out err]} (sh/sh exe)
             ms (quot (- (System/nanoTime) t0) 1000000)]
         (cond
           (not (zero? exit)) {:name name :ok false :msg (str "  exit " exit "\n" err)}
-          (not= out expected) {:name name :ok false :msg (first-diff expected out)}
+          (not= (plain out) expected) {:name name :ok false :msg (first-diff expected (plain out))}
           :else {:name name :ok true :ms ms}))
       (catch Exception e
         {:name name :ok false :msg (str "  " (.getMessage e))}))))
@@ -114,7 +126,7 @@
         t0 (System/nanoTime)]
     (try
       ;; the host is built with the flags of the library's pkg-config file
-      (let [{:keys [pc]} (c/build-lib sources (str lib-file) {:no-deps true})
+      (let [{:keys [pc]} (c/build-lib sources (str lib-file) {:no-deps true :debug *debug*})
             {:keys [exit err]} (apply sh/sh (concat ["cc" (str d "/host.c")] (pc-flags pc)
                                                     (when (= kind :shared) ["-lpthread"])
                                                     (when (and (= kind :shared) (not mac?))
@@ -126,22 +138,51 @@
             ms (quot (- (System/nanoTime) t0) 1000000)]
         (cond
           (not (zero? exit)) {:name label :ok false :msg (str "  exit " exit "\n" err)}
-          (not= out expected) {:name label :ok false :msg (first-diff expected out)}
+          (not= (plain out) expected) {:name label :ok false :msg (first-diff expected (plain out))}
           :else {:name label :ok true :ms ms}))
       (catch Exception e
         {:name label :ok false :msg (str "  " (.getMessage e))}))))
 
+(defn- missing-line
+  "The first of `wanted` that no line of `text`, after those of the ones
+  before it, contains."
+  [wanted text]
+  (loop [wanted wanted lines (str/split-lines text)]
+    (when-let [[w & more] (seq wanted)]
+      (if-let [found (seq (drop-while #(not (str/includes? % w)) lines))]
+        (recur more (rest found))
+        w))))
+
+(defn- run-crash-tests [tmp]
+  (let [exe (str tmp "/crash") t0 (System/nanoTime)
+        failed (try
+                 (let [program (c/compile-program "test/debug/crash.clj" {:no-deps true :debug :clj})]
+                   (c/build-c (c/write-program program (str tmp "/crash_c/crash.c")) exe
+                              (assoc (select-keys program [:native :libs]) :debug :clj))
+                   (for [[how wanted] (edn/read-string (slurp "test/debug/crash.edn"))
+                         :let [{:keys [err]} (sh/sh exe how) missing (missing-line wanted err)]
+                         :when missing]
+                     (str "  " how ": no line with " (pr-str missing) " (in this order) in\n" err)))
+                 (catch Exception e [(str "  " (.getMessage e))]))]
+    (if (seq failed)
+      {:name "debug/crash" :ok false :msg (str/join "\n" failed)}
+      {:name "debug/crash" :ok true :ms (quot (- (System/nanoTime) t0) 1000000)})))
+
 (defn -main [& args]
   (let [regen? (some #{"--regen"} args)
+        debug (when (some #{"--debug"} args) :clj)
+        args (remove #{"--debug"} args)
         files (programs (remove #{"--regen"} args))]
     (if regen?
       (regen files)
       (let [tmp (str (java.nio.file.Files/createTempDirectory "cclj-test" (make-array java.nio.file.attribute.FileAttribute 0)))
             filters (remove #{"--regen"} args)
             jobs (concat (for [f files] #(run-test f tmp))
-                         (for [d (libs filters) kind [:static :shared]] #(run-lib-test d kind tmp)))
+                         (for [d (libs filters) kind [:static :shared]] #(run-lib-test d kind tmp))
+                         (when (or (empty? filters) (some #(str/includes? "debug/crash" %) filters))
+                           [#(run-crash-tests tmp)]))
             results (doall (for [job jobs]
-                             (let [r (job)]
+                             (let [r (binding [*debug* debug] (job))]
                                (println (if (:ok r) "PASS" "FAIL") (:name r) (if (:ok r) (str "(" (:ms r) " ms)") ""))
                                (when-not (:ok r) (println (:msg r)))
                                (flush)

@@ -113,7 +113,11 @@ typedef struct { Obj h; V map; } Set;
 typedef V (*FnCode)(V self, int argc, V *argv);
 typedef struct { Obj h; FnCode code; const char *name; int64_t nfree; V free[]; } Fn;
 typedef struct { Obj h; V val; V validator; } Atom;
-typedef struct { Obj h; V msg; V data; V cause; const char *cls; V fields; } Exc;  /* fields: a host's own (SQLState…) */
+typedef struct { Obj h; V msg; V data; V cause; const char *cls; V fields;  /* fields: a host's own (SQLState…) */
+#ifdef RT_DEBUG
+  V trace;                /* string: where it was made */
+#endif
+} Exc;
 /* A host object stands for a JVM object a library models in Clojure: it is
  * = to another of its class with an = payload, hashes and compares by the
  * payload, and str / pr call the functions registered for its class. */
@@ -258,7 +262,19 @@ int rt_main(int argc, char **argv, void (*program)(void));
 void rt_exit(int code) __attribute__((noreturn));
 extern V rt_command_line_args;
 
-typedef struct rt_handler { jmp_buf jb; struct rt_handler *prev; int out_depth; int realizing; V bindings, binding_stack; } rt_handler;
+#ifdef RT_DEBUG
+/* A --debug build: each function generated from Clojure code has a frame on
+   its thread's stack of them while it runs, off it again however the function
+   returns (an exception's handler drops those it passes). */
+typedef struct rt_frame { struct rt_frame *prev; const char *name, *file; int line; } rt_frame;
+#endif
+
+typedef struct rt_handler {
+  jmp_buf jb; struct rt_handler *prev; int out_depth; int realizing; V bindings, binding_stack;
+#ifdef RT_DEBUG
+  rt_frame *frames;
+#endif
+} rt_handler;
 
 /* ------------------------------------------------------------------ */
 /* Threads (gc.c, thread.c)                                            */
@@ -303,6 +319,9 @@ typedef struct rt_thread {
   int id;
   void *altstack;
   struct rt_thread *next, *prev;
+#ifdef RT_DEBUG
+  rt_frame *frames;       /* innermost first */
+#endif
 } rt_thread;
 
 /* thread states: running Clojure code; in a blocking region; attached but
@@ -316,6 +335,16 @@ extern __thread rt_thread *rt_self;
 #define rt_exc (rt_self->exc)
 #define rt_c_pending (rt_self->c_pending)
 #define rt_out_depth (rt_self->out_depth)
+
+#ifdef RT_DEBUG
+static inline void rt_frame_pop(rt_frame *f) { rt_self->frames = f->prev; }
+#define RT_FRAME(name, file, line) \
+  rt_frame fr_ __attribute__((cleanup(rt_frame_pop))) = {rt_self->frames, name, file, line}; \
+  rt_self->frames = &fr_
+/* for a debugger: (lldb) expr cclj_p(x)   (gdb) call cclj_p(x) */
+void cclj_p(V v);
+void cclj_stack(void);
+#endif
 
 /* Stop-the-world collection: a thread that wants to collect sets
    rt_gc_requested and waits until every other thread is stopped at a
@@ -351,6 +380,9 @@ static inline void rt_push_handler(rt_handler *h) {
   rt_thread *t = rt_self;
   h->prev = t->handlers; h->out_depth = t->out_depth; h->realizing = t->nrealizing;
   h->bindings = t->bindings; h->binding_stack = t->binding_stack; t->handlers = h;
+#ifdef RT_DEBUG
+  h->frames = t->frames;
+#endif
 }
 static inline void rt_pop_handler(rt_handler *h) { rt_handlers = h->prev; }
 void rt_throw(V e) __attribute__((noreturn));
@@ -997,6 +1029,8 @@ static inline V rt_dyn_get(V sym, V root) {
 }
 void rt_wait_for_threads(void);      /* non-daemon threads, at program exit */
 char *rt_describe_exception(V e);    /* malloc'd "class: message" */
+char *rt_report_exception(V e);      /* the same, and of a --debug build the stack and causes */
+V rt_exc_trace(V e);                 /* the stack, a string; nil if not a --debug build's */
 V rt_deref_future(V f);
 bool rt_future_realized(V f);
 void rt_print_future(Buf *b, V v, bool readably);

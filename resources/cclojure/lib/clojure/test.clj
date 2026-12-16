@@ -91,6 +91,7 @@
 (defn- print-throwable [e]
   (println (str (exception-class* e) ": " (ex-message e)))
   (when-let [data (ex-data e)] (prn data))
+  (when-let [trace (exception-trace* e)] (print trace))     ; of a --debug build
   (when-let [cause (ex-cause e)]
     (print "Caused by: ")
     (print-throwable cause)))
