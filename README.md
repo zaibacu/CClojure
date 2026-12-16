@@ -544,6 +544,10 @@ clojure -M -m cclojure.main run examples/threads.clj
     `hashCode`).
   - `java.util.Map`, `Set`, `List`, `Collection`, `Iterable` and
     `Iterator` are accepted, and their methods kept but unused.
+  - `Runnable`, `Callable`, `AutoCloseable`, and of `java.util.function`
+    `Supplier`, `Function`, `BiFunction`, `Consumer`, `BiConsumer` and
+    `Predicate`, and `java.util.Comparator`: their methods are called by
+    name (`(.get supplier)`).
 
   Interfaces may be named in full or by their simple name. `map?`, `set?`,
   `sorted?`, `seq?`, `counted?` and the other predicates follow from them.
@@ -672,9 +676,15 @@ on the JVM. The differences:
   `CountDownLatch`, `TimeUnit`, `AtomicLong`, `AtomicInteger`,
   `AtomicBoolean`, `AtomicReference`, `java.util.Random` (a seed draws what
   it draws on the JVM), `Base64`, `HashMap`, `ConcurrentHashMap`,
-  `ConcurrentSkipListMap`, `RandomAccessFile`, and of `Files` `copy`,
-  `write`, `exists`, `readAllBytes` and `createTempDirectory`. A library
-  adds its own at the top level of a namespace:
+  `ConcurrentSkipListMap`, `ArrayList`, `LinkedBlockingQueue`,
+  `PriorityQueue` (the JDK's heap: equal elements leave in its order),
+  `ReentrantLock`, `WeakHashMap` (one that forgets all past 4096 entries),
+  `Properties`, `ThreadLocal`, `RandomAccessFile`, of `Files` `copy`,
+  `move`, `write`, `exists`, `readAllBytes` and `createTempDirectory`;
+  `MessageDigest`, `Mac`, `SecretKeySpec`, `SecretKeyFactory` (PBKDF2) with
+  `PBEKeySpec`, and `SecureRandom` over the functions below. There are no
+  virtual threads: `Thread/startVirtualThread` starts a daemon thread. A
+  library adds its own at the top level of a namespace:
 
   ```clojure
   (java-class* java.time.LocalDate
@@ -685,7 +695,11 @@ on the JVM. The differences:
 
   Code compiled after the form can use the class by its Java name. `:new`
   would name the function that `(LocalDate. ...)` calls. A type the program
-  defines goes before a Java class of the same simple name.
+  defines goes before a Java class of the same simple name. A namespace
+  that imports or names a class another namespace of the program declares
+  so depends on that one, as if it required it (unless that one requires
+  it): code written for the JVM, which imports `java.time` and requires
+  nothing more, compiles after the library that gives the class.
 - `clojure.java.shell/sh`, `Throwable->map` (with an empty `:trace`), and
   `clojure.java.io/resource`: a file under a directory of
   `$CCLJ_RESOURCE_PATH` (`:`-separated), then under `resources/` beside the

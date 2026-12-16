@@ -1814,7 +1814,16 @@
     (write-bytes* out data 0 (alength data)))
   file)
 (defn- files-exists [f _options] (file-exists?* f))
-(java-class* java.nio.file.Files {:static {copy files-copy write files-write exists files-exists}})
+(defn- files-move
+  "Files/move: a rename, which replaces the target only with
+  REPLACE_EXISTING or ATOMIC_MOVE (a POSIX rename replaces it)."
+  [from to options]
+  (cond (not (file-exists?* from)) (throw (make-exception* "java.nio.file.NoSuchFileException" (str from) nil))
+        (and (file-exists?* to) (not (some #{replace-existing atomic-move} options)))
+        (throw (make-exception* "java.nio.file.FileAlreadyExistsException" (str to) nil))
+        (file-rename* from to) to
+        :else (throw (make-exception* "java.nio.file.FileSystemException" (str from " -> " to) nil))))
+(java-class* java.nio.file.Files {:static {copy files-copy write files-write exists files-exists move files-move}})
 (java-class* java.nio.file.StandardCopyOption
   {:static {REPLACE_EXISTING replace-existing COPY_ATTRIBUTES copy-attributes ATOMIC_MOVE atomic-move}})
 (java-class* java.nio.file.StandardOpenOption
@@ -2097,8 +2106,45 @@
 
 (defn num-divide-and-remainder* [a b] (object-array [(num-divide* a b) (num-remainder* a b)]))
 
+(defn num-to-biginteger-exact* [d]
+  (let [i (num-to-biginteger* d)]
+    (if (zero? (compare (bigdec i) d)) i (throw (ArithmeticException. "Rounding necessary")))))
+(defn num-long-value-exact* [x]
+  (if (decimal? x)
+    (let [i (num-to-biginteger-exact* x)]
+      (if (<= Long/MIN_VALUE i Long/MAX_VALUE) (long i) (throw (ArithmeticException. "Overflow"))))
+    (if (<= Long/MIN_VALUE x Long/MAX_VALUE) (long x) (throw (ArithmeticException. "BigInteger out of long range")))))
+(defn num-int-value-exact* [x]
+  (let [n (num-long-value-exact* x)]
+    (if (<= Integer/MIN_VALUE n Integer/MAX_VALUE)
+      (int n)
+      (throw (ArithmeticException. (if (decimal? x) "Overflow" "BigInteger out of int range"))))))
+
+(defn class-simple-name*
+  "Class.getSimpleName of what (class x) gives: a symbol, or a type."
+  [c]
+  (last (clojure.string/split (str c) #"[.$]")))
+
 (defn start-virtual-thread*
   "Thread/startVirtualThread: there are no virtual threads, so a daemon
   platform thread, started."
   [f]
   (doto (Thread. f) (.setDaemon true) (.start)))
+
+;; java.lang.ThreadLocal: values in the thread's own map (thread-locals*), so
+;; they go with the thread
+(deftype ThreadLocal [init])
+(defn- new-thread-local [] (->ThreadLocal nil))
+(defn- thread-local-with [supplier] (->ThreadLocal supplier))
+(defn- tl-set [l v] (set-thread-locals!* (assoc (or (thread-locals*) {}) l v)) nil)
+(defn- tl-get [l]
+  (let [m (thread-locals*)]
+    (if (contains? m l)
+      (get m l)
+      (let [v (when-let [s (.-init l)] (if (fn? s) (s) (.get s)))]
+        (tl-set l v)
+        v))))
+(defn- tl-remove [l] (set-thread-locals!* (dissoc (or (thread-locals*) {}) l)) nil)
+(java-class* java.lang.ThreadLocal
+  {:type ThreadLocal :new new-thread-local :static {withInitial thread-local-with}
+   :methods {get tl-get set tl-set remove tl-remove}})

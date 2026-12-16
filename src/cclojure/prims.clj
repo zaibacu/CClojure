@@ -334,7 +334,7 @@
    'reduce-kv {:arities {3 "rt_reduce_kv"}}
    'to-array {:arities {1 "rt_into_array"}}
    'object-array {:arities {1 "rt_object_array"}}
-   'into-array {:arities {1 "rt_into_array"}}
+   'into-array {:arities {1 "rt_into_array" 2 "rt_into_array(%2)"}}
    'aget {:arities {2 "rt_aget"}}
    'aset {:arities {3 "rt_aset"}}
    'alength {:arities {1 "rt_alength"}}
@@ -859,6 +859,10 @@
    '.round 'num-round*
    '.toBigInteger 'num-to-biginteger*
    '.divideAndRemainder 'num-divide-and-remainder*
+   '.toBigIntegerExact 'num-to-biginteger-exact*
+   '.longValueExact 'num-long-value-exact*
+   '.intValueExact 'num-int-value-exact*
+   '.getSimpleName 'class-simple-name*
    '.toCharArray 'char-array
    '.compareTo 'compare})
 

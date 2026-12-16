@@ -205,6 +205,55 @@
       {:file path :forms (read-forms text (symbol ns))
        :lib {:name ns :key (str "bundled-" (deps/sha1 text))}})))
 
+(defn- imported-classes
+  "The full names of the classes an ns form's :import names."
+  [nsf]
+  (for [clause (rest nsf)
+        :when (and (seq? clause) (= :import (first clause)))
+        spec (rest clause)
+        nm (cond (symbol? spec) [(str spec)]
+                 (sequential? spec) (map #(str (first spec) "." %) (rest spec))
+                 :else [])]
+    nm))
+
+(defn- link-java-classes!
+  "A namespace that imports or names a Java class another namespace of the
+  program declares (java-class*) comes after it: it requires it, as it
+  would require a library, unless that one requires it in turn. Then the
+  load order again puts what is required first."
+  [units order]
+  (let [declared (into {} (for [n @order
+                                f (:forms (get @units n))
+                                :when (and (seq? f) ('#{java-class* clojure.core/java-class*} (first f)) (symbol? (second f)))]
+                            [(str (second f)) n]))]
+    (when (seq declared)
+      (let [deps (fn deps [n seen]
+                   (reduce (fn [seen r] (if (seen r) seen (deps r (conj seen r)))) seen (:requires (get @units n))))
+            mentions (fn [forms]
+                       (let [imports (some-> (ns-form forms) imported-classes)
+                             named (for [f forms x (tree-seq coll? seq f)
+                                         :when (symbol? x)
+                                         c [(namespace x) (name x)]
+                                         :when (and c (declared c))]
+                                     c)]
+                         (distinct (filter declared (concat imports named)))))]
+        (doseq [n @order
+                :let [providers (distinct (map declared (mentions (:forms (get @units n)))))]
+                p providers
+                :when (and (not= p n)
+                           (not (some #{p} (:requires (get @units n))))
+                           (not (contains? (deps p #{}) n)))]
+          (swap! units update-in [n :requires] conj p))
+        ;; dependencies first again, the earlier order kept where it can be
+        (let [placed (atom []) done (atom #{})]
+          (letfn [(place [n]
+                    (when-not (@done n)
+                      (swap! done conj n)
+                      (doseq [r (:requires (get @units n)) :when (get @units r)] (place r))
+                      (swap! placed conj n)))]
+            (run! place @order))
+          (reset! order @placed))))))
+
 (defn load-program
   "Reads the entry files and, transitively, every namespace they require,
   found in the roots implied by the entry files, `source-paths`, then
@@ -290,6 +339,7 @@
           (when (seq nss)
             (doseq [n nss] (visit-late n))
             (recur (into seen nss)))))
+      (link-java-classes! units order)
       (let [loaded (set @order)]
         {:units (mapv #(-> (get @units %)
                            (dissoc :state)

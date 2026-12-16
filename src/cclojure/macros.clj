@@ -392,6 +392,13 @@
                     :extends [java.util.Collection]}
     java.util.Map {:methods [size isEmpty containsKey containsValue get put remove putAll clear keySet
                              values entrySet getOrDefault forEach]}
+    java.util.function.Supplier {:methods [get]}
+    java.util.function.Function {:methods [apply andThen compose]}
+    java.util.function.BiFunction {:methods [apply andThen]}
+    java.util.function.Consumer {:methods [accept andThen]}
+    java.util.function.BiConsumer {:methods [accept andThen]}
+    java.util.function.Predicate {:methods [test and or negate]}
+    java.util.Comparator {:methods [compare reversed thenComparing]}
     java.util.RandomAccess {}
     java.io.Serializable {}})
 
