@@ -8,6 +8,7 @@
             [cclojure.emit :as e]
             [cclojure.macro-host]
             [cclojure.test-macros :as tm]
+            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.java.shell :as sh]
             [clojure.string :as str])
@@ -231,6 +232,31 @@
                  :else [])]
     nm))
 
+(def ^:private class-index
+  "The resource in which a library says which of its namespaces declare Java
+  classes (java-class*): {class namespace}."
+  "cclojure/java-classes.edn")
+
+(defn- indexed-classes
+  "{class namespace}, strings, of every class-index in the source roots."
+  [roots]
+  (into {} (for [r (reverse roots)
+                 :let [f (deps/find-in-root r class-index)]
+                 :when f
+                 [c n] (edn/read-string (slurp f))]
+             [(str c) (str n)])))
+
+(defn- mentioned-classes
+  "Those of the classes (a predicate on full names) that forms import or name."
+  [forms class?]
+  (let [imports (some-> (ns-form forms) imported-classes)
+        named (for [f forms x (tree-seq coll? seq f)
+                    :when (symbol? x)
+                    c [(namespace x) (name x) (str/replace (name x) #"\.$" "")]
+                    :when (and c (class? c))]
+                c)]
+    (distinct (filter class? (concat imports named)))))
+
 (defn- link-java-classes!
   "A namespace that imports or names a Java class another namespace of the
   program declares (java-class*) comes after it: it requires it, as it
@@ -243,17 +269,9 @@
                             [(str (second f)) n]))]
     (when (seq declared)
       (let [deps (fn deps [n seen]
-                   (reduce (fn [seen r] (if (seen r) seen (deps r (conj seen r)))) seen (:requires (get @units n))))
-            mentions (fn [forms]
-                       (let [imports (some-> (ns-form forms) imported-classes)
-                             named (for [f forms x (tree-seq coll? seq f)
-                                         :when (symbol? x)
-                                         c [(namespace x) (name x)]
-                                         :when (and c (declared c))]
-                                     c)]
-                         (distinct (filter declared (concat imports named)))))]
+                   (reduce (fn [seen r] (if (seen r) seen (deps r (conj seen r)))) seen (:requires (get @units n))))]
         (doseq [n @order
-                :let [providers (distinct (map declared (mentions (:forms (get @units n)))))]
+                :let [providers (distinct (map declared (mentioned-classes (:forms (get @units n)) declared)))]
                 p providers
                 :when (and (not= p n)
                            (not (some #{p} (:requires (get @units n))))
@@ -348,12 +366,21 @@
       (doseq [{:keys [ns file forms]} entries]
         (when-not (get @units ns)
           (visit ns (str file) forms [] nil)))
-      ;; then what requiring-resolve names, and what that requires
-      (loop [seen #{}]
-        (let [nss (remove seen (filter #(= :done (get-in @units [% :state])) @order))]
-          (when (seq nss)
-            (doseq [n nss] (visit-late n))
-            (recur (into seen nss)))))
+      ;; then what requiring-resolve names, the namespaces a library says
+      ;; declare the Java classes named, and what those require
+      (let [indexed (indexed-classes roots)]
+        (loop [seen #{}]
+          (let [nss (doall (remove seen (filter #(= :done (get-in @units [% :state])) @order)))]
+            (when (seq nss)
+              (doseq [n nss]
+                (visit-late n)
+                (when (seq indexed)
+                  (let [{:keys [file forms]} (get @units n)]
+                    (doseq [c (mentioned-classes forms indexed)
+                            :let [r (indexed c)]
+                            :when (not (get @units r))]
+                      (load-ns r file n [])))))
+              (recur (into seen nss))))))
       (link-java-classes! units order)
       (let [loaded (set @order)]
         {:units (mapv #(-> (get @units %)
@@ -475,7 +502,7 @@
      :native (into {} (for [[k us] (group-by (comp :key :lib) lib-units)]
                         [k (select-keys (native-info (map :ns us)) [:sources :cflags])]))}))
 
-(defn- dep-roots
+(defn dep-roots
   "Source roots from deps.edn: `deps-file`, or the working directory's
   deps.edn unless `no-deps`."
   [{:keys [deps-file aliases no-deps]}]

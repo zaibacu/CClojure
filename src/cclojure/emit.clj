@@ -673,14 +673,16 @@
         ;; requiring-resolve: a namespace initialized on first use, not first
         (doseq [n (sort (distinct (keep first late-refs)))] (line "void " (init-name n) "(void);"))
         (doseq [c (sort (distinct (map second late-refs)))] (line "extern V " c ";"))
+        ;; before the functions made of those used as values
+        (doseq [d c-defs] (line (c-wrapper-proto d) ";"))
+        (doseq [d c-cb-defs]
+          (line "extern CallbackTable " (:base d) "__cb;")
+          (line (c-invoker-proto d) ";"))
         (line ""))
       (emit-body-sections out tops
-                          (concat
+                          (doall
                            (for [g globals]
-                             (str (if (and (or (and entry? (not entry-shared?)) (:private g)) (not (:shared g))) "static " "") "V " (:cname g) " = NIL;"))
-                           (map #(str (c-wrapper-proto %) ";") c-defs)
-                           (map #(str "extern CallbackTable " (:base %) "__cb;") c-cb-defs)
-                           (map #(str (c-invoker-proto %) ";") c-cb-defs)))
+                             (str (if (and (or (and entry? (not entry-shared?)) (:private g)) (not (:shared g))) "static " "") "V " (:cname g) " = NIL;"))))
       (binding [*sb* out *indent* ""]
         (if entry?
           (line "static void program(void) {")

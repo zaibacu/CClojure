@@ -749,7 +749,10 @@ on the JVM. The differences:
   that imports or names a class another namespace of the program declares
   so depends on that one, as if it required it (unless that one requires
   it): code written for the JVM, which imports `java.time` and requires
-  nothing more, compiles after the library that gives the class.
+  nothing more, compiles after the library that gives the class. A
+  library's resource `cclojure/java-classes.edn`, a map from the names of
+  classes to the namespaces that declare them, brings such a namespace into
+  a program that names the class and does not otherwise load it.
 - `(Class/forName name)` finds the classes above, the exceptions, those of
   `java-class*` forms compiled before it, and, when the name is a literal,
   the program's own types; any other is a `ClassNotFoundException`, so the
@@ -757,7 +760,9 @@ on the JVM. The differences:
 - `clojure.java.shell/sh`, `Throwable->map` (with an empty `:trace`), and
   `clojure.java.io/resource`: a file under a directory of
   `$CCLJ_RESOURCE_PATH` (`:`-separated), then under `resources/` beside the
-  executable.
+  executable. `cclj run` and `cclj test` put the directories and jars of the
+  `deps.edn` classpath on that path, and `cclj build --resources` copies
+  their files (but sources and classes) into that `resources/`.
 - `hash` gives Clojure's numbers (Murmur3), and `.hashCode` Java's, so hash
   maps and sets have the order they have on the JVM, and what is stored or
   shared out by a hash can be used from both. What hashes by identity there

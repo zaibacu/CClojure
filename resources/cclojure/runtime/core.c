@@ -469,6 +469,13 @@ static const struct { const char *cls, *parent; } exc_classes[] = {
   {"java.sql.SQLException", "Exception"},
   {"java.sql.SQLNonTransientException", "SQLException"},
   {"java.sql.SQLIntegrityConstraintViolationException", "SQLNonTransientException"},
+  {"java.sql.SQLTransientException", "SQLException"},
+  {"java.sql.SQLTransientConnectionException", "SQLTransientException"},
+  {"java.sql.SQLTimeoutException", "SQLTransientException"},
+  {"java.sql.SQLTransactionRollbackException", "SQLTransientException"},
+  {"java.sql.SQLNonTransientConnectionException", "SQLNonTransientException"},
+  {"java.sql.SQLSyntaxErrorException", "SQLNonTransientException"},
+  {"java.sql.SQLFeatureNotSupportedException", "SQLNonTransientException"},
   {"org.sqlite.SQLiteException", "SQLException"},         /* sqlite-jdbc's, as limestone's SQLite host throws it */
 };
 #define N_EXC_CLASSES ((int)(sizeof exc_classes / sizeof exc_classes[0]))

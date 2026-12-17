@@ -8,7 +8,7 @@
   (println "sqrt" (sqrt 16.0) (sqrt 2) "pow" (ffi/pow 2 10) "hypot" (ffi/hypot 3 4))
   (println "abs" (ffi/c-abs -42) "strlen" (ffi/strlen "hello") (ffi/strlen "") "atol" (ffi/atol "  123xyz"))
   (println "toupper" (char (ffi/toupper (int \q))))
-  (println "first-class" (map sqrt [1 4 9]) (map ffi/c-abs [-1 2 -3]))
+  (println "first-class" (map sqrt [1 4 9]) (map ffi/c-abs [-1 2 -3]) (ffi/longest 6 8))
   (println "constants" ffi/int-max (> ffi/pi 3.14159) ffi/double-size (c/sizeof "int32_t"))
   (println "expr" (c/expr long "INT_MAX - 1") (c/expr boolean "1 > 2"))
   (println "getenv" (ffi/getenv "CCLJ_SURELY_NOT_SET"))

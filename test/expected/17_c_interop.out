@@ -1,7 +1,7 @@
 sqrt 4.0 1.4142135623730951 pow 1024.0 hypot 5.0
 abs 42 strlen 5 0 atol 123
 toupper Q
-first-class (1.0 2.0 3.0) (1 2 3)
+first-class (1.0 2.0 3.0) (1 2 3) 10.0
 constants 2147483647 true 8 4
 expr 2147483646 false
 getenv nil

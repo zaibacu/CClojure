@@ -20,18 +20,23 @@
   from -A:alias... (--no-deps ignores it). Libraries from deps.edn are
   compiled once and cached.
 
+  clojure.java.io/resource finds, in a program of `run` or `test`, the files
+  on that classpath, as on the JVM. build --resources copies them into
+  resources/ beside the program, where it looks.
+
   --debug, with any command, makes a debug build: an uncaught exception and a
   crash in C say which Clojure functions were running and at what lines, and
   the program has debug symbols, which show the Clojure source, or with
   --keep-c the generated C."
   (:require [cclojure.compiler :as c]
+            [cclojure.deps :as deps]
             [clojure.java.io :as io]
             [clojure.string :as str])
   (:gen-class))
 
 (defn- usage []
   (println "usage: cclj compile <file.clj> [-o out.c] [source options]")
-  (println "       cclj build   <file.clj> [-o program] [--cc CC] [--keep-c] [source options]")
+  (println "       cclj build   <file.clj> [-o program] [--resources] [--cc CC] [--keep-c] [source options]")
   (println "       cclj run     <file.clj> [source options] [args...]")
   (println "       cclj test    [file|dir...] [-n NS]... [-o program] [--cc CC] [source options]")
   (println "       cclj lib     <file.clj>... [-o libname.a|.so|.dylib] [--prefix name] [--cc CC] [--keep-c] [source options]")
@@ -48,6 +53,7 @@
         "--cc" (recur (rest more) (assoc opts :cc (first more)))
         "--debug" (recur more (assoc opts :debug true))
         "--keep-c" (recur more (assoc opts :keep-c true))
+        "--resources" (recur more (assoc opts :resources true))
         "--prefix" (recur (rest more) (assoc opts :prefix (first more)))
         ("--src" "-I") (recur (rest more) (update opts :source-paths (fnil conj []) (first more)))
         "--deps" (recur (rest more) (assoc opts :deps-file (first more)))
@@ -107,6 +113,16 @@
 (defn- delete-tree [dir]
   (doseq [f (reverse (file-seq dir))] (io/delete-file f true)))
 
+(defn- run-program
+  "Runs the executable, the classpath's resources where it finds them after
+  those of a CCLJ_RESOURCE_PATH there is. Returns its exit status."
+  [exe args copts]
+  (let [pb (doto (ProcessBuilder. ^java.util.List (into [(.getAbsolutePath (io/file exe))] args)) (.inheritIO))
+        env (.environment pb)
+        dirs (concat (remove empty? [(get env "CCLJ_RESOURCE_PATH")]) (map str (deps/resource-dirs (c/dep-roots copts))))]
+    (when (seq dirs) (.put env "CCLJ_RESOURCE_PATH" (str/join ":" dirs)))
+    (.waitFor (.start pb))))
+
 (defn- run-tests
   "Builds the test program, as `out` if given, and runs it. Returns its exit status."
   [paths {:keys [only out]} copts build-opts]
@@ -119,12 +135,12 @@
       (spit file (test-program nss))
       (let [program (c/compile-program (str file) (update copts :source-paths #(into (vec %) roots)))]
         (c/build-c (c/write-program program (str (io/file dir "c" "user_tests.c"))) exe (build-opts program)))
-      (.waitFor (.start (doto (ProcessBuilder. ^java.util.List [(.getAbsolutePath (io/file exe))]) (.inheritIO))))
+      (run-program exe [] copts)
       (finally (delete-tree dir)))))
 
 (defn -main [& argv]
   (let [[cmd & args] argv
-        {:keys [positional out cc keep-c prefix debug] :as opts} (parse-opts args)
+        {:keys [positional out cc keep-c prefix debug resources] :as opts} (parse-opts args)
         file (first positional)
         ;; the C, if it stays, is what a debugger shows
         debug (when debug (if (or keep-c (= cmd "compile")) :c :clj))
@@ -148,15 +164,15 @@
                                exe (build-opts program))
                     (finally
                       (doseq [f (reverse (file-seq (.toFile dir)))] (io/delete-file f true))))))
+              (when resources
+                (deps/copy-resources! (c/dep-roots copts) (io/file (.getParentFile (.getAbsoluteFile (io/file exe))) "resources")))
               0)
             "run"
             (let [dir (java.nio.file.Files/createTempDirectory "cclj" (make-array java.nio.file.attribute.FileAttribute 0))
                   exe (str dir "/" (base-name file))]
               (let [{:keys [c-paths] :as program} (compile-to file (str exe ".c") copts)]
                 (c/build-c c-paths exe (build-opts program)))
-              (let [pb (doto (ProcessBuilder. ^java.util.List (into [exe] (rest positional)))
-                         (.inheritIO))]
-                (.waitFor (.start pb))))
+              (run-program exe (rest positional) copts))
             "test"
             (run-tests positional opts copts build-opts)
             "lib"

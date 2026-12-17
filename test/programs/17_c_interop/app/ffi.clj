@@ -11,6 +11,8 @@
 (c/defn ^double sqrt [^double x])
 (c/defn ^double pow [^double x ^double y])
 (c/defn ^double hypot [^double x ^double y])
+;; as a value in the namespace that declares it
+(def longest (if (< 1 2) hypot pow))
 (c/defn ^int c-abs "abs" [^int n])
 (c/defn ^size_t strlen [^String s])
 (c/defn ^long atol [^String s])

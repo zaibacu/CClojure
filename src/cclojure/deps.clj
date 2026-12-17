@@ -171,3 +171,41 @@
     dir (let [f (io/file dir rel)] (when (.isFile f) f))
     jar (when (with-open [z (ZipFile. ^java.io.File jar)] (.getEntry z rel))
           (io/file (extract-jar jar) rel))))
+
+;; ------------------------------------------------------------- resources
+
+(defn- resource?
+  "Whether the file at `path` of a source root is for the program to read,
+  not for a compiler or a JVM."
+  [path]
+  (not (or (re-find #"\.(clj|cljc|cljs|cljr|java|class|c|h|cc|cpp|hpp|a|so|dylib|jnilib|dll)$" path)
+           (re-find #"^(META-INF|cclojure)/" path)
+           (re-find #"(^|/)\." path)
+           (= path "module-info.class"))))
+
+(defn- root-files
+  "The paths of the resources in a source root, relative to it."
+  [{:keys [^java.io.File dir jar]}]
+  (filter resource?
+          (if dir
+            (let [base (.toPath dir)]
+              (for [^java.io.File f (file-seq dir) :when (.isFile f)] (str (.relativize base (.toPath f)))))
+            (with-open [z (ZipFile. ^java.io.File jar)]
+              (mapv #(.getName ^java.util.zip.ZipEntry %)
+                    (remove #(.isDirectory ^java.util.zip.ZipEntry %) (enumeration-seq (.entries z))))))))
+
+(defn resource-dirs
+  "The directories among the source roots that have resources, jars extracted."
+  [roots]
+  (vec (for [{:keys [dir jar] :as r} roots :when (seq (root-files r))] (or dir (extract-jar jar)))))
+
+(defn copy-resources!
+  "Copies the resources of the source roots into directory `to`; of those of
+  one name, the first root's."
+  [roots to]
+  (doseq [{:keys [dir jar] :as r} (reverse roots)
+          path (root-files r)
+          :let [from (io/file (or dir (extract-jar jar)) path)
+                f (io/file to path)]]
+    (io/make-parents f)
+    (io/copy from f)))

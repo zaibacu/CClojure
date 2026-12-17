@@ -738,10 +738,10 @@
 (def methods
   "Java instance methods, mapped to the clojure function that implements them
   (the target object becomes the first argument)."
-  {'.toUpperCase 'clojure.string/upper-case
+  {'.toUpperCase 'upper-case-in*
    '.getMostSignificantBits 'uuid-msb*
    '.getLeastSignificantBits 'uuid-lsb*
-   '.toLowerCase 'clojure.string/lower-case
+   '.toLowerCase 'lower-case-in*
    '.equalsIgnoreCase 'equals-ignore-case*
    '.trim 'clojure.string/trim
    '.length 'method-length*

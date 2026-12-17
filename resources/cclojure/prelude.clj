@@ -2146,6 +2146,21 @@
 (defn- key-pair-private [k] (:private (host-payload* k)))
 (java-class* java.security.KeyPair {:new new-key-pair :methods {getPublic key-pair-public getPrivate key-pair-private}})
 
+;; String.toLowerCase and toUpperCase: the same letters in every language but
+;; the three that have rules of their own for i
+(defn- check-case-locale [locale]
+  (when (nil? locale) (throw (NullPointerException.)))
+  (let [tag (str locale)]
+    (when (and (contains? #{"tr" "az" "lt"} (subs tag 0 (min 2 (count tag))))
+               (or (= 2 (count tag)) (contains? #{"-" "_"} (subs tag 2 3))))
+      (throw (UnsupportedOperationException. (str "Letter case by the rules of the locale " tag))))))
+(defn lower-case-in*
+  ([s] (clojure.string/lower-case s))
+  ([s locale] (check-case-locale locale) (clojure.string/lower-case s)))
+(defn upper-case-in*
+  ([s] (clojure.string/upper-case s))
+  ([s locale] (check-case-locale locale) (clojure.string/upper-case s)))
+
 (defn- kpg-instance [alg]
   (when (nil? alg) (throw (NullPointerException. "null algorithm name")))
   (when-not (= "RSA" (.toUpperCase alg))
