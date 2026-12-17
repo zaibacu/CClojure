@@ -314,6 +314,14 @@
    'val {:arities {1 "rt_val"}}
    'peek {:arities {1 "rt_peek"}}
    'pop {:arities {1 "rt_pop"}}
+   'transient {:arities {1 "rt_transient"}}
+   'transient?* {:arities {1 "rt_transient_p"}}
+   'persistent! {:arities {1 "rt_persistent"}}
+   'conj! {:arities {0 "rt_transient(rt_vec_from_array(0, NULL))" 1 "rt_conj_b1" 2 "rt_conj_b"}}
+   'assoc! {:arities {3 "rt_assoc_b"} :varargs "rt_assoc_b_n"}
+   'dissoc! {:arities {2 "rt_dissoc_b"} :varargs "rt_dissoc_b_n" :fold "rt_dissoc_b"}
+   'disj! {:arities {1 "%1" 2 "rt_disj_b"} :varargs "rt_disj_b_n" :fold "rt_disj_b"}
+   'pop! {:arities {1 "rt_pop_b"}}
    'subvec {:arities {2 "rt_subvec2" 3 "rt_subvec3"}}
    'empty {:arities {1 "rt_empty"}}
    'rseq {:arities {1 "rt_rseq"}}
@@ -537,6 +545,10 @@
    'crypto-random-bytes* {:arities {1 "rt_crypto_random_bytes"}}
    'crypto-random-long* {:arities {0 "rt_crypto_random_long()"}}
    'crypto-generate-key* {:arities {2 "rt_crypto_generate_key"}}
+   'crypto-blowfish-key* {:arities {1 "rt_crypto_blowfish_key"}}
+   'crypto-blowfish* {:arities {3 "rt_crypto_blowfish"}}
+   'crypto-modpow* {:arities {3 "rt_crypto_modpow"}}
+   'crypto-prime* {:arities {1 "rt_crypto_prime"}}
    'Pattern/quote {:arities {1 "rt_re_quote"}}
    'Matcher/quoteReplacement {:arities {1 "rt_re_quote_replacement"}}
    'pattern?* {:arities {1 "rt_pattern_p"}}
@@ -642,7 +654,7 @@
    'write-str* {:arities {2 "rt_io_write_str"}}
    'file* {:arities {1 "rt_file_new"}}
    'write* {:arities {2 "rt_io_write_any" 4 "rt_io_write_any4"}}
-   'read* {:arities {1 "rt_io_read_any" 4 "rt_io_read"}}
+   'read* {:arities {1 "rt_io_read_any" 2 "rt_io_read2" 4 "rt_io_read"}}
    'read-all-bytes* {:arities {1 "rt_io_read_all"}}
    'string-bytes* {:arities {1 "rt_str_get_bytes(%1, NIL)" 2 "rt_str_get_bytes"}}
    'bytes->string* {:arities {1 "rt_bytes_to_str(%1, NIL)" 2 "rt_bytes_to_str"}}
@@ -730,6 +742,7 @@
    '.getMostSignificantBits 'uuid-msb*
    '.getLeastSignificantBits 'uuid-lsb*
    '.toLowerCase 'clojure.string/lower-case
+   '.equalsIgnoreCase 'equals-ignore-case*
    '.trim 'clojure.string/trim
    '.length 'method-length*
    '.exists 'file-exists?*
@@ -801,6 +814,8 @@
    '.threadId 'thread-id*
    '.isDaemon 'thread-daemon?*
    '.availableProcessors 'available-processors*
+   '.addShutdownHook 'runtime-add-hook*
+   '.removeShutdownHook 'runtime-remove-hook*
    '.reset 'method-reset*
    '.append 'sb-append*
    '.close 'close*

@@ -403,6 +403,7 @@ static const struct { const char *cls, *parent; } exc_classes[] = {
   {"java.util.zip.DataFormatException", "Exception"},
   {"java.nio.BufferUnderflowException", "RuntimeException"},
   {"java.nio.BufferOverflowException", "RuntimeException"},
+  {"java.lang.IllegalAccessError", "Error"},
   {"java.nio.ReadOnlyBufferException", "UnsupportedOperationException"},
   {"java.nio.file.FileSystemException", "IOException"},
   {"java.nio.file.FileAlreadyExistsException", "FileSystemException"},
@@ -463,6 +464,8 @@ static const struct { const char *cls, *parent; } exc_classes[] = {
   {"java.security.InvalidAlgorithmParameterException", "GeneralSecurityException"},
   {"java.security.InvalidParameterException", "IllegalArgumentException"},
   {"javax.crypto.AEADBadTagException", "BadPaddingException"},
+  {"javax.crypto.IllegalBlockSizeException", "GeneralSecurityException"},
+  {"javax.crypto.NoSuchPaddingException", "GeneralSecurityException"},
   {"java.sql.SQLException", "Exception"},
   {"java.sql.SQLNonTransientException", "SQLException"},
   {"java.sql.SQLIntegrityConstraintViolationException", "SQLNonTransientException"},
@@ -764,7 +767,7 @@ const char *rt_type_name(V v) {
     "clojure.lang.Reduced", "[Ljava.lang.Object;", "cclojure.c.Pointer",
     "clojure.core$future_call$reify", "clojure.lang.Agent", "clojure.lang.Ref",
     "java.lang.StringBuilder", "clojure.lang.PersistentQueue", "[?", "java.io.Stream", "java.io.File", "java.util.regex.Matcher", "?", "java.util.UUID", "clojure.lang.Var",
-    "java.lang.Class", "?", "clojure.lang.PersistentArrayMap", "clojure.lang.BigInt", "java.math.BigDecimal"};
+    "java.lang.Class", "?", "clojure.lang.PersistentArrayMap", "clojure.lang.BigInt", "java.math.BigDecimal", "?"};
   int t = rt_type(v);
   if (t == T_CONS && ((Cons *)v)->count < 0) return "clojure.lang.Cons";
   if (t == T_BIG && v->aux == BIG_JAVA) return "java.math.BigInteger";
@@ -774,6 +777,13 @@ const char *rt_type_name(V v) {
   if (t == T_PARR) return rt_parr_sig(v);
   if (t == T_STREAM) return ((Stream *)v)->cls;
   if (t == T_HOBJ) return rt_cstr(((HObj *)v)->cls);
+  if (t == T_TRANSIENT) {
+    Transient *x = (Transient *)v;
+    return x->kind != TR_COLL ? "clojure.lang.PersistentVector$TransientVector"
+         : rt_type(x->coll) == T_SET ? "clojure.lang.PersistentHashSet$TransientHashSet"
+         : rt_type(x->coll) == T_AMAP ? "clojure.lang.PersistentArrayMap$TransientArrayMap"
+                                      : "clojure.lang.PersistentHashMap$TransientHashMap";
+  }
   return names[t];
 }
 
@@ -808,6 +818,12 @@ V rt_call_other(V f, int argc, V *argv) {
     if (argc == 1) return rt_get2(f, argv[0]);
     if (argc == 2) return rt_get3(f, argv[0], argv[1]);
     break;
+  case T_TRANSIENT:
+    if (((Transient *)f)->kind != TR_VECTOR) {
+      if (argc == 1) return rt_get2(f, argv[0]);
+      if (argc == 2) return rt_get3(f, argv[0], argv[1]);
+      break;
+    }                                             /* fall through */
   case T_VECTOR:
     if (argc == 1) return rt_nth2(f, argv[0]);
     break;
@@ -1472,7 +1488,7 @@ V rt_associative_p(V v) {
 }
 V rt_counted_p(V v) {
   int t = rt_type(v);
-  return BOOL(t == T_VECTOR || is_map(v) || rt_is_record(v) || t == T_SET || t == T_EMPTY || t == T_QUEUE ||
+  return BOOL(t == T_VECTOR || is_map(v) || rt_is_record(v) || t == T_SET || t == T_EMPTY || t == T_QUEUE || t == T_TRANSIENT ||
               (t == T_CONS && ((Cons *)v)->count > 0) || (rt_iflags(v) & IF_COUNTED));
 }
 V rt_sorted_p(V v) { return BOOL(rt_iflags(v) & IF_SORTED); }

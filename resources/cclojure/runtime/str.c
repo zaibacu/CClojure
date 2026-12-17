@@ -411,7 +411,7 @@ static bool prints_as_object(V v) {
     return !rt_is_record(v) &&
            !(rt_iflags(v) & (IF_MAP | IF_JMAP | IF_SET | IF_JSET | IF_VECTOR | IF_SEQ | IF_LIST));
   case T_FN: case T_ATOM: case T_VOLATILE: case T_REF: case T_AGENT: case T_DELAY: case T_FUTURE: case T_ARRAY:
-  case T_PARR: case T_STREAM: case T_FILE: case T_MATCHER: case T_POINTER: case T_SBUF: case T_QUEUE: return true;
+  case T_PARR: case T_STREAM: case T_FILE: case T_MATCHER: case T_POINTER: case T_SBUF: case T_QUEUE: case T_TRANSIENT: return true;
   case T_HOBJ: return rt_hobj_opt(((HObj *)v)->cls, rt_keyword(NULL, "print")) == NIL;
   }
   return false;
@@ -580,6 +580,13 @@ void rt_print_plain(Buf *b, V v, bool r) {
     return;
   }
   case T_SET: print_seq(b, v, r, "#{", "}"); return;
+  case T_TRANSIENT: {
+    char q[200];
+    const char *n = rt_type_name(v), *qt = r ? "\"" : "";
+    snprintf(q, sizeof q, "#object[%s 0x%x %s%s@%x%s]", n, rt_ident32(v), qt, n, rt_ident32(v), qt);
+    buf_puts(b, q);
+    return;
+  }
   case T_QUEUE:
     /* Clojure has no print method for queues: the JVM's object form */
   {

@@ -50,6 +50,7 @@ enum {
   T_PROTOCOL,
   T_BIG,       /* clojure.lang.BigInt, java.math.BigInteger (num.c) */
   T_DEC,       /* java.math.BigDecimal */
+  T_TRANSIENT, /* a transient vector, map or set (coll.c) */
   T_NTYPES
 };
 
@@ -105,6 +106,12 @@ enum { LAZY_NEW = 0, LAZY_DONE = 1, LAZY_BUSY = 2 };
 typedef struct { Obj h; int64_t cap; int64_t fill; V items[]; } VBuf;
 typedef struct { Obj h; int64_t count; VBuf *buf; } Vector;
 typedef struct { Obj h; V vec; int64_t i; } VSeq;
+/* A transient. A vector's items are buf's first `count`, and the buffer is
+   no one else's once `owned`; a map or set is `coll`, the persistent one as
+   it is by now; an array map has room for `count`. TR_DONE after
+   persistent!. */
+enum { TR_VECTOR, TR_COLL, TR_DONE };
+typedef struct { Obj h; V coll; VBuf *buf; int64_t count; int64_t kind; bool owned; } Transient;
 typedef struct { Obj h; int64_t count; V kvs[]; } AMap;
 typedef struct { Obj h; int64_t count; V root; bool has_nil; V nil_val; } HMap;
 typedef struct { Obj h; uint32_t bitmap; uint32_t n; V slots[]; } HNode;  /* 2 slots per entry */
@@ -145,6 +152,10 @@ V rt_crypto_aes_gcm(V encrypt, V key, V iv, V tag_bits, V data);
 V rt_crypto_random_bytes(V n);
 V rt_crypto_random_long(void);
 V rt_crypto_generate_key(V alg, V bits);
+V rt_crypto_blowfish_key(V key);
+V rt_crypto_blowfish(V encrypt, V schedule, V data);
+V rt_crypto_modpow(V base, V exp, V mod);
+V rt_crypto_prime(V bits);
 V rt_hobj_new(V cls, V payload);
 /* thread.c: java.lang.Thread */
 V rt_thread_new2(V fn, V name);
@@ -804,6 +815,18 @@ V rt_val(V e);
 V rt_peek(V c);
 V rt_pop(V c);
 V rt_subvec2(V v, V s);
+V rt_transient(V c);
+V rt_transient_p(V x);
+V rt_persistent(V t);
+V rt_conj_b(V t, V x);
+V rt_conj_b1(V t);
+V rt_assoc_b(V t, V k, V v);
+V rt_assoc_b_n(int n, V *a);
+V rt_dissoc_b(V t, V k);
+V rt_dissoc_b_n(int n, V *a);
+V rt_disj_b(V t, V k);
+V rt_disj_b_n(int n, V *a);
+V rt_pop_b(V t);
 V rt_subvec3(V v, V s, V e);
 V rt_empty(V c);
 V rt_rseq(V c);
@@ -885,6 +908,7 @@ V rt_io_kind(V x);
 V rt_io_fd(V x);
 V rt_io_read_byte(V s);
 V rt_io_read(V s, V arr, V off, V len);
+V rt_io_read2(V in, V arr);
 V rt_io_write_byte(V s, V b);
 V rt_io_write(V s, V arr, V off, V len);
 V rt_io_available(V s);

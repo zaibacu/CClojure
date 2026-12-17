@@ -1,0 +1,29 @@
+98 3 5 8
+:three 4 5 nil :none :none a c 1 nil 3 nil
+true false true false false [:a a]
+[0 1 2 :three 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97]
+{:a "a", :d "d", :c "c"}
+{0 0, 7 49, 6 36, 5 25, 4 16}
+#{0 7 1 6 3 2 9 8}
+[IllegalAccessError Transient used after persistent! call] [IllegalAccessError Transient used after persistent! call] [IllegalAccessError Transient used after persistent! call] [IllegalAccessError Transient used after persistent! call] [IllegalAccessError Transient used after persistent! call] [IllegalAccessError Transient used after persistent! call]
+[0 1 2 3 4 5 6 7 8 9] [:zero 1 2 3 4 5 6 7 8 :y] [0 1 2 3 4 5 6 7 8 9 :after]
+[1 2 3 :a] [1 2 3 :b] [1 2 3]
+[1 2 3 4] [1 2 3 :new]
+{:a 1, :b 2} {:a 10, :b 2, :c 3}
+[1 2] [1 2 3] [1 2 4]
+false 8 9 clojure.lang.PersistentArrayMap$TransientArrayMap clojure.lang.PersistentHashMap$TransientHashMap 9 {:a 0, 0 0, 1 1, 2 2, 3 3, 4 4, 5 5, 6 6}
+{10 10, 2 2, 3 3, 4 4, 5 5, 6 6, 7 7, 8 8, 9 9, :x 1}
+[0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39]
+true
+{:a 1, :b 2, :c 3, :d 4}
+{:d 4, :b 2, :c 3} {}
+[] [1] #{} []
+nil {:x 1}
+clojure.lang.PersistentVector$TransientVector clojure.lang.PersistentArrayMap$TransientArrayMap clojure.lang.PersistentHashMap$TransientHashMap clojure.lang.PersistentHashSet$TransientHashSet
+(true true false false) true
+true false false true false
+ClassCastException ClassCastException ClassCastException
+[IllegalStateException Can't pop empty vector] IndexOutOfBoundsException [IllegalArgumentException Key must be integer]
+IllegalArgumentException IndexOutOfBoundsException NullPointerException ClassCastException ClassCastException ClassCastException ClassCastException
+[IllegalArgumentException Cannot open <nil> as a Reader.]
+[0 1 2 3 4]

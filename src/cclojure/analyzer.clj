@@ -1052,7 +1052,8 @@
      "BufferedOutputStream" (fn ([out] (list (cc 'buffered-stream*) out)) ([out _] (list (cc 'buffered-stream*) out)))
      "PushbackReader" (fn ([r] (list (cc 'pushback-reader*) r)) ([r _] (list (cc 'pushback-reader*) r)))
      "File" (fn ([p] (list 'clojure.java.io/file p)) ([parent child] (list (cc 'file-of*) parent child)))
-     "String" (fn ([b] (list (cc 'bytes->string*) b)) ([b cs] (list (cc 'bytes->string*) b cs)))}))
+     "String" (fn ([b] (list (cc 'bytes->string*) b)) ([b cs] (list (cc 'bytes->string*) b cs))
+                ([a off len] (list (cc 'string-of-part*) a off len)) ([b off len cs] (list (cc 'string-of-part*) b off len cs)))}))
 
 (defn- analyze-new [[_ cls & raw-args :as form] env]
   (if-let [ctor (and (contains? #{"java.io" "java.lang" "java.math" "clojure.lang" nil} (some->> (str cls) (re-find #"^(.*)\.[^.]+$") second))

@@ -724,16 +724,9 @@
 
 (defn printf [fmt & args] (print (apply format fmt args)))
 
-;; ------------------------------------------------- metadata / transients
+;; ------------------------------------------------------------- metadata
 
 (defn vary-meta [x f & args] (with-meta x (apply f (meta x) args)))
-(defn transient [coll] coll)
-(defn persistent! [coll] coll)
-(defn conj! ([coll] coll) ([coll x] (conj coll x)))
-(defn assoc! [coll k v & kvs] (apply assoc coll k v kvs))
-(defn dissoc! [coll & ks] (apply dissoc coll ks))
-(defn disj! [coll & ks] (apply disj coll ks))
-(defn pop! [coll] (pop coll))
 
 ;; ---------------------------------------------------------- multimethods
 
@@ -904,7 +897,7 @@
 (defn- io-opt [opts k] (get (apply hash-map opts) k))
 
 (defn- cannot-open [x what]
-  (throw (IllegalArgumentException. (str "Cannot open <" (pr-str x) "> as an " what "."))))
+  (throw (IllegalArgumentException. (str "Cannot open <" (pr-str x) "> as " (if (#{"InputStream" "OutputStream"} what) "an " "a ") what "."))))
 
 (defn clojure.java.io/input-stream [x & opts]
   (let [k (stream-kind* x)]
@@ -933,7 +926,7 @@
 
 ;; in UTF-8 unless :encoding says otherwise
 (defn slurp
-  ([f] (slurp* f))
+  ([f] (if (or (nil? f) (number? f) (keyword? f)) (cannot-open f "Reader") (slurp* f)))
   ([f & opts]
    (if (io-opt opts :encoding)
      (with-open [r (apply clojure.java.io/reader f opts)] (slurp* r))
@@ -2028,7 +2021,8 @@
 ;; ------------------------------------------ java.security, javax.crypto
 ;;
 ;; The JDK's classes over crypto.c's functions: MessageDigest, Mac,
-;; SecretKeySpec, SecretKeyFactory with PBEKeySpec (PBKDF2), SecureRandom.
+;; SecretKeySpec, SecretKeyFactory with PBEKeySpec (PBKDF2), SecureRandom,
+;; KeyPairGenerator (RSA), Cipher (Blowfish, RSA).
 
 (defn- bytes-concat [chunks]
   (let [out (byte-array (reduce + 0 (map alength chunks)))]
@@ -2103,6 +2097,193 @@
 (java-class* java.security.SecureRandom
   {:new new-secure-random
    :methods {nextBytes sr-bytes nextLong sr-long nextInt sr-int nextDouble sr-double nextBoolean sr-boolean}})
+
+;; RSA: KeyPairGenerator, the keys, and Cipher's RSA/ECB/NoPadding. A key is
+;; a host object whose payload has its numbers: :n :e, and :d :p :q :dp :dq
+;; :qinv of a private one.
+(defn- unsigned-bytes
+  "The non-negative BigInteger x in `len` bytes."
+  [x len]
+  (let [raw (.toByteArray x) n (alength raw) out (byte-array len) k (min n len)]
+    (System/arraycopy raw (- n k) out (- len k) k)
+    out))
+(defn- rsa-power [x e n]
+  (let [size (quot (+ 7 (.bitLength n)) 8)]
+    (BigInteger. 1 (crypto-modpow* (unsigned-bytes x size) (.toByteArray e) (unsigned-bytes n size)))))
+(defn- rsa-private
+  "x^d mod n by the two primes, x blinded by a random number, so that the
+  time tells nothing of either."
+  [{:keys [n e p q dp dq qinv]} x]
+  (let [r (.add (.mod (BigInteger. 1 (crypto-random-bytes* (quot (.bitLength n) 8))) (.subtract n (biginteger 2))) (biginteger 1))
+        blind (.mod (.multiply x (rsa-power r e n)) n)
+        m1 (rsa-power (.mod blind p) dp p)
+        m2 (rsa-power (.mod blind q) dq q)
+        h (.mod (.multiply qinv (.subtract m1 m2)) p)]
+    (.mod (.multiply (.add m2 (.multiply h q)) (.modInverse r n)) n)))
+
+(defn- rsa-key-spec [bits e] (host-object* "java.security.spec.RSAKeyGenParameterSpec" {:bits bits :e e}))
+(def ^:private rsa-f0 (biginteger 3))
+(def ^:private rsa-f4 (biginteger 65537))
+(defn- rsa-spec-size [s] (:bits (host-payload* s)))
+(defn- rsa-public-exponent [k] (:e (host-payload* k)))
+(java-class* java.security.spec.RSAKeyGenParameterSpec
+  {:new rsa-key-spec :static {F0 rsa-f0 F4 rsa-f4}
+   :methods {getKeysize rsa-spec-size getPublicExponent rsa-public-exponent}})
+
+(defn- rsa-modulus [k] (:n (host-payload* k)))
+(defn- rsa-private-exponent [k] (:d (host-payload* k)))
+(defn- rsa-prime-p [k] (:p (host-payload* k)))
+(defn- rsa-prime-q [k] (:q (host-payload* k)))
+(java-class* java.security.interfaces.RSAPublicKey
+  {:methods {getModulus rsa-modulus getPublicExponent rsa-public-exponent getAlgorithm key-algorithm}})
+(java-class* java.security.interfaces.RSAPrivateCrtKey
+  {:methods {getModulus rsa-modulus getPublicExponent rsa-public-exponent getPrivateExponent rsa-private-exponent
+             getPrimeP rsa-prime-p getPrimeQ rsa-prime-q getAlgorithm key-algorithm}})
+(java-class* java.security.interfaces.RSAPrivateKey {})
+
+(defn- new-key-pair [public private] (host-object* "java.security.KeyPair" {:public public :private private}))
+(defn- key-pair-public [k] (:public (host-payload* k)))
+(defn- key-pair-private [k] (:private (host-payload* k)))
+(java-class* java.security.KeyPair {:new new-key-pair :methods {getPublic key-pair-public getPrivate key-pair-private}})
+
+(defn- kpg-instance [alg]
+  (when (nil? alg) (throw (NullPointerException. "null algorithm name")))
+  (when-not (= "RSA" (.toUpperCase alg))
+    (throw (make-exception* "java.security.NoSuchAlgorithmException" (str alg " KeyPairGenerator not available") nil)))
+  (host-object* "java.security.KeyPairGenerator" {:alg alg :spec (volatile! {:bits 3072 :e rsa-f4})}))
+(defn- kpg-check [{:keys [bits e]} kind]
+  (cond (< bits 512) (throw (make-exception* kind "RSA keys must be at least 512 bits long" nil))
+        (> bits 16384) (throw (make-exception* kind "RSA keys must be no longer than 16384 bits" nil))
+        (or (< (compare e rsa-f0) 0) (not (.testBit e 0)))
+        (throw (make-exception* kind "Public exponent must be an odd number, 3 or larger" nil))))
+(defn- kpg-initialize
+  ([g x] (kpg-initialize g x nil))
+  ([g x _random]
+   (let [size? (number? x) spec (if size? {:bits x :e rsa-f4} (host-payload* x))]
+     (kpg-check spec (if size? "java.security.InvalidParameterException" "java.security.InvalidAlgorithmParameterException"))
+     (vreset! (:spec (host-payload* g)) spec)
+     nil)))
+(defn- kpg-generate [g]
+  (let [{:keys [bits e]} @(:spec (host-payload* g))
+        one (biginteger 1)
+        half (quot (inc bits) 2)
+        coprime (fn [x] (= one (.gcd (.subtract x one) e)))]
+    (loop []
+      (let [p (BigInteger. 1 (crypto-prime* half)) q (BigInteger. 1 (crypto-prime* (- bits half)))
+            [p q] (if (neg? (compare p q)) [q p] [p q])]
+        (if (and (> (.bitLength (.subtract p q)) (- half 100)) (coprime p) (coprime q))
+          (let [n (.multiply p q) p1 (.subtract p one) q1 (.subtract q one)
+                d (.modInverse e (.multiply (.divide p1 (.gcd p1 q1)) q1))]
+            (new-key-pair
+              (host-object* "java.security.interfaces.RSAPublicKey" {:alg "RSA" :n n :e e})
+              (host-object* "java.security.interfaces.RSAPrivateCrtKey"
+                            {:alg "RSA" :n n :e e :d d :p p :q q :dp (.mod d p1) :dq (.mod d q1) :qinv (.modInverse q p)})))
+          (recur))))))
+(java-class* java.security.KeyPairGenerator
+  {:static {getInstance kpg-instance}
+   :methods {initialize kpg-initialize generateKeyPair kpg-generate genKeyPair kpg-generate getAlgorithm key-algorithm}})
+
+;; Cipher: Blowfish/ECB and RSA/ECB, whole messages (doFinal)
+(def ^:private cipher-kinds
+  {"BLOWFISH" [:blowfish true] "BLOWFISH/ECB/NOPADDING" [:blowfish false]
+   "BLOWFISH/ECB/PKCS5PADDING" [:blowfish true] "RSA/ECB/NOPADDING" [:rsa false]})
+(defn- cipher-instance [nm]
+  (if-let [[kind pad?] (get cipher-kinds (some-> nm .toUpperCase))]
+    (host-object* "javax.crypto.Cipher" {:alg nm :kind kind :pad? pad? :state (volatile! nil)})
+    (throw (make-exception* "java.security.NoSuchAlgorithmException"
+                            (if nm (str "Cannot find any provider supporting " nm) "null or empty transformation") nil))))
+(defn- cipher-init
+  ([c mode k] (cipher-init c mode k nil))
+  ([c mode k _random]
+   (let [{:keys [kind state]} (host-payload* c)
+         bad-key (fn [why] (throw (make-exception* "java.security.InvalidKeyException" why nil)))]
+     (when-not (<= 1 mode 2) (throw (UnsupportedOperationException. "only encryption and decryption are supported")))
+     (when (nil? k) (bad-key "No installed provider supports this key: (null)"))
+     (let [m (host-payload* k)]
+       (vreset! state
+                (if (= kind :rsa)
+                  (if (:n m) {:encrypt? (= mode 1) :key m} (bad-key "No installed provider supports this key"))
+                  (if (:key m)
+                    {:encrypt? (= mode 1) :key (crypto-blowfish-key* (:key m))}
+                    (bad-key "Wrong algorithm: Blowfish required")))))
+     nil)))
+(defn- rsa-run [m data]
+  (let [size (quot (+ 7 (.bitLength (:n m))) 8)]
+    (when (> (alength data) size)
+      (throw (make-exception* "javax.crypto.IllegalBlockSizeException" (str "Data must not be longer than " size " bytes") nil)))
+    (let [x (BigInteger. 1 data)]
+      (when (>= (compare x (:n m)) 0)
+        (throw (make-exception* "javax.crypto.BadPaddingException" "Message is larger than modulus" nil)))
+      (unsigned-bytes (if (:d m) (rsa-private m x) (rsa-power x (:e m) (:n m))) size))))
+(defn- blowfish-run [{:keys [encrypt? key]} pad? data]
+  (cond
+    (not pad?) (crypto-blowfish* encrypt? key data)
+    encrypt? (let [n (alength data) left (- 8 (rem n 8)) out (byte-array (+ n left) (unchecked-byte left))]
+               (System/arraycopy data 0 out 0 n)
+               (crypto-blowfish* true key out))
+    (zero? (alength data)) data
+    (not (zero? (rem (alength data) 8)))
+    (throw (make-exception* "javax.crypto.IllegalBlockSizeException"
+                            "Input length must be multiple of 8 when decrypting with padded cipher" nil))
+    :else (let [out (crypto-blowfish* false key data) n (alength out) left (long (aget out (dec n)))]
+            (when-not (and (<= 1 left 8) (every? (fn [i] (= left (aget out i))) (range (- n left) n)))
+              (throw (make-exception* "javax.crypto.BadPaddingException"
+                                      "Given final block not properly padded. Such issues can arise if a bad key is used during decryption." nil)))
+            (java.util.Arrays/copyOf out (- n left)))))
+(defn- cipher-final
+  ([c] (cipher-final c (byte-array 0)))
+  ([c data]
+   (let [{:keys [kind pad? state]} (host-payload* c) s @state]
+     (when-not s (throw (IllegalStateException. "Cipher not initialized")))
+     (if (= kind :rsa) (rsa-run (:key s) data) (blowfish-run s pad? data))))
+  ([c data off len]
+   (when (or (neg? off) (neg? len) (> (+ off len) (alength data)))
+     (throw (IllegalArgumentException. "Bad arguments")))
+   (cipher-final c (java.util.Arrays/copyOfRange data off (+ off len)))))
+(defn- cipher-block-size [c] (if (= :rsa (:kind (host-payload* c))) 0 8))
+(def ^:private cipher-encrypt 1)
+(def ^:private cipher-decrypt 2)
+(java-class* javax.crypto.Cipher
+  {:static {getInstance cipher-instance ENCRYPT_MODE cipher-encrypt DECRYPT_MODE cipher-decrypt}
+   :methods {init cipher-init doFinal cipher-final getAlgorithm key-algorithm getBlockSize cipher-block-size}})
+
+(defn string-of-part*
+  "new String(bytes or chars, offset, count)"
+  ([a off len] (string-of-part* a off len nil))
+  ([a off len cs]
+   (when (or (neg? off) (neg? len) (> (+ off len) (alength a)))
+     (throw (make-exception* "java.lang.StringIndexOutOfBoundsException"
+                             (str "offset " off ", count " len ", length " (alength a)) nil)))
+   (if (bytes? a)
+     (let [part (java.util.Arrays/copyOfRange a off (+ off len))]
+       (if cs (bytes->string* part cs) (bytes->string* part)))
+     (apply str (map (fn [i] (aget a i)) (range off (+ off len)))))))
+
+(defn equals-ignore-case* [a b]
+  (when (nil? a) (throw (NullPointerException. "Cannot invoke \"String.equalsIgnoreCase(String)\" because the target is null")))
+  (or (= a b)
+      (and (string? b)
+           (= (count a) (count b))
+           (every? true? (map (fn [x y]
+                                (or (= x y)
+                                    (let [x (Character/toUpperCase x) y (Character/toUpperCase y)]
+                                      (or (= x y) (= (Character/toLowerCase x) (Character/toLowerCase y))))))
+                              a b)))))
+
+;; Runtime.addShutdownHook takes a thread not yet started
+(def ^:private runtime-hooks (atom {}))
+(defn runtime-add-hook* [_runtime thread]
+  (when (nil? thread) (throw (NullPointerException.)))
+  (locking runtime-hooks
+    (when (contains? @runtime-hooks thread) (throw (IllegalArgumentException. "Hook previously registered")))
+    (let [hook (add-shutdown-hook* (fn [] (.start thread) (.join thread)))]
+      (swap! runtime-hooks assoc thread hook)
+      nil)))
+(defn runtime-remove-hook* [_runtime thread]
+  (locking runtime-hooks
+    (if-let [hook (get @runtime-hooks thread)]
+      (do (swap! runtime-hooks dissoc thread) (remove-shutdown-hook* hook))
+      false)))
 
 (defn num-divide-and-remainder* [a b] (object-array [(num-divide* a b) (num-remainder* a b)]))
 

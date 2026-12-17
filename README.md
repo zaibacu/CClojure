@@ -701,7 +701,11 @@ on the JVM. The differences:
   `File`), `System/getProperty` for what has a meaning here (others are nil), `FileInputStream`,
   `ByteArrayOutputStream`, `StringWriter`, buffered and pushback streams;
   `slurp`/`spit` take a stream or a file; `with-open` closes; `*out*`,
-  `*err*` and `*in*` can be rebound. Shutdown hooks run at exit.
+  `*err*` and `*in*` can be rebound. Shutdown hooks
+  (`.addShutdownHook (Runtime/getRuntime)`) run at exit.
+- Transients change in place: a dropped result of `conj!` counts, as on the
+  JVM, and using one after `persistent!` throws. A vector's operations are
+  O(1); a map's or set's cost what the persistent ones do.
 - `java.util.UUID`: `#uuid` literals, `uuid?`, `random-uuid`,
   `parse-uuid`, `(UUID. msb lsb)`, `UUID/randomUUID`, `UUID/fromString`,
   `UUID/nameUUIDFromBytes` and the bits' getters, printing, hashing and
@@ -709,7 +713,9 @@ on the JVM. The differences:
 - `java.security`/`javax.crypto` as functions on byte arrays (`crypto.c`):
   `crypto-digest*`, `crypto-hmac*`, `crypto-equal?*`, `crypto-aes-gcm*`,
   `crypto-pbkdf2*`, `crypto-generate-key*`, `crypto-random-bytes*`,
-  `crypto-random-long*`, with the JDK's algorithm names and exceptions.
+  `crypto-random-long*`, `crypto-blowfish*` (with `crypto-blowfish-key*`),
+  `crypto-modpow*`, `crypto-prime*`, with the JDK's algorithm names and
+  exceptions.
 - Host objects, for libraries that model a JVM class in Clojure:
   `(host-object* "java.time.Instant" payload)` is `=` to another of its
   class with an `=` payload, hashes and `compare`s by the payload, and
@@ -725,8 +731,9 @@ on the JVM. The differences:
   `Properties`, `ThreadLocal`, `RandomAccessFile`, of `Files` `copy`,
   `move`, `write`, `exists`, `readAllBytes` and `createTempDirectory`;
   `MessageDigest`, `Mac`, `SecretKeySpec`, `SecretKeyFactory` (PBKDF2) with
-  `PBEKeySpec`, and `SecureRandom` over the functions below. There are no
-  virtual threads: `Thread/startVirtualThread` starts a daemon thread. A
+  `PBEKeySpec`, `SecureRandom`, `KeyPairGenerator` (RSA) and `Cipher`
+  (`Blowfish/ECB` and `RSA/ECB/NoPadding`, whole messages by `doFinal`; no
+  other) over the functions above. There are no virtual threads: `Thread/startVirtualThread` starts a daemon thread. A
   library adds its own at the top level of a namespace:
 
   ```clojure

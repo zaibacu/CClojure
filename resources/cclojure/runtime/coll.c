@@ -659,6 +659,8 @@ V rt_next(V c) {
 }
 V rt_second(V c) { return rt_first(rt_next(c)); }
 
+static V tr_view(V x);
+
 int64_t rt_count_c(V c) {
   switch (rt_type(c)) {
   case T_NIL: case T_EMPTY: return 0;
@@ -684,6 +686,7 @@ int64_t rt_count_c(V c) {
   case T_ARRAY: return ((Array *)c)->n;
   case T_SBUF: return ((SBuf *)c)->ncp;
   case T_QUEUE: return ((Queue *)c)->count;
+  case T_TRANSIENT: return ((Transient *)c)->kind == TR_VECTOR ? ((Transient *)c)->count : rt_count_c(tr_view(c));
   case T_PARR: return ((PArr *)c)->n;
   case T_CONS: if (((Cons *)c)->count > 0) return ((Cons *)c)->count; break;
   case T_LAZY: case T_FN: break;
@@ -698,6 +701,14 @@ int64_t rt_count_c(V c) {
   return n;
 }
 V rt_count(V c) { return FIX(rt_count_c(c)); }
+
+/* A live transient as a collection to read: over the same items, so valid
+   until the transient changes. */
+static V tr_view(V x) {
+  Transient *t = (Transient *)x;
+  if (t->kind == TR_DONE) rt_error("java.lang.IllegalAccessError", "Transient used after persistent! call");
+  return t->kind == TR_VECTOR ? vec_make(t->buf, t->count) : t->coll;
+}
 
 static V nth_impl(V c, V iv, V nf, bool has_nf) {
   int64_t i = rt_to_i64(iv);
@@ -727,6 +738,12 @@ static V nth_impl(V c, V iv, V nf, bool has_nf) {
     rt_error("java.lang.StringIndexOutOfBoundsException", "Index %lld out of bounds for length %lld",
              (long long)i, (long long)rt_count_c(c));
   }
+  case T_TRANSIENT: {
+    Transient *t = (Transient *)c;
+    if (t->kind == TR_VECTOR && i >= 0 && i < t->count) return t->buf->items[i];
+    if (t->kind != TR_VECTOR) { tr_view(c); bad_type("nth", c); }
+    break;
+  }
   case T_AMAP: case T_HMAP: case T_SET: bad_type("nth", c);
   case T_INSTANCE:
     if (rt_imethod(c, IM_nth))
@@ -750,7 +767,7 @@ V rt_nth3(V c, V i, V nf) { return nth_impl(c, i, nf, true); }
 
 V rt_empty_p(V c) {
   switch (rt_type(c)) {
-  case T_VECTOR: case T_AMAP: case T_HMAP: case T_SET: case T_STRING: return BOOL(rt_count_c(c) == 0);
+  case T_VECTOR: case T_AMAP: case T_HMAP: case T_SET: case T_STRING: case T_TRANSIENT: return BOOL(rt_count_c(c) == 0);
   case T_INSTANCE:
     if (rt_is_record(c) || rt_imethod(c, IM_count)) return BOOL(rt_count_c(c) == 0);
     break;
@@ -881,6 +898,7 @@ V rt_get3(V m, V k, V nf) {
     Vector *v = (Vector *)m;
     return (i >= 0 && i < v->count) ? v->buf->items[i] : nf;
   }
+  case T_TRANSIENT: return rt_get3(tr_view(m), k, nf);
   case T_STRING: {
     if (rt_type(k = rt_num_norm(k)) != T_LONG) return nf;
     int64_t i = rt_to_i64(k);
@@ -973,6 +991,7 @@ V rt_contains_p(V m, V k) {
     if (rt_imethod(m, IM_containsKey)) return BOOL(TRUTHY(rt_icall(m, IM_containsKey, "clojure.lang.Associative", 1, k)));
     if (rt_imethod(m, IM_contains)) return BOOL(TRUTHY(rt_icall(m, IM_contains, "clojure.lang.IPersistentSet", 1, k)));
     break;
+  case T_TRANSIENT: return rt_contains_p(tr_view(m), k);
   case T_SET: return BOOL(map_has(((Set *)m)->map, k));
   case T_VECTOR: case T_STRING: case T_ARRAY: case T_PARR: {
     if (rt_type(k = rt_num_norm(k)) != T_LONG) return FALSE_V;
@@ -986,6 +1005,7 @@ V rt_contains_p(V m, V k) {
 V rt_find(V m, V k) {
   if (rt_is_record(m)) m = rt_record_map(m);
   else if (rt_type(m) == T_INSTANCE) return rt_icall(m, IM_entryAt, "clojure.lang.Associative", 1, k);
+  if (rt_type(m) == T_TRANSIENT) m = tr_view(m);
   int t = rt_type(m);
   if ((t == T_AMAP || t == T_HMAP) && map_has(m, k)) return rt_map_entry(k, map_get(m, k, NIL));
   if (t == T_VECTOR && TRUTHY(rt_contains_p(m, k))) return rt_map_entry(k, rt_nth2(m, k));
@@ -1053,6 +1073,160 @@ static V pop_plain(V c) {
 V rt_pop(V c) {
   return rt_type(c) == T_CONS ? pop_plain(c) : rt_keep_meta(c, pop_plain(c));
 }
+/* -------------------------------------------------------- transients
+ *
+ * They change in place and the operations return the same object (but see
+ * tr_map_put), so a program that drops the results, against the advice,
+ * gets what it gets on the JVM. */
+
+static void cannot_cast(V x, const char *cls) __attribute__((noreturn));
+static void cannot_cast(V x, const char *cls) {
+  if (x == NIL) rt_error("java.lang.NullPointerException", "Cannot invoke \"%s\" because it is null", cls);
+  rt_error("java.lang.ClassCastException", "class %s cannot be cast to class %s", rt_type_name(x), cls);
+}
+
+V rt_transient_p(V x) { return BOOL(rt_type(x) == T_TRANSIENT); }
+V rt_transient(V c) {
+  Transient *t;
+  switch (rt_type(c)) {
+  case T_VECTOR:
+    if (c->aux == RT_MAP_ENTRY) break;
+    t = NEW(Transient, T_TRANSIENT);
+    t->kind = TR_VECTOR; t->buf = ((Vector *)c)->buf; t->count = ((Vector *)c)->count;
+    return (V)t;
+  case T_AMAP: case T_HMAP: case T_SET:
+    t = NEW(Transient, T_TRANSIENT);
+    t->kind = TR_COLL; t->coll = rt_put_meta(c, NIL);
+    if (c->tag == T_AMAP) t->count = ((AMap *)c)->count > 8 ? ((AMap *)c)->count : 8;
+    return (V)t;
+  }
+  cannot_cast(c, "clojure.lang.IEditableCollection");
+}
+static Transient *tr_open(V x, const char *cls) {
+  if (rt_type(x) != T_TRANSIENT) cannot_cast(x, cls);
+  Transient *t = (Transient *)x;
+  if (t->kind == TR_DONE) rt_error("java.lang.IllegalAccessError", "Transient used after persistent! call");
+  return t;
+}
+V rt_persistent(V x) {
+  Transient *t = tr_open(x, "clojure.lang.ITransientCollection");
+  V r = tr_view(x);
+  t->kind = TR_DONE; t->coll = NIL; t->buf = NULL;
+  return r;
+}
+
+/* the buffer made the transient's own, with room for `cap` items */
+static void tr_own(Transient *t, int64_t cap) {
+  if (t->owned && cap <= t->buf->cap) return;
+  VBuf *b = vbuf_new(cap);
+  memcpy(b->items, t->buf->items, sizeof(V) * (size_t)t->count);
+  b->fill = t->count;
+  t->buf = b; t->owned = true;
+}
+static void tr_push(Transient *t, V x) {
+  int64_t n = t->count;
+  if (!t->owned || n == t->buf->cap) tr_own(t, n < 8 ? 16 : n * 2);
+  t->buf->items[n] = x;
+  t->buf->fill = t->count = n + 1;
+}
+
+/* An entry put into a transient map. An array map that is full goes on as
+   another transient, a hash map, and stays as it is itself: the one case
+   where the result matters, on the JVM and here. */
+static V tr_map_put(V x, V k, V v) {
+  Transient *t = (Transient *)x;
+  if (t->coll->tag != T_AMAP) { t->coll = map_assoc(t->coll, k, v); return x; }
+  AMap *a = (AMap *)t->coll;
+  int64_t i = amap_index(a, k);
+  if (i < 0 && a->count >= t->count) {
+    Transient *h = NEW(Transient, T_TRANSIENT);
+    V m = empty_hmap();
+    for (int64_t j = 0; j < a->count; j++) m = map_assoc(m, a->kvs[2 * j], a->kvs[2 * j + 1]);
+    h->kind = TR_COLL; h->coll = map_assoc(m, k, v);
+    return (V)h;
+  }
+  AMap *n = amap_new(a->count + (i < 0));
+  memcpy(n->kvs, a->kvs, sizeof(V) * 2 * (size_t)a->count);
+  if (i < 0) { i = a->count; n->kvs[2 * i] = k; }
+  n->kvs[2 * i + 1] = v;
+  t->coll = (V)n;
+  return x;
+}
+
+V rt_conj_b1(V t) { return t; }
+V rt_conj_b(V x, V v) {
+  Transient *t = tr_open(x, "clojure.lang.ITransientCollection");
+  if (t->kind == TR_VECTOR) tr_push(t, v);
+  else if (rt_type(t->coll) == T_SET) t->coll = conj_plain(t->coll, v);
+  else if (rt_type(v) == T_VECTOR) {
+    Vector *e = (Vector *)v;
+    if (e->count != 2) rt_error("java.lang.IllegalArgumentException", "Vector arg to map conj must be a pair");
+    return tr_map_put(x, e->buf->items[0], e->buf->items[1]);
+  } else
+    for (V s = rt_seq(v); s; s = rt_next(s)) { V e = rt_first(s); x = tr_map_put(x, rt_key(e), rt_val(e)); }
+  return x;
+}
+V rt_assoc_b(V x, V k, V v) {
+  Transient *t = tr_open(x, "clojure.lang.ITransientAssociative");
+  if (t->kind == TR_VECTOR) {
+    if (rt_type(k = rt_num_norm(k)) != T_LONG) rt_error("java.lang.IllegalArgumentException", "Key must be integer");
+    int64_t i = rt_to_i64(k);
+    if (i == t->count) tr_push(t, v);
+    else {
+      if (i < 0 || i > t->count) rt_error("java.lang.IndexOutOfBoundsException", "Index %lld out of bounds for length %lld", (long long)i, (long long)t->count);
+      tr_own(t, t->count);
+      t->buf->items[i] = v;
+    }
+  } else if (rt_type(t->coll) == T_SET) cannot_cast(x, "clojure.lang.ITransientAssociative");
+  else return tr_map_put(x, k, v);
+  return x;
+}
+V rt_assoc_b_n(int n, V *a) {
+  if (n < 3) rt_error("clojure.lang.ArityException", "Wrong number of args (%d) passed to: clojure.core/assoc!", n);
+  V t = a[0];
+  /* as the JVM's: a last key without a value has nil */
+  for (int i = 1; i < n; i += 2) t = rt_assoc_b(t, a[i], i + 1 < n ? a[i + 1] : NIL);
+  return t;
+}
+V rt_dissoc_b(V x, V k) {
+  Transient *t = tr_open(x, "clojure.lang.ITransientMap");
+  if (t->kind == TR_VECTOR || rt_type(t->coll) == T_SET) cannot_cast(x, "clojure.lang.ITransientMap");
+  if (t->coll->tag == T_AMAP) {                  /* the last entry takes its place, as the JVM's */
+    AMap *a = (AMap *)t->coll;
+    int64_t i = amap_index(a, k), last = a->count - 1;
+    if (i < 0) return x;
+    AMap *n = amap_new(last);
+    memcpy(n->kvs, a->kvs, sizeof(V) * 2 * (size_t)last);
+    if (i < last) { n->kvs[2 * i] = a->kvs[2 * last]; n->kvs[2 * i + 1] = a->kvs[2 * last + 1]; }
+    t->coll = (V)n;
+  } else t->coll = map_dissoc(t->coll, k);
+  return x;
+}
+V rt_dissoc_b_n(int n, V *a) {
+  V t = a[0];
+  for (int i = 1; i < n; i++) rt_dissoc_b(t, a[i]);
+  return t;
+}
+V rt_disj_b(V x, V k) {
+  Transient *t = tr_open(x, "clojure.lang.ITransientSet");
+  if (t->kind == TR_VECTOR || rt_type(t->coll) != T_SET) cannot_cast(x, "clojure.lang.ITransientSet");
+  t->coll = disj_plain(t->coll, k);
+  return x;
+}
+V rt_disj_b_n(int n, V *a) {
+  V t = a[0];
+  for (int i = 1; i < n; i++) rt_disj_b(t, a[i]);
+  return t;
+}
+V rt_pop_b(V x) {
+  Transient *t = tr_open(x, "clojure.lang.ITransientVector");
+  if (t->kind != TR_VECTOR) cannot_cast(x, "clojure.lang.ITransientVector");
+  if (!t->count) rt_error("java.lang.IllegalStateException", "Can't pop empty vector");
+  t->count--;
+  if (t->owned) { t->buf->items[t->count] = NIL; t->buf->fill = t->count; }
+  return x;
+}
+
 V rt_subvec3(V v, V s, V e) {
   if (rt_type(v) != T_VECTOR) bad_type("subvec", v);
   int64_t a = rt_to_i64(s), b = rt_to_i64(e), n = ((Vector *)v)->count;

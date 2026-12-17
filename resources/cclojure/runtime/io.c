@@ -547,6 +547,8 @@ static void reader_open(Stream *s) {
   if (s->closed) io_error("Stream closed");
 }
 
+V rt_io_read2(V x, V arr) { return rt_io_read(x, arr, FIX(0), rt_alength(arr)); }
+
 V rt_io_read_char(V x) {
   Stream *s = as_stream(x, S_READER, "Reader");
   reader_open(s);

@@ -227,6 +227,7 @@
    "BigInt" 'bigint?* "BigInteger" 'biginteger?* "BigDecimal" 'decimal?
    "IFn" 'ifn? "Fn" 'fn? "Atom" 'atom? "Ratio" 'ratio?
    "IPersistentCollection" 'coll?
+   "ITransientCollection" 'transient?*
    "StringBuilder" 'string-builder?* "UUID" 'uuid? "Date" 'date?*})
 
 (defn expand-instance? [[_ cls x]]
@@ -699,7 +700,7 @@
                   (let [[n init & more] bindings]
                     (list (cc 'let) [n init]
                           (list 'try (with-open (list* 'with-open (vec more) body))
-                                (list 'finally (list (cc 'close*) n)))))))
+                                (list 'finally (list '.close n)))))))
    'eprintln (fn [[_ & args]] (list* (cc 'eprintln*) args))
    '*command-line-args* nil})
 
