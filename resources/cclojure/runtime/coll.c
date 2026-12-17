@@ -295,7 +295,7 @@ static int64_t amap_index(AMap *m, V k) {
 
 static HNode *hnode_new(uint32_t n) {
   HNode *nd = rt_alloc(sizeof(HNode) + sizeof(V) * 2 * n);
-  nd->h.tag = T_HNODE; nd->n = n;
+  nd->h.tag = T_HNODE; nd->n = n; nd->edit = NIL;
   return nd;
 }
 static HColl *hcoll_new(uint32_t h, uint32_t n) {
@@ -490,6 +490,56 @@ static V hmap_assoc(V mv, V k, V v) {
   return (V)n;
 }
 
+/* ------------------------------------- transient maps: edits in place */
+
+/* An entry put into node, changing in place the nodes edit owns: those it
+   made. Any other node on the path is copied once, and the copy is edit's. */
+static V node_assoc_t(V edit, V node, int shift, uint32_t h, V k, V v, int *added) {
+  if (node->tag == T_HCOLL) return node_assoc(node, shift, h, k, v, added);
+  HNode *nd = (HNode *)node;
+  uint32_t bit = 1u << ((h >> shift) & 31);
+  uint32_t idx = (uint32_t)__builtin_popcount(nd->bitmap & (bit - 1));
+  if (!(nd->bitmap & bit)) {
+    HNode *nn = hnode_new(nd->n + 1);
+    nn->edit = edit;
+    nn->bitmap = nd->bitmap | bit;
+    memcpy(nn->slots, nd->slots, sizeof(V) * 2 * idx);
+    nn->slots[2 * idx] = k; nn->slots[2 * idx + 1] = v;
+    memcpy(nn->slots + 2 * idx + 2, nd->slots + 2 * idx, sizeof(V) * 2 * (nd->n - idx));
+    *added = 1;
+    return (V)nn;
+  }
+  V ek = nd->slots[2 * idx], ev = nd->slots[2 * idx + 1];
+  if (ek != HSUB && keq(ek, k) && ev == v) return node;
+  if (nd->edit != edit) {
+    HNode *nn = hnode_new(nd->n);
+    nn->edit = edit;
+    nn->bitmap = nd->bitmap;
+    memcpy(nn->slots, nd->slots, sizeof(V) * 2 * nd->n);
+    nd = nn;
+  }
+  if (ek == HSUB) nd->slots[2 * idx + 1] = node_assoc_t(edit, ev, shift + 5, h, k, v, added);
+  else if (keq(ek, k)) nd->slots[2 * idx + 1] = v;
+  else {
+    *added = 1;
+    nd->slots[2 * idx] = HSUB;
+    nd->slots[2 * idx + 1] = make_pair_node(shift + 5, ek, ev, rt_hash32(ek), k, v, h);
+  }
+  return (V)nd;
+}
+/* An entry put into m, a hash map no one else sees yet */
+static void hmap_put_t(V edit, HMap *m, V k, V v) {
+  if (k == NIL) {
+    if (!m->has_nil) m->count++;
+    m->has_nil = true; m->nil_val = v;
+    return;
+  }
+  int added = 0;
+  if (!m->root) { HNode *r = hnode_new(0); r->edit = edit; m->root = (V)r; }
+  m->root = node_assoc_t(edit, m->root, 0, rt_hash32(k), k, v, &added);
+  m->count += added;
+}
+
 static V map_get(V m, V k, V nf) {
   if (m->tag == T_AMAP) {
     int64_t i = amap_index((AMap *)m, k);
@@ -657,8 +707,12 @@ V rt_hash_set_n(int n, V *a) {
 }
 V rt_set(V c) {
   if (rt_type(c) == T_SET) return rt_put_meta(c, NIL);
-  V s = set_make(empty_hmap());
-  for (V q = rt_seq(c); q; q = rt_next(q)) s = set_conj(s, rt_first(q));
+  HMap *m = (HMap *)empty_hmap();
+  V s = set_make((V)m);                           /* its nodes are s's to change, until returned */
+  for (V q = rt_seq(c); q; q = rt_next(q)) {
+    V x = rt_first(q);
+    if (!map_has((V)m, x)) hmap_put_t(s, m, x, x);
+  }
   return s;
 }
 
@@ -1207,6 +1261,14 @@ static void cannot_cast(V x, const char *cls) {
 }
 
 V rt_transient_p(V x) { return BOOL(rt_type(x) == T_TRANSIENT); }
+/* clojure.lang.IEditableCollection: what transient takes */
+V rt_editable_p(V c) {
+  switch (rt_type(c)) {
+  case T_VECTOR: return BOOL(c->aux != RT_MAP_ENTRY);
+  case T_AMAP: case T_HMAP: case T_SET: return TRUE_V;
+  }
+  return FALSE_V;
+}
 V rt_transient(V c) {
   Transient *t;
   switch (rt_type(c)) {
@@ -1256,14 +1318,18 @@ static void tr_push(Transient *t, V x) {
    where the result matters, on the JVM and here. */
 static V tr_map_put(V x, V k, V v) {
   Transient *t = (Transient *)x;
-  if (t->coll->tag != T_AMAP) { t->coll = map_assoc(t->coll, k, v); return x; }
+  if (t->coll->tag != T_AMAP) {
+    if (!t->owned) { t->coll = (V)hmap_copy((HMap *)t->coll); t->owned = true; }
+    hmap_put_t(x, (HMap *)t->coll, k, v);
+    return x;
+  }
   AMap *a = (AMap *)t->coll;
   int64_t i = amap_index(a, k);
   if (i < 0 && a->count >= t->count) {
     Transient *h = NEW(Transient, T_TRANSIENT);
     V m = empty_hmap();
     for (int64_t j = 0; j < a->count; j++) m = map_assoc(m, a->kvs[2 * j], a->kvs[2 * j + 1]);
-    h->kind = TR_COLL; h->coll = map_assoc(m, k, v);
+    h->kind = TR_COLL; h->coll = map_assoc(m, k, v); h->owned = true;
     return (V)h;
   }
   AMap *n = amap_new(a->count + (i < 0));
@@ -1278,7 +1344,14 @@ V rt_conj_b1(V t) { return t; }
 V rt_conj_b(V x, V v) {
   Transient *t = tr_open(x, "clojure.lang.ITransientCollection");
   if (t->kind == TR_VECTOR) tr_push(t, v);
-  else if (rt_type(t->coll) == T_SET) t->coll = conj_plain(t->coll, v);
+  else if (rt_type(t->coll) == T_SET) {
+    V m = ((Set *)t->coll)->map;
+    if (m->tag != T_HMAP) t->coll = conj_plain(t->coll, v);
+    else if (!map_has(m, v)) {
+      if (!t->owned) { t->coll = set_make((V)hmap_copy((HMap *)m)); t->owned = true; }
+      hmap_put_t(x, (HMap *)((Set *)t->coll)->map, v, v);
+    }
+  }
   else if (rt_type(v) == T_VECTOR) {
     Vector *e = (Vector *)v;
     if (e->count != 2) rt_error("java.lang.IllegalArgumentException", "Vector arg to map conj must be a pair");

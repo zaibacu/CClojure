@@ -316,6 +316,7 @@
    'pop {:arities {1 "rt_pop"}}
    'transient {:arities {1 "rt_transient"}}
    'transient?* {:arities {1 "rt_transient_p"}}
+   'editable?* {:arities {1 "rt_editable_p"}}
    'persistent! {:arities {1 "rt_persistent"}}
    'conj! {:arities {0 "rt_transient(rt_vec_from_array(0, NULL))" 1 "rt_conj_b1" 2 "rt_conj_b"}}
    'assoc! {:arities {3 "rt_assoc_b"} :varargs "rt_assoc_b_n"}

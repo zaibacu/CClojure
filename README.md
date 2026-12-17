@@ -1052,18 +1052,26 @@ warm-up within the same run:
 | `(reduce + (map sq (filter odd? (range 3e6))))` | 64 ms | 46 ms |
 | `(count (filter even? (range 1e6)))` | 12 ms | 19 ms |
 | `(doseq [x (range 1e6)] ...)` | 12 ms | 12 ms |
-| `(frequencies (map #(mod % 1000) (range 1e6)))` | 160 ms | 63 ms |
+| `(count (for [x (range 1e6) :when (odd? x)] (* x 2)))` | 16 ms | 8 ms |
+| `(reduce + (for [x (range 1000) y (range 1000)] (+ x y)))` | 15 ms | 11 ms |
+| `(frequencies (map #(mod % 1000) (range 1e6)))` | 70 ms | 67 ms |
+| `(set (range 5e5))` | 123 ms | 86 ms |
 
 Thread support costs about 10% here: per-thread state is reached through
 thread-local storage, and functions check for a pending collection on
 entry. Startup takes a few milliseconds.
 
 Sequences are chunked as Clojure's are: `range`, a vector's seq, `map`,
-`filter`, `keep`, `doseq`, `reduce`, `count` and `nth` go 32 items at a
-time, and the chunk functions (`chunk-first`, `chunk-cons`, ...) are
+`filter`, `keep`, `concat`, `mapcat`, `for`, `doseq`, `reduce`, `count`
+and `nth` go 32 items at a time, and the chunk functions (`chunk-first`, `chunk-cons`, ...) are
 there for code of its own. As on the JVM, taking the first item of
-`(map f (range 100))` calls `f` on 32. `frequencies` and the like are slower for
-their hash map updates.
+`(map f (range 100))` calls `f` on 32.
+
+Transients change their hash maps and sets in place, as Clojure's do: a
+node remembers the transient that made it, which alone may change it, and
+any other node is copied once. `into`, `frequencies`, `group-by`, `mapv`,
+`filterv`, `zipmap`, `set`, `update-vals` and `update-keys` build with
+them.
 
 ## License
 

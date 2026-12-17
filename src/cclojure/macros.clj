@@ -170,28 +170,65 @@
                                         nil)))))))]
     (list 'do (emit (parse-seq-bindings bindings)) nil)))
 
-(defn expand-for [[_ bindings body]]
-  (letfn [(emit [groups]
-            (if (empty? groups)
-              (list (cc 'list) body)
-              (let [{:keys [bind coll mods]} (first groups)
-                    x (gensym "x__")
-                    [while-mods other-mods] [(filter (comp #{:while} first) mods)
-                                             (remove (comp #{:while} first) mods)]
-                    lets-before-while (take-while (comp #{:let} first) mods)
-                    inner (reduce (fn [acc [k v]]
-                                    (case k
-                                      :let (list (cc 'let) v acc)
-                                      :when (list 'if v acc ())))
-                                  (emit (rest groups)) (reverse other-mods))
-                    coll (if (seq while-mods)
-                           (list (cc 'take-while)
-                                 (list (cc 'fn) [x]
-                                       (list (cc 'let) (into [bind x] (mapcat second lets-before-while))
-                                             (cons (cc 'and) (map second while-mods))))
-                                 coll)
-                           coll)]
-                (list (cc 'mapcat) (list (cc 'fn) [bind] inner) coll))))]
+(defn expand-for [[_ bindings body]] 
+  ;; as Clojure's: the innermost binding fills a chunk of results from each
+  ;; chunk of its seq; an outer one concatenates the seqs of the inner.
+  ;; Items :when rejects, and empty chunks or seqs, are skipped in a loop.
+  (letfn [(wrap [mods acc skip stop]
+            (reduce (fn [acc [k v]]
+                      (case k
+                        :let (list (cc 'let) v acc)
+                        :when (list 'if v acc skip)
+                        :while (list 'if v acc stop)))
+                    acc (reverse mods)))
+          (emit [groups]
+            (let [{:keys [bind coll mods]} (first groups)
+                  more (rest groups)
+                  iter (gensym "iter__") s0 (gensym "s__") s (gensym "s__")
+                  seq-branch
+                  (if (seq more)
+                    (let [fs (gensym "fs__")]
+                      (list (cc 'let) [bind (list (cc 'first) s)]
+                            (wrap mods
+                                  (list (cc 'let) [fs (list (cc 'seq) (emit more))]
+                                        (list 'if fs
+                                              (list (cc 'concat) fs (list iter (list (cc 'rest) s)))
+                                              (list 'recur (list (cc 'next) s))))
+                                  (list 'recur (list (cc 'next) s))
+                                  nil)))
+                    (list (cc 'let) [bind (list (cc 'first) s)]
+                          (wrap mods
+                                (list (cc 'cons) body (list iter (list (cc 'rest) s)))
+                                (list 'recur (list (cc 'next) s))
+                                nil)))
+                  body-loop
+                  (if (seq more)
+                    seq-branch
+                    (let [c (gensym "c__") n (gensym "n__") b (gensym "b__") i (gensym "i__")]
+                      (list 'if (list (cc 'chunked-seq?) s)
+                            (list (cc 'let) [c (list (cc 'chunk-first) s)
+                                             n (list (cc 'count) c)
+                                             b (list (cc 'chunk-buffer) n)]
+                                  (list 'if (list (cc 'loop) [i 0]
+                                                  (list 'if (list (cc '<) i n)
+                                                        (list (cc 'let) [bind (list (cc 'chunk-nth*) c i)]
+                                                              (wrap mods
+                                                                    (list 'do (list (cc 'chunk-append) b body)
+                                                                          (list 'recur (list (cc 'inc) i)))
+                                                                    (list 'recur (list (cc 'inc) i))
+                                                                    false))
+                                                        true))
+                                        (list 'if (list (cc 'zero?) (list (cc 'count) b))
+                                              (list 'recur (list (cc 'chunk-next) s))
+                                              (list (cc 'chunk-cons) (list (cc 'chunk) b)
+                                                    (list iter (list (cc 'chunk-rest) s))))
+                                        (list (cc 'chunk-cons) (list (cc 'chunk) b) nil)))
+                            seq-branch)))]
+              (list (cc 'let) [iter (list (cc 'fn) iter [s0]
+                                          (list (cc 'lazy-seq)
+                                                (list (cc 'loop) [s (list (cc 'seq) s0)]
+                                                      (list 'if s body-loop nil))))]
+                    (list iter coll))))]
     (emit (parse-seq-bindings bindings))))
 
 (defn expand-dotimes [[_ [i n] & body]]

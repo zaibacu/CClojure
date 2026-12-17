@@ -119,6 +119,7 @@ V rt_chunk_append(V b, V x);
 V rt_chunk(V b);
 V rt_chunk_cons(V chunk, V rest);
 V rt_range_chunk(V start, V end, V step);
+V rt_editable_p(V c);
 /* item i of a chunk-first, i known to be in it (map, filter and keep) */
 static inline V rt_chunk_nth(V c, V i) {
   return ((Vector *)((VSeq *)c)->vec)->buf->items[((VSeq *)c)->i + FIXVAL(i)];
@@ -131,7 +132,10 @@ enum { TR_VECTOR, TR_COLL, TR_DONE };
 typedef struct { Obj h; V coll; VBuf *buf; int64_t count; int64_t kind; bool owned; } Transient;
 typedef struct { Obj h; int64_t count; V kvs[]; } AMap;
 typedef struct { Obj h; int64_t count; V root; bool has_nil; V nil_val; } HMap;
-typedef struct { Obj h; uint32_t bitmap; uint32_t n; V slots[]; } HNode;  /* 2 slots per entry */
+/* 2 slots per entry. edit: the transient (or builder) that made the node
+   and may change it in place; it keeps that one alive, so its address is
+   no one else's while the node is there. */
+typedef struct { Obj h; uint32_t bitmap; uint32_t n; V edit; V slots[]; } HNode;
 typedef struct { Obj h; uint32_t hash; uint32_t n; V kvs[]; } HColl;
 typedef struct { Obj h; V map; } Set;
 typedef V (*FnCode)(V self, int argc, V *argv);

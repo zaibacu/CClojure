@@ -50,15 +50,19 @@
    (lazy-seq
     (let [s (seq x)]
       (if s
-        (cons (first s) (concat (rest s) y))
+        (if (chunked-seq? s)
+          (chunk-cons (chunk-first s) (concat (chunk-rest s) y))
+          (cons (first s) (concat (rest s) y)))
         y))))
   ([x y & zs]
    (let [cat (fn cat [xys zs]
                (lazy-seq
-                (let [xys (seq xys)]
+                (loop [xys (seq xys) zs zs]
                   (if xys
-                    (cons (first xys) (cat (rest xys) zs))
-                    (when zs (cat (first zs) (next zs)))))))]
+                    (if (chunked-seq? xys)
+                      (chunk-cons (chunk-first xys) (cat (chunk-rest xys) zs))
+                      (cons (first xys) (cat (rest xys) zs)))
+                    (when zs (recur (seq (first zs)) (next zs)))))))]
      (cat (concat x y) zs))))
 
 (defn partial
@@ -99,8 +103,19 @@
 (defn into
   ([] [])
   ([to] to)
-  ([to from] (reduce conj to from))
-  ([to xform from] (transduce xform conj to from)))
+  ;; as Clojure's: a transient where the target can be one
+  ([to from]
+   (if (editable?* to)
+     (with-meta (persistent! (reduce conj! (transient to) from)) (meta to))
+     (reduce conj to from)))
+  ([to xform from]
+   (if (editable?* to)
+     (let [tm (meta to)
+           rf (fn
+                ([coll] (with-meta (persistent! coll) tm))
+                ([coll v] (conj! coll v)))]
+       (transduce xform rf (transient to) from))
+     (transduce xform conj to from))))
 
 (defn sequence
   ([coll] (or (seq coll) (list)))
@@ -174,7 +189,7 @@
      (map (fn [args] (apply f args)) (step (list* c1 c2 c3 colls))))))
 
 (defn mapv
-  ([f coll] (reduce (fn [v x] (conj v (f x))) [] coll))
+  ([f coll] (persistent! (reduce (fn [v x] (conj! v (f x))) (transient []) coll)))
   ([f c1 c2] (into [] (map f c1 c2)))
   ([f c1 c2 c3] (into [] (map f c1 c2 c3)))
   ([f c1 c2 c3 & colls] (into [] (apply map f c1 c2 c3 colls))))
@@ -206,7 +221,7 @@
               (recur (next s))))))))))
 
 (defn filterv [pred coll]
-  (reduce (fn [v x] (if (pred x) (conj v x) v)) [] coll))
+  (persistent! (reduce (fn [v x] (if (pred x) (conj! v x) v)) (transient []) coll)))
 
 (defn remove
   ([pred] (filter (complement pred)))
@@ -276,10 +291,14 @@
     (step 0 coll))))
 
 (defn- lazy-cat-seqs [colls]
+  ;; empty colls are skipped in a loop, not by nesting lazy seqs
   (lazy-seq
-   (let [s (seq colls)]
+   (loop [s (seq colls)]
      (when s
-       (concat (first s) (lazy-cat-seqs (rest s)))))))
+       (let [x (seq (first s))]
+         (if x
+           (concat x (lazy-cat-seqs (rest s)))
+           (recur (next s))))))))
 
 (defn mapcat
   ([f] (comp (map f) cat))
@@ -678,25 +697,26 @@
       (with-meta ret (meta m)))))
 
 (defn zipmap [ks vs]
-  (loop [m {} ks (seq ks) vs (seq vs)]
+  (loop [m (transient {}) ks (seq ks) vs (seq vs)]
     (if (and ks vs)
-      (recur (assoc m (first ks) (first vs)) (next ks) (next vs))
-      m)))
+      (recur (assoc! m (first ks) (first vs)) (next ks) (next vs))
+      (persistent! m))))
 
 (defn frequencies [coll]
-  (reduce (fn [counts x] (assoc counts x (inc (get counts x 0)))) {} coll))
+  (persistent! (reduce (fn [counts x] (assoc! counts x (inc (get counts x 0)))) (transient {}) coll)))
 
 (defn group-by [f coll]
-  (reduce (fn [ret x]
-            (let [k (f x)]
-              (assoc ret k (conj (get ret k []) x))))
-          {} coll))
+  (persistent!
+   (reduce (fn [ret x]
+             (let [k (f x)]
+               (assoc! ret k (conj (get ret k []) x))))
+           (transient {}) coll)))
 
 (defn update-vals [m f]
-  (with-meta (reduce-kv (fn [acc k v] (assoc acc k (f v))) {} m) (meta m)))
+  (with-meta (persistent! (reduce-kv (fn [acc k v] (assoc! acc k (f v))) (transient {}) m)) (meta m)))
 
 (defn update-keys [m f]
-  (with-meta (reduce-kv (fn [acc k v] (assoc acc (f k) v)) {} m) (meta m)))
+  (with-meta (persistent! (reduce-kv (fn [acc k v] (assoc! acc (f k) v)) (transient {}) m)) (meta m)))
 
 (defn sort-by
   ([keyfn coll] (sort-by keyfn compare coll))
