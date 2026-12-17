@@ -477,11 +477,40 @@ static void __attribute__((noinline)) scan_stack(void) {
 
 /* --------------------------------------------------------------- sweep */
 
+static int gc_profile = -1;
+static uint64_t dead_count[T_NTYPES + 1], dead_bytes[T_NTYPES + 1];
+static void profile_page(Page *p) {
+  for (int w = 0; w < BITWORDS; w++) {
+    uint64_t d = p->alloc_bits[w] & ~p->mark_bits[w];
+    while (d) {
+      int b = __builtin_ctzll(d); d &= d - 1;
+      Obj *o = (Obj *)(p->objs + (size_t)(w * 64 + b) * p->objsize);
+      int t = o->tag < T_NTYPES ? o->tag : T_NTYPES;
+      dead_count[t]++; dead_bytes[t] += p->objsize;
+    }
+  }
+}
+static void profile_report(void) {
+  static const char *names[] = {"(raw)","false","true","long","double","ratio","char","string","keyword","symbol","empty","cons","lazy","delay","vector","vbuf","vseq","rseq","amap","hmap","hnode","hcoll","set","fn","atom","volatile","exc","regex","reduced","array","pointer","future","agent","ref","sbuf","queue","parr","stream","file","matcher","hobj","uuid","var","type","instance","protocol","big","dec","transient","(raw)"};
+  uint64_t tc = 0, tb = 0;
+  for (int t = 0; t <= T_NTYPES; t++) { tc += dead_count[t]; tb += dead_bytes[t]; }
+  fprintf(stderr, "garbage by type (%llu objects, %lluK):\n", (unsigned long long)tc, (unsigned long long)(tb >> 10));
+  for (;;) {
+    int best = -1;
+    for (int t = 0; t <= T_NTYPES; t++) if (dead_count[t] && (best < 0 || dead_bytes[t] > dead_bytes[best])) best = t;
+    if (best < 0) break;
+    fprintf(stderr, "  %-10s %10llu objs %8lluK %5.1f%%\n", best < (int)(sizeof names / sizeof *names) ? names[best] : "?",
+            (unsigned long long)dead_count[best], (unsigned long long)(dead_bytes[best] >> 10), 100.0 * dead_bytes[best] / (tb ? tb : 1));
+    dead_count[best] = 0;
+  }
+}
 static void sweep(void) {
   heap_live = 0;
+  if (gc_profile < 0) { gc_profile = getenv("CCLJ_GC_PROFILE") != NULL; if (gc_profile) atexit(profile_report); }
   for (int c = 0; c < NCLASSES; c++) {
     for (Page *p = small_pages[c]; p; p = p->next) {
       size_t live = 0;
+      if (gc_profile) profile_page(p);
       for (int w = 0; w < BITWORDS; w++) {
         p->alloc_bits[w] = p->mark_bits[w];
         live += (size_t)__builtin_popcountll(p->mark_bits[w]);

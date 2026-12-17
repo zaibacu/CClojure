@@ -2350,3 +2350,97 @@
 (java-class* java.lang.ThreadLocal
   {:type ThreadLocal :new new-thread-local :static {withInitial thread-local-with}
    :methods {get tl-get set tl-set remove tl-remove}})
+
+;; ------------------------------------------------- owners (cclojure.c)
+;; unique and shared ownership of what the collector does not free: C
+;; memory, C handles, anything a deleter releases. A unique owner is closed
+;; at the end of its scope by with-open; a shared one runs its deleter when
+;; the last owner closes. An owner holding nil is empty: nothing to delete.
+
+(deftype UniquePtr [cell deleter]
+  clojure.lang.IDeref (deref [_] @cell)
+  java.lang.AutoCloseable
+  (close [_] (let [v (nth (reset-vals! cell nil) 0)] (when (some? v) (deleter v)) nil)))
+
+(defn- owner-deleter* [deleter]
+  (or deleter (fn [p] (cclojure.c/free p))))
+
+(defn cclojure.c/unique
+  "The only owner of x: closing it calls (deleter x), by default c/free."
+  ([x] (cclojure.c/unique x nil))
+  ([x deleter] (->UniquePtr (atom x) (owner-deleter* deleter))))
+
+(defn- unique-arg* [u fname]
+  (if (instance? UniquePtr u) u
+      (throw (IllegalArgumentException. (str "cclojure.c/" fname ": not a unique owner: " (pr-str u))))))
+
+(defn cclojure.c/disown!
+  "Gives up what u owns without deleting it, and returns it; u is empty."
+  [u] (nth (reset-vals! (.-cell (unique-arg* u "disown!")) nil) 0))
+
+(defn cclojure.c/reset!
+  "Deletes what u owns, and makes u own x (or nothing). Returns u."
+  ([u] (cclojure.c/reset! u nil))
+  ([u x] (let [u (unique-arg* u "reset!")
+               old (nth (reset-vals! (.-cell u) x) 0)]
+           (when (and (some? old) (not (identical? old x))) ((.-deleter u) old))
+           u)))
+
+(defn cclojure.c/move!
+  "A new unique owner of what u owns, with u's deleter; u is empty."
+  [u] (let [u (unique-arg* u "move!")] (->UniquePtr (atom (cclojure.c/disown! u)) (.-deleter u))))
+
+;; Shared owners of one value hold one state, {:v value :n owners}; each
+;; owner closes once. The weak one sees the state and owns nothing.
+(deftype SharedPtr [state deleter live]
+  clojure.lang.IDeref (deref [_] (when @live (:v @state)))
+  java.lang.AutoCloseable
+  (close [_]
+    (when (compare-and-set! live true false)
+      (let [[old new] (swap-vals! state (fn [s] (let [n (dec (:n s))] (if (zero? n) {:v nil :n 0} (assoc s :n n)))))]
+        (when (and (zero? (:n new)) (some? (:v old))) (deleter (:v old)))))
+    nil))
+
+(deftype WeakPtr [state deleter])
+
+(defn cclojure.c/shared
+  "The first of the shared owners of x: when the last one closes, (deleter
+  x) runs, by default c/free."
+  ([x] (cclojure.c/shared x nil))
+  ([x deleter] (->SharedPtr (atom {:v x :n 1}) (owner-deleter* deleter) (atom true))))
+
+(defn- share-state* [state]
+  (nth (swap-vals! state (fn [s] (if (pos? (:n s)) (update s :n inc) s))) 0))
+
+(defn cclojure.c/share
+  "Another owner of what the shared owner s owns."
+  [s]
+  (when-not (instance? SharedPtr s)
+    (throw (IllegalArgumentException. (str "cclojure.c/share: not a shared owner: " (pr-str s)))))
+  (when-not @(.-live s)
+    (throw (IllegalStateException. "cclojure.c/share: this owner is closed")))
+  (share-state* (.-state s))
+  (->SharedPtr (.-state s) (.-deleter s) (atom true)))
+
+(defn cclojure.c/weak
+  "A weak reference to what the shared owner s owns: it does not keep it."
+  [s]
+  (when-not (instance? SharedPtr s)
+    (throw (IllegalArgumentException. (str "cclojure.c/weak: not a shared owner: " (pr-str s)))))
+  (->WeakPtr (.-state s) (.-deleter s)))
+
+(defn cclojure.c/lock
+  "A new shared owner of what the weak reference w refers to, or nil once
+  the last owner has closed."
+  [w]
+  (when (pos? (:n (share-state* (.-state w))))
+    (->SharedPtr (.-state w) (.-deleter w) (atom true))))
+
+(defn cclojure.c/use-count
+  "How many shared owners there are of what s (a shared owner or weak
+  reference) refers to."
+  [s] (:n @(.-state s)))
+
+(defn cclojure.c/expired?
+  "Whether the last owner of what w refers to has closed."
+  [w] (zero? (cclojure.c/use-count w)))

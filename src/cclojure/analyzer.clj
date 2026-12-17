@@ -64,7 +64,7 @@
   "C name prefix of each library namespace (see lib-cname)."
   {"clojure.core" "core" "clojure.string" "str" "clojure.set" "set"
    "clojure.walk" "walk" "clojure.java.io" "io" "clojure.edn" "edn"
-   "clojure.java.shell" "shell"})
+   "clojure.java.shell" "shell" "cclojure.c" "c"})
 
 (def ^:private lib-char-names
   {\- "_" \? "_p" \! "_bang" \* "_star" \> "_gt" \< "_lt" \= "_eq" \+ "_plus"

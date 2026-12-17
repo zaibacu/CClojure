@@ -513,6 +513,10 @@ V rt_io_flush(V x) {
 
 /* .close: of a stream, and through it of what it wraps */
 V rt_io_close(V x) {
+  if (rt_type(x) == T_INSTANCE) {               /* a deftype / reify implementing AutoCloseable */
+    V f = rt_imethod(x, IM_close);
+    if (f) return rt_call(f, 1, (V[]){x});
+  }
   if (rt_type(x) != T_STREAM) rt_error("java.lang.IllegalArgumentException", "No matching method close found for %s",
                                        rt_cstr(rt_str_n(1, (V[]){rt_type_of(x)})));
   Stream *s = (Stream *)x;

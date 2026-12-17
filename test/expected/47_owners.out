@@ -1,0 +1,26 @@
+-- unique
+inside 1 []
+after scope [[:u 1]]
+closed twice nil [[:u 2]]
+reset empty 3 []
+reset 4 [[:u 3]]
+reset same 4 []
+moved nil 4 []
+disown 4 nil
+nothing to delete []
+reset to nothing nil []
+on throw boom [[:u 5]]
+not an owner cclojure.c/move!: not a unique owner: 7
+-- shared
+count 2 :res :res
+a closed 1 nil :res false []
+share closed cclojure.c/share: this owner is closed
+locked 2 :res
+last closed 0 true nil [[:s :res]]
+lock expired nil
+-- shared across threads
+deleted once [[:t :pool]]
+-- C memory
+peek 42
+shared peek 7
+freed nil

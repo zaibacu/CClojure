@@ -325,6 +325,36 @@ includes C headers, declares C functions and calls them:
   `long`, `float`, `double` and `pointer`. Also `(c/string p)`,
   `(c/string p len)`, `(c/offset p n)`, `(c/null? p)`, `(c/pointer? x)`,
   `(c/address p)` and `(c/errno)`.
+- **Owners**, after C++'s `unique_ptr`, `shared_ptr` and `weak_ptr`, for
+  what the collector does not free: C memory, C handles, anything a deleter
+  function releases. An owner runs its deleter once, and never on nil.
+  - `(c/unique x)` or `(c/unique x deleter)` owns x alone; the deleter is
+    `c/free` unless given. `@u` is x, or nil once the owner is empty.
+    Closing it (`.close`, or the end of `with-open`, also on an exception)
+    deletes x. `(c/move! u)` is a new owner of x, leaving u empty;
+    `(c/disown! u)` returns x undeleted, leaving u empty; `(c/reset! u y)`
+    deletes x and owns y, and `(c/reset! u)` owns nothing.
+  - `(c/shared x)` or `(c/shared x deleter)` is the first shared owner of x,
+    and `(c/share s)` another one. Each owner closes once (closing again
+    does nothing, and `@s` is then nil); when the last one closes, the
+    deleter runs. `(c/use-count s)` counts the owners. The count is updated
+    atomically, so owners can be closed on any thread.
+  - `(c/weak s)` refers to x without owning it. `(c/lock w)` is a new
+    shared owner, or nil once x is deleted, and `(c/expired? w)` says
+    which.
+
+  ```clojure
+  (with-open [buf (c/unique (c/malloc 4096))]
+    (read-into @buf 4096))                        ; freed here, even on a throw
+
+  (def db (c/shared (open-db "x.db") close-db))   ; closed after the last user
+  (future (with-open [d (c/share db)] (query @d)))
+  ```
+
+  As in C++, scope ends ownership only where code says so (`with-open`
+  here, a destructor there): an owner nobody closes keeps its value
+  undeleted, because the collector does not run deleters. Values on the
+  collector's heap need no owner, and freeing one by hand is not possible.
 - **Building**: `cclj build`/`run` compile the `c/source` files with the
   program and pass the flags on. `cclj compile` prints what else `cc` needs.
   `cclj lib` compiles them into the library. A static library cannot
@@ -464,6 +494,7 @@ Runtime environment variables:
 | `CCLJ_GC_THRESHOLD_MB` | allocation between collections, fixed (default: adaptive, from 32) |
 | `CCLJ_GC_MAX_BUDGET_MB` | the most the adaptive allocation between collections grows to (default 512) |
 | `CCLJ_GC_VERBOSE` | log every collection to stderr |
+| `CCLJ_GC_PROFILE` | at exit, print to stderr what the collections freed, by type: what the program allocates that dies young |
 | `CCLJ_NO_GC` | disable the collector |
 | `CCLJ_GC_STRESS` | collect every n allocations (for testing the collector) |
 
@@ -700,7 +731,8 @@ on the JVM. The differences:
   `File/createTempFile`, `Files/createTempDirectory` (a `Path` is the
   `File`), `System/getProperty` for what has a meaning here (others are nil), `FileInputStream`,
   `ByteArrayOutputStream`, `StringWriter`, buffered and pushback streams;
-  `slurp`/`spit` take a stream or a file; `with-open` closes; `*out*`,
+  `slurp`/`spit` take a stream or a file; `with-open` closes them, and a
+  `deftype` or `reify` with `AutoCloseable`'s `close`; `*out*`,
   `*err*` and `*in*` can be rebound. Shutdown hooks
   (`.addShutdownHook (Runtime/getRuntime)`) run at exit.
 - Transients change in place: a dropped result of `conj!` counts, as on the
