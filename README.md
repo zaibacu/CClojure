@@ -1055,7 +1055,8 @@ warm-up within the same run:
 | `(count (for [x (range 1e6) :when (odd? x)] (* x 2)))` | 16 ms | 8 ms |
 | `(reduce + (for [x (range 1000) y (range 1000)] (+ x y)))` | 15 ms | 11 ms |
 | `(frequencies (map #(mod % 1000) (range 1e6)))` | 70 ms | 67 ms |
-| `(set (range 5e5))` | 123 ms | 86 ms |
+| `(set (range 5e5))` | 75 ms | 86 ms |
+| `(zipmap (range 2e5) (range 2e5))` | 34 ms | 34 ms |
 
 Thread support costs about 10% here: per-thread state is reached through
 thread-local storage, and functions check for a pending collection on
@@ -1069,7 +1070,8 @@ there for code of its own. As on the JVM, taking the first item of
 
 Transients change their hash maps and sets in place, as Clojure's do: a
 node remembers the transient that made it, which alone may change it, and
-any other node is copied once. `into`, `frequencies`, `group-by`, `mapv`,
+any other node is copied once. Its nodes have room to grow, so a new key
+usually goes in without a copy. `into`, `frequencies`, `group-by`, `mapv`,
 `filterv`, `zipmap`, `set`, `update-vals` and `update-keys` build with
 them.
 

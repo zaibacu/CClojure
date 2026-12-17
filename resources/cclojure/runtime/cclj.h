@@ -120,6 +120,29 @@ V rt_chunk(V b);
 V rt_chunk_cons(V chunk, V rest);
 V rt_range_chunk(V start, V end, V step);
 V rt_editable_p(V c);
+V rt_seq(V c);
+V rt_first(V c);
+V rt_next(V c);
+/* A walk over a seq that steps through a chunk by index, without making a
+   seq for each item: for (RtCur c = rt_cur_of(coll); rt_cur_more(&c); rt_cur_step(&c)) */
+typedef struct { V s; V *items; int64_t i, end; } RtCur;
+static inline void rt_cur_load(RtCur *c) {
+  if (c->s && rt_type(c->s) == T_VSEQ) {
+    VSeq *v = (VSeq *)c->s;
+    c->items = ((Vector *)v->vec)->buf->items; c->i = v->i; c->end = v->end;
+  } else c->items = NULL;
+}
+static inline RtCur rt_cur_of(V coll) { RtCur c = {rt_seq(coll), NULL, 0, 0}; rt_cur_load(&c); return c; }
+static inline bool rt_cur_more(RtCur *c) { return c->s != NIL; }
+static inline V rt_cur_get(RtCur *c) { return c->items ? c->items[c->i] : rt_first(c->s); }
+static inline void rt_cur_step(RtCur *c) {
+  if (c->items) {
+    if (++c->i < c->end) return;
+    c->s = rt_seq(((VSeq *)c->s)->more);
+  } else c->s = rt_next(c->s);
+  rt_cur_load(c);
+}
+
 /* item i of a chunk-first, i known to be in it (map, filter and keep) */
 static inline V rt_chunk_nth(V c, V i) {
   return ((Vector *)((VSeq *)c)->vec)->buf->items[((VSeq *)c)->i + FIXVAL(i)];

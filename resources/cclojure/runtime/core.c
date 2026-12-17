@@ -870,11 +870,11 @@ V rt_apply_n(int argc, V *argv) {
   int64_t fixed = argc - 2;
   V tail = argv[argc - 1];
   int64_t n = fixed;
-  for (V s = rt_seq(tail); s; s = rt_next(s)) n++;
+  for (RtCur q = rt_cur_of(tail); rt_cur_more(&q); rt_cur_step(&q)) n++;
   V *args = rt_alloc(sizeof(V) * (size_t)(n ? n : 1));
   for (int64_t i = 0; i < fixed; i++) args[i] = argv[i + 1];
   int64_t i = fixed;
-  for (V s = rt_seq(tail); s; s = rt_next(s)) args[i++] = rt_first(s);
+  for (RtCur q = rt_cur_of(tail); rt_cur_more(&q); rt_cur_step(&q)) args[i++] = rt_cur_get(&q);
   return rt_call(f, (int)n, args);
 }
 

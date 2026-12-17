@@ -78,6 +78,7 @@ static V vseq_after(VSeq *s, bool next) {
 
 /* ------------------------------------------------------ chunked seqs */
 
+
 V rt_chunked_seq_p(V s) { return BOOL(rt_type(s) == T_VSEQ); }
 static int64_t chunk_end(VSeq *s) {
   int64_t b = (s->i / RT_CHUNK + 1) * RT_CHUNK;
@@ -295,7 +296,14 @@ static int64_t amap_index(AMap *m, V k) {
 
 static HNode *hnode_new(uint32_t n) {
   HNode *nd = rt_alloc(sizeof(HNode) + sizeof(V) * 2 * n);
-  nd->h.tag = T_HNODE; nd->n = n; nd->edit = NIL;
+  nd->h.tag = T_HNODE; nd->n = n; nd->edit = NIL; nd->h.aux = n;
+  return nd;
+}
+/* a transient's node, with room for cap entries (h.aux) so that it can
+   take more in place */
+static HNode *hnode_new_t(V edit, uint32_t n, uint32_t cap) {
+  HNode *nd = rt_alloc(sizeof(HNode) + sizeof(V) * 2 * cap);
+  nd->h.tag = T_HNODE; nd->n = n; nd->edit = edit; nd->h.aux = cap;
   return nd;
 }
 static HColl *hcoll_new(uint32_t h, uint32_t n) {
@@ -500,13 +508,20 @@ static V node_assoc_t(V edit, V node, int shift, uint32_t h, V k, V v, int *adde
   uint32_t bit = 1u << ((h >> shift) & 31);
   uint32_t idx = (uint32_t)__builtin_popcount(nd->bitmap & (bit - 1));
   if (!(nd->bitmap & bit)) {
-    HNode *nn = hnode_new(nd->n + 1);
-    nn->edit = edit;
+    *added = 1;
+    if (nd->edit == edit && nd->h.aux > nd->n) {     /* room in it: in place */
+      memmove(nd->slots + 2 * idx + 2, nd->slots + 2 * idx, sizeof(V) * 2 * (nd->n - idx));
+      nd->slots[2 * idx] = k; nd->slots[2 * idx + 1] = v;
+      nd->bitmap |= bit; nd->n++;
+      return node;
+    }
+    uint32_t cap = nd->n < 2 ? 4 : nd->n * 2;       /* as Clojure's: twice as many */
+    if (cap > 32) cap = 32;
+    HNode *nn = hnode_new_t(edit, nd->n + 1, cap);
     nn->bitmap = nd->bitmap | bit;
     memcpy(nn->slots, nd->slots, sizeof(V) * 2 * idx);
     nn->slots[2 * idx] = k; nn->slots[2 * idx + 1] = v;
     memcpy(nn->slots + 2 * idx + 2, nd->slots + 2 * idx, sizeof(V) * 2 * (nd->n - idx));
-    *added = 1;
     return (V)nn;
   }
   V ek = nd->slots[2 * idx], ev = nd->slots[2 * idx + 1];
@@ -535,7 +550,7 @@ static void hmap_put_t(V edit, HMap *m, V k, V v) {
     return;
   }
   int added = 0;
-  if (!m->root) { HNode *r = hnode_new(0); r->edit = edit; m->root = (V)r; }
+  if (!m->root) m->root = (V)hnode_new_t(edit, 0, 4);
   m->root = node_assoc_t(edit, m->root, 0, rt_hash32(k), k, v, &added);
   m->count += added;
 }
@@ -709,8 +724,8 @@ V rt_set(V c) {
   if (rt_type(c) == T_SET) return rt_put_meta(c, NIL);
   HMap *m = (HMap *)empty_hmap();
   V s = set_make((V)m);                           /* its nodes are s's to change, until returned */
-  for (V q = rt_seq(c); q; q = rt_next(q)) {
-    V x = rt_first(q);
+  for (RtCur q = rt_cur_of(c); rt_cur_more(&q); rt_cur_step(&q)) {
+    V x = rt_cur_get(&q);
     if (!map_has((V)m, x)) hmap_put_t(s, m, x, x);
   }
   return s;
@@ -1046,7 +1061,7 @@ V rt_vector_at(void *mem, int n, V *a) {
 V rt_vec(V c) {
   if (rt_type(c) == T_VECTOR) return rt_put_meta(c, NIL);
   V v = empty_vector();
-  for (V s = rt_seq(c); s; s = rt_next(s)) v = vec_conj(v, rt_first(s));
+  for (RtCur q = rt_cur_of(c); rt_cur_more(&q); rt_cur_step(&q)) v = vec_conj(v, rt_cur_get(&q));
   return v;
 }
 
@@ -1464,7 +1479,7 @@ V rt_into_array(V c) {
   a->h.tag = T_ARRAY; a->n = n;
   int64_t i = 0;
   if (rt_type(c) == T_VECTOR) memcpy(a->items, ((Vector *)c)->buf->items, sizeof(V) * (size_t)n);
-  else for (V s = rt_seq(c); s && i < n; s = rt_next(s)) a->items[i++] = rt_first(s);
+  else for (RtCur q = rt_cur_of(c); rt_cur_more(&q) && i < n; rt_cur_step(&q)) a->items[i++] = rt_cur_get(&q);
   return (V)a;
 }
 V rt_object_array(V nv) {

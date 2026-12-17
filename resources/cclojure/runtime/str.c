@@ -1274,10 +1274,10 @@ V rt_str_last_index_of(V sv, V pv) {
 V rt_str_join2(V sep, V coll) {
   Buf b = {0};
   bool first = true;
-  for (V s = rt_seq(coll); s; s = rt_next(s)) {
+  for (RtCur q = rt_cur_of(coll); rt_cur_more(&q); rt_cur_step(&q)) {
     if (!first && sep) to_string(&b, sep);
     first = false;
-    V x = rt_first(s);
+    V x = rt_cur_get(&q);
     if (x) to_string(&b, x);   /* (str x), as clojure.string/join has it */
   }
   return buf_to_str(&b);
