@@ -494,7 +494,8 @@ Runtime environment variables:
 | `CCLJ_GC_THRESHOLD_MB` | allocation between collections, fixed (default: adaptive, from 32) |
 | `CCLJ_GC_MAX_BUDGET_MB` | the most the adaptive allocation between collections grows to (default 512) |
 | `CCLJ_GC_VERBOSE` | log every collection to stderr |
-| `CCLJ_GC_PROFILE` | at exit, print to stderr what the collections freed, by type: what the program allocates that dies young |
+| `CCLJ_GC_PROFILE` | at exit, print to stderr what the collections freed, by type (what the program allocates that dies young), and what was live at the last one |
+| `CCLJ_GC_THREADS` | how many threads mark during a collection (default: one per core, up to 8; on macOS the performance cores) |
 | `CCLJ_NO_GC` | disable the collector |
 | `CCLJ_GC_STRESS` | collect every n allocations (for testing the collector) |
 
@@ -944,7 +945,12 @@ Key design points:
   (`core.c`).
 - **Garbage collection** is mark & sweep, conservative and non-moving. Small
   objects live in size-classed 64 KiB pages with mark and allocation bitmaps,
-  so a sweep just copies bitmaps. Roots are the program stack and the
+  so a sweep just copies bitmaps. Marking runs on several threads (by
+  default one per core, up to 8; on macOS the performance cores), which
+  share work through a pool, and it prefetches each object before scanning
+  it. Objects that hold no pointers (strings, primitive arrays, boxed
+  numbers, big integers) are marked but never scanned. A page lookup is a
+  two-level table indexed by address. Roots are the program stack and the
   program's global and constant tables, and every thread's stack and
   registers (see [Threads](#threads)). Two measures keep lazy sequences from
   being retained by stale stack slots: callees clear their argument arrays

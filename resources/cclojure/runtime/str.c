@@ -76,7 +76,7 @@ static V buf_to_str(Buf *b) {
 
 static Str *str_alloc(int64_t len, bool perm) {
   size_t sz = sizeof(Str) + (size_t)len + 1;
-  Str *s = perm ? rt_alloc_perm(sz) : rt_alloc(sz);
+  Str *s = perm ? rt_alloc_perm(sz) : rt_alloc_leaf(sz);
   s->h.tag = T_STRING; s->len = len; s->ncp = -1;
   return s;
 }
@@ -223,7 +223,7 @@ void rt_init_chars(void) {
 }
 V rt_char(uint32_t cp) {
   if (cp < 128) return (V)&ascii_chars[cp];
-  Char *c = NEW(Char, T_CHAR);
+  Char *c = NEW_LEAF(Char, T_CHAR);
   c->cp = cp;
   return (V)c;
 }

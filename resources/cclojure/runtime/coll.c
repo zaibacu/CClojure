@@ -1323,6 +1323,16 @@ static void tr_own(Transient *t, int64_t cap) {
 }
 static void tr_push(Transient *t, V x) {
   int64_t n = t->count;
+  VBuf *b = t->buf;
+  /* a buffer shared with the vector it came from: claim the slot after the
+     last item, as conj does, unless another version did. The slots claimed
+     are ours alone, so (into v xs) does not copy v. */
+  if (!t->owned && n < b->cap && __atomic_load_n(&b->fill, __ATOMIC_RELAXED) == n &&
+      __atomic_compare_exchange_n(&b->fill, &n, n + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+    b->items[n] = x;
+    t->count = n + 1;
+    return;
+  }
   if (!t->owned || n == t->buf->cap) tr_own(t, n < 8 ? 16 : n * 2);
   t->buf->items[n] = x;
   t->buf->fill = t->count = n + 1;

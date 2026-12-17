@@ -882,12 +882,12 @@ V rt_apply_n(int argc, V *argv) {
 
 V rt_from_i64(int64_t n) {
   if (n >= FIX_MIN && n <= FIX_MAX) return FIX(n);
-  Long *l = NEW(Long, T_LONG);
+  Long *l = NEW_LEAF(Long, T_LONG);
   l->v = n;
   return (V)l;
 }
 V rt_from_double(double d) {
-  Double *x = NEW(Double, T_DOUBLE);
+  Double *x = NEW_LEAF(Double, T_DOUBLE);
   x->d = d;
   return (V)x;
 }

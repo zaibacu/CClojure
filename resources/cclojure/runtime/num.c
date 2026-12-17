@@ -155,7 +155,7 @@ static void z_open(V v, Z *z) {
 }
 static Big *big_alloc(int64_t n) {
   if (n > MAX_LIMBS) too_big();
-  Big *b = rt_alloc(sizeof(Big) + sizeof(limb) * (size_t)n);
+  Big *b = rt_alloc_leaf(sizeof(Big) + sizeof(limb) * (size_t)n);
   b->h.tag = T_BIG; b->h.aux = BIG_INT; b->n = n;
   return b;
 }

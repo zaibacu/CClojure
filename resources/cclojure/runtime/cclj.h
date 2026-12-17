@@ -255,6 +255,7 @@ typedef struct { Obj h; int64_t count; V front; V rear; } Queue;
 /* Memory                                                              */
 /* ------------------------------------------------------------------ */
 void *rt_alloc(size_t nbytes);          /* zeroed, garbage collected */
+void *rt_alloc_leaf(size_t nbytes);     /* the same, for an object holding no pointers: never scanned */
 void *rt_alloc_perm(size_t nbytes);     /* zeroed, never collected, never scanned */
 void  rt_gc_add_root(void *start, size_t nbytes);
 void  rt_gc_init(void *stack_bottom);
@@ -262,6 +263,7 @@ void *rt_gc_set_stack_bottom(void *stack_bottom);   /* returns the previous one 
 void  rt_gc_collect(void);
 size_t rt_gc_heap_bytes(void);
 #define NEW(T, tagv) ({ T *_o = (T *)rt_alloc(sizeof(T)); _o->h.tag = (tagv); _o; })
+#define NEW_LEAF(T, tagv) ({ T *_o = (T *)rt_alloc_leaf(sizeof(T)); _o->h.tag = (tagv); _o; })
 
 /* ------------------------------------------------------------------ */
 /* Startup / exceptions                                                */

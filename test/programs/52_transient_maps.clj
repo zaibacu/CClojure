@@ -2,7 +2,24 @@
 ;; came from, and those made of them, stay as they were
 (ns transient-maps)
 (deftype K [n] Object (hashCode [_] 42) (equals [_ o] (and (instance? K o) (= n (.-n ^K o)))) (toString [_] (str "K" n)))
+(defn vectors []
+  ;; a transient vector appends into the buffer it shares with its vector,
+  ;; as conj does: other versions of that vector stay as they were
+  (let [v (conj [1 2] 3)
+        a (into v [4 5])
+        b (into v [:x])
+        c (conj v :y)
+        t (transient a)
+        t (conj! (pop! t) :p)
+        d (persistent! t)
+        e (into a (range 100))]
+    (println v a b c d (count e) (nth e 5) (into v nil) (mapv inc v)))
+  (let [base (vec (range 10))
+        grown (reduce (fn [acc i] (into acc [i])) base (range 10 1000))]
+    (println (count base) (count grown) (= grown (vec (range 1000))) (last base))))
+
 (defn -main []
+  (vectors)
   (let [base (zipmap (range 100) (range 100))
         t (transient base)
         t (reduce (fn [t i] (assoc! t i (- i))) t (range 50 150))

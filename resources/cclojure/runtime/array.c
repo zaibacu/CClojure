@@ -20,7 +20,7 @@ static int kind_of(V k) { return (int)FIXVAL(k); }
 
 V rt_parr_new(int kind, int64_t n) {
   if (n < 0) rt_error("java.lang.NegativeArraySizeException", "%lld", (long long)n);
-  PArr *a = rt_alloc(sizeof(PArr) + (size_t)n * (size_t)pa_size[kind]);
+  PArr *a = rt_alloc_leaf(sizeof(PArr) + (size_t)n * (size_t)pa_size[kind]);
   a->h.tag = T_PARR; a->h.aux = (uint32_t)kind; a->n = n;
   return (V)a;
 }

@@ -21,6 +21,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 #define PAGE_SHIFT 16
 #define PAGE_SIZE ((size_t)1 << PAGE_SHIFT)
@@ -42,8 +46,9 @@ typedef struct Page {
   size_t total;          /* bytes of the block */
   struct Page *next;     /* all pages / all large objects */
   rt_thread *owner;      /* the thread allocating from it (small pages) */
-  uint64_t alloc_bits[BITWORDS];
-  uint64_t mark_bits[BITWORDS];
+  /* for each 64 objects: allocated, marked, and holding no pointers
+     (marked, never scanned); together, as marking reads all three */
+  struct { uint64_t alloc, mark, leaf; } bits[BITWORDS];
 } Page;
 
 #define HDR_SIZE ((sizeof(Page) + 15) & ~(size_t)15)
@@ -54,12 +59,11 @@ static Page *scan_cur[NCLASSES];      /* next page to look at for free slots */
 static Page *large_list;
 static uint8_t class_of_16[MAX_SMALL / 16 + 1];
 
-/* page table: page index -> Page*, open addressing */
-static Page **ptab;
-static uintptr_t *pkeys;
-static size_t ptab_cap, ptab_count;
-#define PT_EMPTY ((uintptr_t)0)
-#define PT_TOMB ((uintptr_t)1)
+/* page table: page index -> Page*, a two-level radix table over 48-bit
+   addresses (the top level by the index's high 16 bits, each second level
+   by its low 16 bits), so a lookup is two loads */
+#define PT_BITS 16
+static Page **pt_top[1 << PT_BITS];
 
 static uintptr_t heap_lo = UINTPTR_MAX, heap_hi = 0;
 static size_t bytes_since_gc, heap_live, gc_threshold = 32u << 20;
@@ -85,49 +89,24 @@ typedef struct { void *start; size_t n; } Root;
 static Root *roots;
 static size_t nroots, roots_cap;
 
-static void **mstack;
-static size_t msp, mcap;
 
-static inline uint32_t phash(uintptr_t k) { k *= 0x9E3779B97F4A7C15ull; return (uint32_t)(k >> 32); }
-
-static void pt_insert(uintptr_t key, Page *p);
-static void pt_grow(void) {
-  size_t oc = ptab_cap;
-  Page **ot = ptab; uintptr_t *ok = pkeys;
-  ptab_cap = oc ? oc * 2 : 1024;
-  ptab = calloc(ptab_cap, sizeof(Page *));
-  pkeys = calloc(ptab_cap, sizeof(uintptr_t));
-  ptab_count = 0;
-  for (size_t i = 0; i < oc; i++) if (ok[i] > PT_TOMB) pt_insert(ok[i], ot[i]);
-  free(ot); free(ok);
-}
+static void oom(void);
 static void pt_insert(uintptr_t key, Page *p) {
-  if ((ptab_count + 1) * 2 > ptab_cap) pt_grow();
-  size_t m = ptab_cap - 1, i = phash(key) & m;
-  while (pkeys[i] > PT_TOMB) i = (i + 1) & m;
-  pkeys[i] = key; ptab[i] = p; ptab_count++;
+  if (key >> (2 * PT_BITS)) { fprintf(stderr, "cclj: heap address beyond 48 bits\n"); abort(); }
+  Page ***top = &pt_top[key >> PT_BITS];
+  if (!*top && !(*top = calloc((size_t)1 << PT_BITS, sizeof(Page *)))) oom();
+  (*top)[key & ((1u << PT_BITS) - 1)] = p;
 }
 static inline Page *pt_lookup(uintptr_t key) {
-  if (!ptab_cap) return NULL;
-  size_t m = ptab_cap - 1, i = phash(key) & m;
-  for (;;) {
-    uintptr_t k = pkeys[i];
-    if (k == key) return ptab[i];
-    if (k == PT_EMPTY) return NULL;
-    i = (i + 1) & m;
-  }
+  if (key >> (2 * PT_BITS)) return NULL;
+  Page **second = pt_top[key >> PT_BITS];
+  return second ? second[key & ((1u << PT_BITS) - 1)] : NULL;
 }
 static void pt_remove(uintptr_t key) {
-  size_t m = ptab_cap - 1, i = phash(key) & m;
-  for (;;) {
-    uintptr_t k = pkeys[i];
-    if (k == key) { pkeys[i] = PT_TOMB; ptab[i] = NULL; return; }
-    if (k == PT_EMPTY) return;
-    i = (i + 1) & m;
-  }
+  Page **second = pt_top[key >> PT_BITS];
+  if (second) second[key & ((1u << PT_BITS) - 1)] = NULL;
 }
-/* keys are page index + 2 so they never collide with the sentinels */
-#define PKEY(addr) ((((uintptr_t)(addr)) >> PAGE_SHIFT) + 2)
+#define PKEY(addr) (((uintptr_t)(addr)) >> PAGE_SHIFT)
 
 static void register_block(Page *p, char *base, size_t total) {
   for (uintptr_t a = (uintptr_t)base; a < (uintptr_t)base + total; a += PAGE_SIZE) pt_insert(PKEY(a), p);
@@ -157,7 +136,7 @@ static Page *new_small_page(int cls) {
 /* index of the first free slot at or after i, or nobjs */
 static inline uint32_t find_free(Page *p, uint32_t i) {
   while (i < p->nobjs) {
-    uint64_t w = ~p->alloc_bits[i >> 6] >> (i & 63);
+    uint64_t w = ~p->bits[i >> 6].alloc >> (i & 63);
     if (w) { i += (uint32_t)__builtin_ctzll(w); return i < p->nobjs ? i : p->nobjs; }
     i = (i | 63) + 1;
   }
@@ -356,7 +335,7 @@ static Page *claim_page(int cls) {
   }
   p->owner = rt_self;
   size_t used = 0;
-  for (int w = 0; w < BITWORDS; w++) used += (size_t)__builtin_popcountll(p->alloc_bits[w]);
+  for (int w = 0; w < BITWORDS; w++) used += (size_t)__builtin_popcountll(p->bits[w].alloc);
   bytes_since_gc += (p->nobjs - used) * p->objsize;
   pthread_mutex_unlock(&heap_lock);
   return p;
@@ -382,7 +361,11 @@ void *rt_alloc_perm(size_t n) {
   return p;
 }
 
-void *rt_alloc(size_t n) {
+static void *alloc_obj(size_t n, bool leaf);
+void *rt_alloc(size_t n) { return alloc_obj(n, false); }
+void *rt_alloc_leaf(size_t n) { return alloc_obj(n, true); }
+
+static void *alloc_obj(size_t n, bool leaf) {
   rt_thread *t = rt_self;
   if (n == 0) n = 16;
   RT_POLL();
@@ -398,7 +381,9 @@ void *rt_alloc(size_t n) {
       if (i < p->nobjs) break;
       p = NULL;                                 /* full: stays owned until the next collection */
     }
-    p->alloc_bits[i >> 6] |= (uint64_t)1 << (i & 63);
+    uint64_t bit = (uint64_t)1 << (i & 63);
+    p->bits[i >> 6].alloc |= bit;
+    if (leaf) p->bits[i >> 6].leaf |= bit; else p->bits[i >> 6].leaf &= ~bit;
     t->cur_page[cls] = p;
     t->cur_idx[cls] = i + 1;
     void *o = p->objs + (size_t)i * p->objsize;
@@ -416,7 +401,8 @@ void *rt_alloc(size_t n) {
   p->nobjs = 1;
   p->large = 1;
   p->total = total;
-  p->alloc_bits[0] = 1;
+  p->bits[0].alloc = 1;
+  p->bits[0].leaf = leaf;
   p->next = large_list;
   large_list = p;
   register_block(p, base, total);
@@ -428,16 +414,40 @@ void *rt_alloc(size_t n) {
 
 /* ---------------------------------------------------------------- mark */
 
-static inline void push(void *o) {
-  if (msp == mcap) {
-    mcap = mcap ? mcap * 2 : 4096;
-    mstack = realloc(mstack, mcap * sizeof(void *));
-    if (!mstack) oom();
+/* ---------------------------------------------- marking, in parallel
+
+   The collecting thread scans the roots onto its mark stack, then it and
+   the helper threads (CCLJ_GC_THREADS markers in all; by default as many
+   as there are cores, up to 8; on macOS, performance cores) mark what
+   they reach. A mark bit is set
+   atomically, and only the marker that set it scans the object. Each
+   marker has a stack of its own; one with work to spare, while another
+   has none, moves a chunk of it to a shared pool, where idle markers take
+   it from. Marking ends when every marker is idle and the pool empty. */
+
+typedef struct { void **items; size_t n, cap; } MStack;
+#define MCHUNK 256
+typedef struct MChunk { struct MChunk *next; int n; void *items[MCHUNK]; } MChunk;
+
+static MStack main_ms;
+static pthread_mutex_t mark_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t mark_cv = PTHREAD_COND_INITIALIZER;      /* work in the pool, or done */
+static pthread_cond_t helpers_cv = PTHREAD_COND_INITIALIZER;   /* a marking begins, or a helper left one */
+static MChunk *pool;
+static int nmarkers = 1, idle_markers, helpers_active, nhelpers = -1;
+static bool mark_done;
+static unsigned mark_gen;
+
+static inline void push(MStack *s, void *o) {
+  if (s->n == s->cap) {
+    s->cap = s->cap ? s->cap * 2 : 4096;
+    s->items = realloc(s->items, s->cap * sizeof(void *));
+    if (!s->items) oom();
   }
-  mstack[msp++] = o;
+  s->items[s->n++] = o;
 }
 
-static inline void mark_candidate(uintptr_t w) {
+static inline void mark_candidate(MStack *s, uintptr_t w) {
   if (w < heap_lo || w >= heap_hi) return;
   Page *p = pt_lookup(PKEY(w));
   if (!p) return;
@@ -446,42 +456,159 @@ static inline void mark_candidate(uintptr_t w) {
   size_t idx = p->large ? (off < p->objsize ? 0 : (size_t)-1) : off / p->objsize;
   if (idx >= p->nobjs) return;
   uint64_t bit = (uint64_t)1 << (idx & 63);
-  if (!(p->alloc_bits[idx >> 6] & bit) || (p->mark_bits[idx >> 6] & bit)) return;
-  p->mark_bits[idx >> 6] |= bit;
-  push(p->objs + idx * p->objsize);
+  uint64_t *mw = &p->bits[idx >> 6].mark;
+  if (!(p->bits[idx >> 6].alloc & bit) || (__atomic_load_n(mw, __ATOMIC_RELAXED) & bit)) return;
+  if (__atomic_fetch_or(mw, bit, __ATOMIC_RELAXED) & bit) return;     /* another marker has it */
+  if (!(p->bits[idx >> 6].leaf & bit)) push(s, p->objs + idx * p->objsize);
 }
 
-static void scan_range(void *lo, void *hi) {
+static void scan_range(MStack *s, void *lo, void *hi) {
   uintptr_t a = ((uintptr_t)lo + 7) & ~(uintptr_t)7;
-  for (; a + sizeof(void *) <= (uintptr_t)hi; a += sizeof(void *)) mark_candidate(*(uintptr_t *)a);
+  for (; a + sizeof(void *) <= (uintptr_t)hi; a += sizeof(void *)) mark_candidate(s, *(uintptr_t *)a);
 }
 
-static void drain(void) {
-  while (msp) {
-    char *o = mstack[--msp];
-    if (((Obj *)o)->tag == T_PARR || ((Obj *)o)->tag == T_BIG) continue;   /* holds no pointers */
+/* a chunk of s's work to the pool, if a marker is waiting for some */
+static void share(MStack *s) {
+  if (s->n < 16 || !__atomic_load_n(&idle_markers, __ATOMIC_RELAXED)) return;
+  int k = s->n / 2 < MCHUNK ? (int)(s->n / 2) : MCHUNK;       /* half of it, the oldest */
+  MChunk *c = malloc(sizeof(MChunk));
+  if (!c) oom();
+  c->n = k;
+  memcpy(c->items, s->items, sizeof(void *) * (size_t)k);
+  memmove(s->items, s->items + k, sizeof(void *) * (s->n - k));
+  s->n -= k;
+  pthread_mutex_lock(&mark_lock);
+  c->next = pool; pool = c;
+  pthread_cond_signal(&mark_cv);
+  pthread_mutex_unlock(&mark_lock);
+}
+
+/* Objects taken from the mark stack go through a small queue: each is
+   prefetched when it enters and scanned when it leaves, so that its cache
+   miss overlaps the scanning of those before it. */
+#define PF_QUEUE 16
+static void drain(MStack *s) {
+  char *q[PF_QUEUE];
+  int head = 0, n = 0;
+  unsigned since_share = 0;
+  for (;;) {
+    while (n < PF_QUEUE && s->n) {
+      char *o = s->items[--s->n];
+      __builtin_prefetch(o);
+      q[(head + n) % PF_QUEUE] = o;
+      n++;
+    }
+    if (!n) return;
+    char *o = q[head];
+    head = (head + 1) % PF_QUEUE; n--;
     Page *p = pt_lookup(PKEY(o));
-    scan_range(o, o + p->objsize);
+    scan_range(s, o, o + p->objsize);
+    if (nmarkers > 1 && ++since_share >= 16) { since_share = 0; share(s); }
   }
 }
 
-static void scan_between(char *a, char *b) {
+/* a marker's part: its own work, then the pool's, until all are idle */
+static void mark_work(MStack *s) {
+  for (;;) {
+    drain(s);
+    if (nmarkers == 1) return;
+    pthread_mutex_lock(&mark_lock);
+    MChunk *c = NULL;
+    for (;;) {
+      if (mark_done) break;
+      if (pool) { c = pool; pool = c->next; break; }
+      if (++idle_markers == nmarkers) {
+        mark_done = true;
+        pthread_cond_broadcast(&mark_cv);
+        break;
+      }
+      pthread_cond_wait(&mark_cv, &mark_lock);
+      idle_markers--;
+    }
+    pthread_mutex_unlock(&mark_lock);
+    if (!c) return;
+    for (int i = 0; i < c->n; i++) push(s, c->items[i]);
+    free(c);
+  }
+}
+
+static void *helper_main(void *arg) {
+  (void)arg;
+  MStack s = {0};
+  unsigned seen = 0;
+  pthread_mutex_lock(&mark_lock);
+  for (;;) {
+    while (mark_gen == seen) pthread_cond_wait(&helpers_cv, &mark_lock);
+    seen = mark_gen;
+    helpers_active++;
+    pthread_mutex_unlock(&mark_lock);
+    mark_work(&s);
+    pthread_mutex_lock(&mark_lock);
+    helpers_active--;
+    pthread_cond_broadcast(&helpers_cv);
+  }
+  return NULL;
+}
+
+/* With the roots on main_ms: marks all they reach, with the helpers. */
+static void mark_all(void) {
+  if (nhelpers < 0) {
+    const char *e = getenv("CCLJ_GC_THREADS");
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+#ifdef __APPLE__
+    int perf = 0;                                /* marking is memory bound: the performance cores */
+    size_t len = sizeof perf;
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &perf, &len, NULL, 0) == 0 && perf > 0) ncpu = perf;
+#endif
+    long want = e ? atol(e) : (ncpu < 8 ? ncpu : 8);
+    nhelpers = 0;
+    for (long i = 1; i < want; i++) {
+      pthread_t th;
+      pthread_attr_t at;
+      pthread_attr_init(&at);
+      pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+      if (pthread_create(&th, &at, helper_main, NULL) == 0) nhelpers++;
+      pthread_attr_destroy(&at);
+    }
+  }
+  pthread_mutex_lock(&mark_lock);
+  nmarkers = 1 + nhelpers;
+  idle_markers = 0;
+  mark_done = false;
+  pool = NULL;
+  if (nhelpers) { mark_gen++; pthread_cond_broadcast(&helpers_cv); }
+  pthread_mutex_unlock(&mark_lock);
+  mark_work(&main_ms);
+  pthread_mutex_lock(&mark_lock);
+  while (helpers_active || (nhelpers && !mark_done)) pthread_cond_wait(&helpers_cv, &mark_lock);
+  pthread_mutex_unlock(&mark_lock);
+}
+
+static void scan_between(MStack *s, char *a, char *b) {
   if (!a || !b) return;
-  if (a < b) scan_range(a, b); else scan_range(b, a);
+  if (a < b) scan_range(s, a, b); else scan_range(s, b, a);
 }
 
 static void __attribute__((noinline)) scan_stack(void) {
   volatile char here = 0;
-  scan_between((char *)&here, rt_self->stack_bottom);
+  scan_between(&main_ms, (char *)&here, rt_self->stack_bottom);
 }
 
 /* --------------------------------------------------------------- sweep */
 
 static int gc_profile = -1;
 static uint64_t dead_count[T_NTYPES + 1], dead_bytes[T_NTYPES + 1];
+static uint64_t live_count[T_NTYPES + 1], live_bytes[T_NTYPES + 1];   /* at the last collection */
 static void profile_page(Page *p) {
   for (int w = 0; w < BITWORDS; w++) {
-    uint64_t d = p->alloc_bits[w] & ~p->mark_bits[w];
+    uint64_t l = p->bits[w].alloc & p->bits[w].mark;
+    while (l) {
+      int b = __builtin_ctzll(l); l &= l - 1;
+      Obj *o = (Obj *)(p->objs + (size_t)(w * 64 + b) * p->objsize);
+      int t = o->tag < T_NTYPES ? o->tag : T_NTYPES;
+      live_count[t]++; live_bytes[t] += p->objsize;
+    }
+    uint64_t d = p->bits[w].alloc & ~p->bits[w].mark;
     while (d) {
       int b = __builtin_ctzll(d); d &= d - 1;
       Obj *o = (Obj *)(p->objs + (size_t)(w * 64 + b) * p->objsize);
@@ -490,31 +617,37 @@ static void profile_page(Page *p) {
     }
   }
 }
+static void report_by_type(const char *title, uint64_t *count, uint64_t *bytes);
 static void profile_report(void) {
+  report_by_type("garbage", dead_count, dead_bytes);
+  report_by_type("live at the last collection", live_count, live_bytes);
+}
+static void report_by_type(const char *title, uint64_t *count, uint64_t *bytes) {
   static const char *names[] = {"(raw)","false","true","long","double","ratio","char","string","keyword","symbol","empty","cons","lazy","delay","vector","vbuf","vseq","rseq","amap","hmap","hnode","hcoll","set","fn","atom","volatile","exc","regex","reduced","array","pointer","future","agent","ref","sbuf","queue","parr","stream","file","matcher","hobj","uuid","var","type","instance","protocol","big","dec","transient","(raw)"};
   uint64_t tc = 0, tb = 0;
-  for (int t = 0; t <= T_NTYPES; t++) { tc += dead_count[t]; tb += dead_bytes[t]; }
-  fprintf(stderr, "garbage by type (%llu objects, %lluK):\n", (unsigned long long)tc, (unsigned long long)(tb >> 10));
+  for (int t = 0; t <= T_NTYPES; t++) { tc += count[t]; tb += bytes[t]; }
+  fprintf(stderr, "%s by type (%llu objects, %lluK):\n", title, (unsigned long long)tc, (unsigned long long)(tb >> 10));
   for (;;) {
     int best = -1;
-    for (int t = 0; t <= T_NTYPES; t++) if (dead_count[t] && (best < 0 || dead_bytes[t] > dead_bytes[best])) best = t;
+    for (int t = 0; t <= T_NTYPES; t++) if (count[t] && (best < 0 || bytes[t] > bytes[best])) best = t;
     if (best < 0) break;
     fprintf(stderr, "  %-10s %10llu objs %8lluK %5.1f%%\n", best < (int)(sizeof names / sizeof *names) ? names[best] : "?",
-            (unsigned long long)dead_count[best], (unsigned long long)(dead_bytes[best] >> 10), 100.0 * dead_bytes[best] / (tb ? tb : 1));
-    dead_count[best] = 0;
+            (unsigned long long)count[best], (unsigned long long)(bytes[best] >> 10), 100.0 * bytes[best] / (tb ? tb : 1));
+    count[best] = 0;
   }
 }
 static void sweep(void) {
   heap_live = 0;
   if (gc_profile < 0) { gc_profile = getenv("CCLJ_GC_PROFILE") != NULL; if (gc_profile) atexit(profile_report); }
+  if (gc_profile) { memset(live_count, 0, sizeof live_count); memset(live_bytes, 0, sizeof live_bytes); }
   for (int c = 0; c < NCLASSES; c++) {
     for (Page *p = small_pages[c]; p; p = p->next) {
       size_t live = 0;
       if (gc_profile) profile_page(p);
       for (int w = 0; w < BITWORDS; w++) {
-        p->alloc_bits[w] = p->mark_bits[w];
-        live += (size_t)__builtin_popcountll(p->mark_bits[w]);
-        p->mark_bits[w] = 0;
+        p->bits[w].alloc = p->bits[w].mark;
+        live += (size_t)__builtin_popcountll(p->bits[w].mark);
+        p->bits[w].mark = 0;
       }
       heap_live += live * p->objsize;
     }
@@ -526,9 +659,10 @@ static void sweep(void) {
   Page **pp = &large_list;
   while (*pp) {
     Page *p = *pp;
-    if (p->mark_bits[0] & 1) {
-      p->mark_bits[0] = 0;
+    if (p->bits[0].mark & 1) {
+      p->bits[0].mark = 0;
       heap_live += p->total;
+      if (gc_profile) { Obj *o = (Obj *)p->objs; int t = o->tag < T_NTYPES ? o->tag : T_NTYPES; live_count[t]++; live_bytes[t] += p->total; }
       pp = &p->next;
     } else {
       *pp = p->next;
@@ -605,15 +739,16 @@ void __attribute__((noinline)) rt_gc_collect(void) {
   double t0 = now_ms();
   jmp_buf regs;
   _setjmp(regs);                         /* spill callee-saved registers */
-  scan_range(&regs, (char *)&regs + sizeof(regs));
+  scan_range(&main_ms, &regs, (char *)&regs + sizeof(regs));
   scan_stack();
   for (rt_thread *t = threads; t; t = t->next) {
-    scan_range(t, (char *)t + sizeof(rt_thread));          /* incl. saved registers */
+    scan_range(&main_ms, t, (char *)t + sizeof(rt_thread));          /* incl. saved registers */
     if (t != self && (t->state == RT_PARKED || t->state == RT_BLOCKED_GC))
-      scan_between(t->stack_top, t->stack_bottom);
+      scan_between(&main_ms, t->stack_top, t->stack_bottom);
   }
-  for (size_t i = 0; i < nroots; i++) scan_range(roots[i].start, (char *)roots[i].start + roots[i].n);
-  drain();
+  for (size_t i = 0; i < nroots; i++) scan_range(&main_ms, roots[i].start, (char *)roots[i].start + roots[i].n);
+  mark_all();
+  double t_mark = now_ms() - t0;
   sweep();
   bytes_since_gc = 0;
   double dt = now_ms() - t0;
@@ -622,8 +757,8 @@ void __attribute__((noinline)) rt_gc_collect(void) {
   gc_total_ms += dt;
   gc_count++;
   if (getenv("CCLJ_GC_VERBOSE"))
-    fprintf(stderr, "[gc #%d] %.2fms (total %.1fms) live=%zuK heap=%zuK next=%zuK\n", gc_count, dt, gc_total_ms,
-            heap_live >> 10, total_heap >> 10, gc_threshold >> 10);
+    fprintf(stderr, "[gc #%d] %.2fms (mark %.2fms, total %.1fms) live=%zuK heap=%zuK next=%zuK\n", gc_count, dt,
+            t_mark, gc_total_ms, heap_live >> 10, total_heap >> 10, gc_threshold >> 10);
   restart_world();
   pthread_mutex_unlock(&world);
 }
