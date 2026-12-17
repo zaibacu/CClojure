@@ -422,7 +422,7 @@ static V print_method_of(V v) {
   if (!t) return NIL;
   V ms = rt_deref(t);
   if (rt_count_c(ms) == 0) return NIL;
-  return rt_class_method(ms, v, prints_as_object(v));
+  return rt_class_method(ms, v, prints_as_object);
 }
 
 /* *print-readably*, which only a binding changes */

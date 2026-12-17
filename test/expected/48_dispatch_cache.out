@@ -1,0 +1,11 @@
+(:vector :map-entry :cons :list :array-map :hash-map :object :object)
+(:vector :map-entry :cons :list :array-map :hash-map :object :object)
+after extend :string :object
+before #dispatch_cache.Point{:x 1, :y 2} [1 2]
+after #pt[1 2] [1 2]
+entries <:a 1> [:a 1] {:b 2}
+removed [:a 1]
+by :type #special #pt[3 4]
+deftype #plain 1 #plain 2
+transients :object :object :object
+many [[#pt[0 0] [0 0] #plain 0] [#pt[1 1] [1 1] #plain 1] [#pt[2 2] [2 2] #plain 2]]

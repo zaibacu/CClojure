@@ -973,7 +973,7 @@ void rt_print_plain(Buf *b, V v, bool readably);   /* without v's own print-meth
 V rt_print_table(V methods);             /* the atom of print-method's methods */
 V rt_print_method(V x, V w);             /* (print-method x w) */
 V rt_print_builtin(V x, V w);            /* ... without x's own method */
-V rt_class_method(V methods, V x, bool objects);
+V rt_class_method(V methods, V x, bool (*objects)(V));   /* objects(x): by x's class only */
 V rt_class_instance_p(V cls, V x);
 V rt_edn_read_string(V opts, V s);       /* edn.c */
 V rt_edn_read(V opts, V in);

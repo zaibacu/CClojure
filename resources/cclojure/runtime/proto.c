@@ -518,41 +518,77 @@ V rt_class_instance_p(V k, V x) {
   return FALSE_V;
 }
 
+/* What caches a lookup for x: its type, or what decides its class name
+   and supertypes; NIL for what is not cached. Keys are compared by
+   identity: a type, a host class's name object, or a fixnum. */
+static V cache_key(V x) {
+  switch (rt_type(x)) {
+  case T_INSTANCE: return ((Instance *)x)->type;
+  case T_EXC: case T_STREAM: return NIL;             /* class names vary: not cached */
+  case T_HOBJ: { V c = ((HObj *)x)->cls; return IS_OBJ(c) ? c : NIL; }
+  case T_BIG: return FIX(T_NTYPES + (int)x->aux);      /* two classes */
+  case T_PARR: return FIX(2000 + (int)x->aux);         /* by element kind */
+  case T_CONS: return FIX(((Cons *)x)->count < 0 ? 1000 : T_CONS);
+  case T_VECTOR: return FIX(x->aux == RT_MAP_ENTRY ? 1001 : T_VECTOR);
+  case T_TRANSIENT: {
+    Transient *t = (Transient *)x;
+    return FIX(t->kind != TR_COLL ? 1010 : rt_type(t->coll) == T_SET ? 1011 : rt_type(t->coll) == T_AMAP ? 1012 : 1013);
+  }
+  }
+  return FIX(rt_type(x));
+}
+
+/* An entry of a dispatch cache: what `key` finds in `impls`. Entries are
+   immutable and replaced whole, so a reader never sees a torn one; an
+   entry keeps its table and key alive, so neither address is reused for
+   another while it is cached. */
+typedef struct { Obj h; V key; V impls; V impl; } CacheEntry;
+
+static inline unsigned cache_hash(V key) {
+  uintptr_t h = (uintptr_t)key;
+  h ^= h >> 4; h ^= h >> 9;
+  return (unsigned)h;
+}
+static inline unsigned cache_slot(V key) { return cache_hash(key) & (RT_PROTO_CACHE - 1); }
+
 /* x's method in {class method}: for its own class, else a class or interface
    it has, as find_impl; those for Object and :default only if `objects` */
-V rt_class_method(V methods, V x, bool objects) {
+static V class_method(V methods, V x, bool objects) {
   V f;
-  if (x == NIL) return rt_get3(methods, NIL, NIL);
-  if (rt_type(x) == T_INSTANCE && (f = rt_imethod(x, IM_meta))) {     /* ^{:type k} */
-    V k = rt_get2(rt_call(f, 1, (V[]){x}), rt_keyword(NULL, "type"));   /* a copy: the callee clears it */
-    if (rt_type(k) == T_KEYWORD && (f = rt_get3(methods, k, NIL))) return f;
-  }
   if ((f = find_specific(methods, x)) || !objects) return f;
   f = rt_get3(methods, class_key("java.lang.Object"), NIL);
   return f ? f : rt_get3(methods, rt_keyword(NULL, "default"), NIL);
 }
 
-/* What caches a lookup for x: its type, or its tag. */
-static V cache_key(V x) {
-  switch (rt_type(x)) {
-  case T_INSTANCE: return ((Instance *)x)->type;
-  case T_EXC: return NIL;                 /* class names vary: not cached */
-  case T_BIG: return FIX(T_NTYPES + (int)x->aux);      /* two classes */
-  case T_PARR: case T_HOBJ: case T_STREAM: return NIL;
-  case T_CONS: return FIX(((Cons *)x)->count < 0 ? 1000 : T_CONS);
+/* the class part of rt_class_method, by (table, class key); without it
+   each lookup interns the name of every class x has */
+#define CLASS_CACHE 64
+static V class_cache[CLASS_CACHE];
+static pthread_once_t class_cache_once = PTHREAD_ONCE_INIT;
+static void class_cache_init(void) { rt_gc_add_root(class_cache, sizeof class_cache); }
+
+/* `objects(x)` must depend only on x's class (its cache key) */
+V rt_class_method(V methods, V x, bool (*objects)(V)) {
+  V f;
+  if (x == NIL) return rt_get3(methods, NIL, NIL);
+  if (IS_OBJ(x) && x->tag != T_VAR && ((x->flags & HAS_META) || x->tag == T_INSTANCE)) {   /* ^{:type k} */
+    static V type_kw;
+    if (!type_kw) type_kw = rt_keyword(NULL, "type");                 /* interned: always the same */
+    V m = rt_meta(x);
+    V k = m != NIL ? rt_get2(m, type_kw) : NIL;
+    if (rt_type(k) == T_KEYWORD && (f = rt_get3(methods, k, NIL))) return f;
   }
-  return FIX(rt_type(x));
-}
-
-/* An entry of a protocol's dispatch cache: what `key` dispatches to, as
-   long as the protocol's table is still `impls`. Entries are immutable and
-   replaced whole, so a reader never sees a torn one. */
-typedef struct { Obj h; V key; V impls; V impl; } CacheEntry;
-
-static inline unsigned cache_slot(V key) {
-  uintptr_t h = (uintptr_t)key;
-  h ^= h >> 4; h ^= h >> 9;
-  return (unsigned)(h & (RT_PROTO_CACHE - 1));
+  V key = cache_key(x);
+  if (key == NIL) return class_method(methods, x, objects(x));
+  pthread_once(&class_cache_once, class_cache_init);
+  unsigned i = (cache_hash(key) ^ cache_hash(methods)) & (CLASS_CACHE - 1);
+  CacheEntry *e = (CacheEntry *)__atomic_load_n(&class_cache[i], __ATOMIC_ACQUIRE);
+  if (e && e->key == key && e->impls == methods) return e->impl;
+  f = class_method(methods, x, objects(x));
+  CacheEntry *ne = NEW(CacheEntry, T_VBUF);
+  ne->key = key; ne->impls = methods; ne->impl = f;
+  __atomic_store_n(&class_cache[i], (V)ne, __ATOMIC_RELEASE);
+  return f;
 }
 
 static V lookup(Protocol *p, V x) {
