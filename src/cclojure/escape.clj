@@ -47,7 +47,7 @@
     :fn (when-not (:self node) :fn)
     :prim-call (case (:varargs node)
                  "rt_vector_n" (when (<= 1 (count (:args node)) max-items) :vector)
-                 "rt_hash_map_n" (let [items (:args node)]
+                 "rt_map_lit_n" (let [items (:args node)]
                                    (when (and (<= 2 (count items) 16) (const-keys? items)) :map))
                  nil)
     nil))

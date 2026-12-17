@@ -695,6 +695,26 @@ V rt_hash_map_n(int n, V *a) {
   for (int i = 0; i < n; i += 2) m = map_assoc(m, a[i], a[i + 1]);
   return m;
 }
+/* A literal's keys that are equal at run time: an error, as on the JVM
+   (the functions, hash-map and hash-set, keep the last instead) */
+static void duplicate_key(int n, V *a, int step) __attribute__((noreturn));
+static void duplicate_key(int n, V *a, int step) {
+  for (int i = step; i < n; i += step)
+    for (int j = 0; j < i; j += step)
+      if (keq(a[j], a[i]))
+        rt_error("java.lang.IllegalArgumentException", "Duplicate key: %s", rt_cstr(rt_pr_str_n(1, a + i)));
+  abort();
+}
+V rt_map_lit_n(int n, V *a) {
+  V m = rt_hash_map_n(n, a);
+  if (map_count(m) != n / 2) duplicate_key(n, a, 2);
+  return m;
+}
+V rt_set_lit_n(int n, V *a) {
+  V s = rt_hash_set_n(n, a);
+  if (map_count(((Set *)s)->map) != n) duplicate_key(n, a, 1);
+  return s;
+}
 /* array-map: in the order given, however many */
 V rt_array_map_n(int n, V *a) {
   if (n & 1) rt_error("java.lang.IllegalArgumentException", "No value supplied for key: %s", rt_cstr(rt_pr_str_n(1, a + n - 1)));

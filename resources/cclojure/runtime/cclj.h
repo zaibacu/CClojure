@@ -905,6 +905,8 @@ V rt_hash_map_n(int n, V *a);            /* a map literal: up to 8 entries as gi
 V rt_hash_map_fn(int n, V *a);           /* hash-map */
 V rt_array_map_n(int n, V *a);
 V rt_hash_set_n(int n, V *a);
+V rt_map_lit_n(int n, V *a);             /* a map literal with keys known at run time: no two equal */
+V rt_set_lit_n(int n, V *a);
 V rt_set(V c);
 V rt_get2(V m, V k);
 V rt_get3(V m, V k, V nf);

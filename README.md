@@ -1045,6 +1045,42 @@ flags of the library's `.pc` file. `test/libs/counter` covers
 every C type, errors, state across calls, and 4 host threads allocating
 heavily through the library, in parallel.
 
+## Benchmarks
+
+`bench/programs` holds benchmarks of the compiled code, one program per
+area: numbers, sequences, collections, strings, dispatch (protocols,
+multimethods, closures, exceptions), the collector and concurrency. Run them
+with every change:
+
+```sh
+clojure -M:bench                      # all programs, 3 runs each
+clojure -M:bench seqs strings         # programs whose name contains an argument
+clojure -M:bench --only "sort"        # benchmarks whose name contains it
+clojure -M:bench --against main       # compare with the compiler at a git revision
+clojure -M:bench --jvm                # compare with JVM Clojure, check results agree
+clojure -M:bench --save base.edn      # write the results to a file ...
+clojure -M:bench --baseline base.edn  # ... and compare with them later
+clojure -M:bench --check              # exit 1 if anything got slower
+clojure -M:bench --quick              # one short run, for a smoke test
+```
+
+A program defines `benchmarks`, a seq of `[name thunk]`. The runner appends
+`bench/harness.clj` to it, which times each thunk after a warm-up and
+prints the median, so the same file runs natively and on the JVM. Each
+binary runs `--runs` times. A benchmark's time is the median over the runs,
+shown with their range. For each program the runner also shows its build
+time, the number of collections, their total and longest pause, and peak
+memory.
+
+`--against REV` builds the same programs with the compiler checked out at
+REV (in a temporary git worktree) and runs the two binaries in turn, so
+both see the same machine. A change is marked `SLOWER` or `faster` only
+when the medians differ by more than `--threshold` percent (default 5) and
+the ranges of the runs do not overlap. Results that differ, from the JVM's
+or the other revision's, are listed too: a benchmark's result is part of
+what it checks. A whole run takes about 5 minutes, twice that with
+`--against`.
+
 ## Performance
 
 Rough numbers on an Apple Silicon laptop, compared with JVM Clojure 1.12 after

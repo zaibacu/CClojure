@@ -1365,13 +1365,13 @@
     (let [items (mapv #(analyze % (non-tail env)) (mapcat identity form))]
       (if (all-const? items)
         (const (apply array-map (map :val items)))
-        {:op :prim-call :varargs "rt_hash_map_n" :args items}))
+        {:op :prim-call :varargs "rt_map_lit_n" :args items}))
 
     (set? form)
     (let [items (mapv #(analyze % (non-tail env)) form)]
       (if (all-const? items)
         (const (set (map :val items)))
-        {:op :prim-call :varargs "rt_hash_set_n" :args items}))
+        {:op :prim-call :varargs "rt_set_lit_n" :args items}))
 
     (or (nil? form) (boolean? form) (number? form) (string? form) (keyword? form)
         (char? form) (instance? java.util.regex.Pattern form) (uuid? form) (instance? java.util.Date form))

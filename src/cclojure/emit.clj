@@ -470,7 +470,7 @@
       (c-ns-ref (:c-ns node))
       (at-line! node)
       (cond
-        st (str (case (:varargs node) "rt_vector_n" "rt_vector_at(" "rt_hash_map_n" "rt_amap_at(")
+        st (str (case (:varargs node) "rt_vector_n" "rt_vector_at(" "rt_map_lit_n" "rt_amap_at(")
                 st ", " (array-arg args) ")")
         (:fold node) (reduce (fn [acc a] (str (:fold node) "(" acc ", " a ")")) args)
         (:varargs node) (str (:varargs node) "(" (array-arg args) ")")
