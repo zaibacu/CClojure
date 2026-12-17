@@ -755,6 +755,12 @@ void rt_error(const char *cls, const char *fmt, ...) {
 
 /* ------------------------------------------------------------- functions */
 
+V rt_make_fn_at(void *mem, FnCode code, const char *name, int nfree) {
+  Fn *f = mem;
+  memset(f, 0, RT_FN_AT_SIZE(nfree));
+  f->h.tag = T_FN; f->code = code; f->name = name; f->nfree = nfree;
+  return (V)f;
+}
 V rt_make_fn(FnCode code, const char *name, int nfree) {
   Fn *f = rt_alloc(sizeof(Fn) + sizeof(V) * (size_t)nfree);
   f->h.tag = T_FN; f->code = code; f->name = name; f->nfree = nfree;

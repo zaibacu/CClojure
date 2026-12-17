@@ -533,8 +533,16 @@ static V set_conj(V s, V x) {
   return set_make(map_assoc(m, x, x));
 }
 
+V rt_amap_at(void *mem, int n, V *a) {
+  memset(mem, 0, RT_AMAP_AT_SIZE(n));
+  AMap *m = mem;
+  m->h.tag = T_AMAP; m->count = n / 2;
+  memcpy(m->kvs, a, sizeof(V) * (size_t)n);
+  return (V)m;
+}
 V rt_hash_map_n(int n, V *a) {
   if (n & 1) rt_error("java.lang.IllegalArgumentException", "No value supplied for key: %s", "?");
+  if (n / 2 <= AMAP_MAX) return rt_array_map_n(n, a);    /* one map, as assoc after assoc would end */
   V m = empty_map();
   for (int i = 0; i < n; i += 2) m = map_assoc(m, a[i], a[i + 1]);
   return m;
@@ -868,6 +876,15 @@ V rt_conj_n(int n, V *a) {
 }
 
 V rt_vector_n(int n, V *a) { return rt_vec_from_array(n, a); }
+V rt_vector_at(void *mem, int n, V *a) {
+  memset(mem, 0, RT_VECTOR_AT_SIZE(n));
+  Vector *v = mem;
+  VBuf *b = (VBuf *)((char *)mem + RT_HDR16(Vector));
+  b->h.tag = T_VBUF; b->cap = n; b->fill = n;
+  memcpy(b->items, a, sizeof(V) * (size_t)n);
+  v->h.tag = T_VECTOR; v->buf = b; v->count = n;
+  return (V)v;
+}
 V rt_vec(V c) {
   if (rt_type(c) == T_VECTOR) return rt_put_meta(c, NIL);
   V v = empty_vector();

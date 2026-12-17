@@ -8,6 +8,7 @@
   statements and gotos."
   (:refer-clojure :exclude [ident? deliver])
   (:require [cclojure.analyzer :as a]
+            [cclojure.escape :as escape]
             [clojure.java.io :as io]
             [clojure.string :as str]))
 
@@ -224,6 +225,35 @@
 
 (declare emit-expr emit-to emit-fn-create init-name)
 
+(def ^:dynamic *stack-alloc*
+  "Whether values that never leave their function are built in its frame
+  (see cclojure.escape). CCLJ_NO_STACK, set when compiling, turns it off."
+  (not (System/getenv "CCLJ_NO_STACK")))
+
+;; the function being emitted: {:id fn id :sites {site {:kind :n}}}
+(def ^:dynamic *frame* nil)
+
+(defn- frame-site
+  "The C storage of node's site, if the node is built in the frame."
+  [node]
+  (when-let [site (:site node)]
+    (when (get-in *frame* [:sites site])
+      (str "st_" (:id *frame*) "_" site))))
+
+(defn- site-decl [id site {:keys [kind n]}]
+  (str "_Alignas(16) char st_" id "_" site "["
+       (case kind :fn "RT_FN_AT_SIZE" :vector "RT_VECTOR_AT_SIZE" :map "RT_AMAP_AT_SIZE")
+       "(" n ")];"))
+
+(defn- clear-unread!
+  "Before a tail call: the frame's values the call cannot see are dropped,
+  so the frame, which C no longer replaces with the callee's, keeps nothing
+  alive (a lazy seq's head) for as long as the call runs."
+  [node]
+  (doseq [site (sort (keys (:sites *frame*)))
+          :when (not (contains? (:reads node) site))]
+    (line "__builtin_memset(st_" (:id *frame*) "_" site ", 0, sizeof st_" (:id *frame*) "_" site ");")))
+
 (defn- global-ref
   "C lvalue of a global; records references to library globals so the
   program can include their headers."
@@ -257,10 +287,13 @@
   [node]
   (case (:op node)
     :prim-call
-    (let [args (mapv emit-expr (:args node))]
+    (let [args (mapv emit-expr (:args node))
+          st (frame-site node)]
       (c-ns-ref (:c-ns node))
       (at-line! node)
       (cond
+        st (str (case (:varargs node) "rt_vector_n" "rt_vector_at(" "rt_hash_map_n" "rt_amap_at(")
+                st ", " (array-arg args) ")")
         (:fold node) (reduce (fn [acc a] (str (:fold node) "(" acc ", " a ")")) args)
         (:varargs node) (str (:varargs node) "(" (array-arg args) ")")
         :else (apply-template (:c node) args)))
@@ -446,20 +479,24 @@
     :try (emit-try node dest)
 
     (:prim-call :invoke)
-    (deliver dest (call-expr node))
+    (let [e (call-expr node)]
+      (when (and (= :return (first dest)) (seq (:sites *frame*))) (clear-unread! node))
+      (deliver dest e))
 
     (deliver dest (emit-expr node))))
 
 ;; ------------------------------------------------------------ functions
 
 (defn- emit-fn-body [node]
-  (let [sb (StringBuilder.)
+  (let [{node :node sites :sites} (if *stack-alloc* (escape/analyze-fn node) {:node node :sites {}})
+        sb (StringBuilder.)
         free (:order @(:free node))]
-    (binding [*sb* sb *indent* "" *at* (volatile! nil)]
+    (binding [*sb* sb *indent* "" *at* (volatile! nil) *frame* {:id (:id node) :sites sites}]
       (when (and (:file node) (:line node)) (vreset! *at* [(:file node) (:line node)]))
       (line "static V " (:id node) "(V self, int argc, V *argv) {")
       (indented
        (line "(void)self; (void)argv;")
+       (doseq [[site info] (sort sites)] (line (site-decl (:id node) site info)))
        (frame! (:frame-name node) (:file node) (:line node))
        (line "RT_POLL();")
        (doseq [[i v] (map-indexed vector free)]
@@ -498,9 +535,11 @@
 
 (defn emit-fn-create [node]
   (let [free (:order @(:free node))
-        t (tmp "fn")]
+        t (tmp "fn")
+        st (frame-site node)]
     (swap! *ctx* update :pending-fns (fnil conj []) node)
-    (line "V " t " = rt_make_fn(" (:id node) ", " (c-string (:name node)) ", " (count free) ");")
+    (line "V " t " = " (if st (str "rt_make_fn_at(" st ", ") "rt_make_fn(")
+          (:id node) ", " (c-string (:name node)) ", " (count free) ");")
     (doseq [[i v] (map-indexed vector free)]
       (line "FN_FREE(" t ", " i ") = " v ";"))
     t))

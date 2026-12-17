@@ -951,6 +951,24 @@ Key design points:
   (a form of locals clearing), and tail calls drop the caller's frame. A
   pipeline like `(reduce + (map f (filter p (range N))))` runs in constant
   memory.
+- **Values that never leave their function live in its frame.** An escape
+  analysis (`src/cclojure/escape.clj`) looks at each closure, vector
+  literal and map literal with constant keys that a function binds with
+  `let`. When every use of it is one that cannot keep it, it is built in
+  the function's C frame instead of the heap, and goes away with the
+  frame, as a C++ object owned by a `unique_ptr` in that scope would.
+  The uses that cannot keep it are: being bound to another local, being
+  tested by `if`, being called (`(f x)`, `(v 0)`, `(m :k)`), being the
+  map of `(:k m)`, and being the collection of `nth`, `get`, `count`,
+  `contains?`, `first`, `empty?` and the type predicates. Any other use
+  counts as escaping: returning it, passing it to a function (which could
+  keep it), putting it in a collection or a closure, `recur`, `throw`,
+  `def`. So `(let [[a b] [x y]] ...)`, `(let [{:keys [a]} {:a x}] ...)`
+  and local helper functions that are only called, never passed on, cost
+  no allocation. The frame is scanned with the stack, so what these values
+  hold stays alive. Before a tail call, the frame's values the call does
+  not use are cleared, so the frame keeps nothing alive while the call
+  runs. Setting `CCLJ_NO_STACK=1` while compiling turns this off.
 - **Programs run on a thread with a large stack** (512 MB reserved). Stack
   overflow is reported as `StackOverflowError`.
 

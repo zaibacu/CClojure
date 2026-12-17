@@ -613,7 +613,7 @@
 
 (def ^:private compiler-sources
   ["cclojure/prelude.clj" "cclojure/analyzer.clj" "cclojure/emit.clj" "cclojure/compiler.clj"
-   "cclojure/macros.clj" "cclojure/prims.clj" "cclojure/test_macros.clj"])
+   "cclojure/macros.clj" "cclojure/prims.clj" "cclojure/test_macros.clj" "cclojure/escape.clj"])
 
 (defn- runtime-sources
   "Every C file of the runtime: the hand-written runtime plus the compiled
@@ -657,7 +657,7 @@
   "Returns the directory holding the runtime headers and a compiled
   libcclj.a, building and caching it on first use."
   [{:keys [cc cflags debug]}]
-  (let [key (sha1 (str cc " " (str/join " " cflags) (when debug (str " debug " debug)) "\n"
+  (let [key (sha1 (str cc " " (str/join " " cflags) (when debug (str " debug " debug)) (when-not e/*stack-alloc* " no-stack") "\n"
                        (str/join (map #(slurp (io/resource (str "cclojure/runtime/" %))) runtime-files))
                        (str/join (map #(slurp (io/resource %)) compiler-sources))))
         cache (deps/cache-root)

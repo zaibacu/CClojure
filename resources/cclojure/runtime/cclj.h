@@ -427,6 +427,19 @@ V rt_exc_class(V e);
 /* ------------------------------------------------------------------ */
 V rt_make_fn(FnCode code, const char *name, int nfree);
 #define FN_FREE(f, i) (((Fn *)(f))->free[i])
+
+/* Values built in the frame of the function that makes them, when the
+   compiler proves they never leave it (cclojure.escape): the same objects
+   as rt_make_fn, rt_vector_n and rt_hash_map_n make, in `mem` (16-byte
+   aligned, of the size below) instead of the heap. The collector scans the
+   frame as part of the stack, so what they hold stays alive. */
+#define RT_HDR16(T) ((sizeof(T) + 15) & ~(size_t)15)
+#define RT_FN_AT_SIZE(n) (sizeof(Fn) + sizeof(V) * (size_t)(n))
+#define RT_VECTOR_AT_SIZE(n) (RT_HDR16(Vector) + sizeof(VBuf) + sizeof(V) * (size_t)(n))
+#define RT_AMAP_AT_SIZE(n) (sizeof(AMap) + sizeof(V) * (size_t)(n))
+V rt_make_fn_at(void *mem, FnCode code, const char *name, int nfree);
+V rt_vector_at(void *mem, int n, V *a);
+V rt_amap_at(void *mem, int n, V *a);      /* n/2 entries, keys distinct constants */
 V rt_call_other(V f, int argc, V *argv);
 static inline V rt_call(V f, int argc, V *argv) {
   if (IS_OBJ(f) && f->tag == T_FN) return ((Fn *)f)->code(f, argc, argv);
