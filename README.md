@@ -951,6 +951,28 @@ Key design points:
   (a form of locals clearing), and tail calls drop the caller's frame. A
   pipeline like `(reduce + (map f (filter p (range N))))` runs in constant
   memory.
+- **Numbers and booleans in C types.** A type inference
+  (`src/cclojure/types.clj`) finds the values of a function known to be
+  longs, doubles or booleans: literals, `^long` / `^double` parameters,
+  the results of arithmetic and comparisons on them, and loop locals every
+  `recur` keeps the type of. Those live in `int64_t`, `double` and `bool`
+  C variables, the arithmetic is C's, and a test like `(< i n)` is a C
+  comparison. A double then costs no allocation, and the C compiler
+  optimizes the loop as it would C. Values are boxed only where they meet
+  generic code: an argument to another function, a collection, the
+  function's result. The rules follow Clojure's: long op long is a long
+  (overflow throws), a double in it makes a double, `(/ 1 2)` is a ratio
+  so `/` of two longs stays generic, and `(= 1 1.0)` is false. Where the
+  generic operation would throw or do something special (overflow,
+  division by zero, a value out of range) it is called instead, so the
+  result or exception is the same.
+  A call, in the same namespace, of a function defined with `defn` gets a
+  version of that function compiled for its arguments' types, e.g.
+  `(dist 0.5 1.5 x 2.0)` with `x` a double calls a `dist` taking four
+  `double`s. The call checks that the var still holds that function, and
+  otherwise calls whatever it holds, so redefining it or `with-redefs`
+  works as before. Its result is boxed for the same reason.
+  Setting `CCLJ_NO_TYPES=1` while compiling turns this off.
 - **Values that never leave their function live in its frame.** An escape
   analysis (`src/cclojure/escape.clj`) looks at each closure, vector
   literal and map literal with constant keys that a function binds with
@@ -1024,7 +1046,9 @@ warm-up within the same run:
 
 | benchmark | native | JVM |
 | --- | --- | --- |
-| `(fib 30)` | 5 ms | 12 ms |
+| `(fib 30)` | 7 ms | 7 ms |
+| a loop of double arithmetic calling a 4-argument `defn` (2M iterations) | 54 ms | 59 ms |
+| Mandelbrot set, 300×300, up to 200 iterations | 17 ms | 18 ms |
 | `(reduce + (map sq (filter odd? (range 3e6))))` | ~180 ms | ~50 ms |
 | `(frequencies (map #(mod % 1000) (range 1e6)))` | ~150 ms | ~50 ms |
 

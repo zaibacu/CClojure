@@ -339,6 +339,7 @@
                       label (uniq "arity")
                       targets (cond-> fixed-c rest-c (conj rest-c))]
                   {:params fixed-c :rest rest-c :label label
+                   :ptags (mapv #(:tag (meta %)) fixed)
                    :body (binding [*fn-path* path]
                            (analyze-body body (assoc env :loop {:label label :targets targets})))}))
               arities)

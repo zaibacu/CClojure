@@ -501,8 +501,57 @@ static inline int rt_numcmp(V a, V b) {
 }
 static inline V rt_lt(V a, V b)  { return BOOL(rt_numcmp(a, b) < 0); }
 static inline V rt_gt(V a, V b)  { return BOOL(rt_numcmp(a, b) > 0); }
-static inline V rt_lte(V a, V b) { return BOOL(rt_numcmp(a, b) <= 0); }
-static inline V rt_gte(V a, V b) { return BOOL(rt_numcmp(a, b) >= 0); }
+/* NaN is neither less, equal nor greater: (<= 1.0 ##NaN) is false */
+static inline bool rt_nan_v(V a) { return IS_OBJ(a) && a->tag == T_DOUBLE && ((Double *)a)->d != ((Double *)a)->d; }
+static inline V rt_lte(V a, V b) { int c = rt_numcmp(a, b); return BOOL(c < 0 || (c == 0 && !rt_nan_v(a) && !rt_nan_v(b))); }
+static inline V rt_gte(V a, V b) { int c = rt_numcmp(a, b); return BOOL(c > 0 || (c == 0 && !rt_nan_v(a) && !rt_nan_v(b))); }
+
+/* Typed arithmetic, for values the compiler knows to be longs or doubles
+   (cclojure.types). Each does in C what the generic operation does; where
+   that one would do something else (overflow, division by zero, a value
+   out of range) it is called, so the exception, or result, is the same. */
+V rt_quot(V a, V b);
+V rt_rem(V a, V b);
+V rt_mod(V a, V b);
+V rt_neg(V a);
+V rt_abs(V a);
+V rt_cast_long(V x);
+static inline V rt_box_long(int64_t n) { return n >= FIX_MIN && n <= FIX_MAX ? FIX(n) : rt_from_i64(n); }
+static inline int64_t rt_l_add(int64_t a, int64_t b) {
+  int64_t r;
+  if (__builtin_expect(__builtin_add_overflow(a, b, &r), 0)) return rt_to_i64(rt_add(rt_box_long(a), rt_box_long(b)));
+  return r;
+}
+static inline int64_t rt_l_sub(int64_t a, int64_t b) {
+  int64_t r;
+  if (__builtin_expect(__builtin_sub_overflow(a, b, &r), 0)) return rt_to_i64(rt_sub(rt_box_long(a), rt_box_long(b)));
+  return r;
+}
+static inline int64_t rt_l_mul(int64_t a, int64_t b) {
+  int64_t r;
+  if (__builtin_expect(__builtin_mul_overflow(a, b, &r), 0)) return rt_to_i64(rt_mul(rt_box_long(a), rt_box_long(b)));
+  return r;
+}
+static inline int64_t rt_l_neg(int64_t a) { return a == INT64_MIN ? rt_to_i64(rt_neg(rt_box_long(a))) : -a; }
+static inline int64_t rt_l_abs(int64_t a) { return a == INT64_MIN ? rt_to_i64(rt_abs(rt_box_long(a))) : a < 0 ? -a : a; }
+#define RT_L_DIVOK(a, b) ((b) != 0 && !((b) == -1 && (a) == INT64_MIN))
+static inline int64_t rt_l_quot(int64_t a, int64_t b) {
+  return RT_L_DIVOK(a, b) ? a / b : rt_to_i64(rt_quot(rt_box_long(a), rt_box_long(b)));
+}
+static inline int64_t rt_l_rem(int64_t a, int64_t b) {
+  return RT_L_DIVOK(a, b) ? a % b : rt_to_i64(rt_rem(rt_box_long(a), rt_box_long(b)));
+}
+static inline int64_t rt_l_mod(int64_t a, int64_t b) {
+  if (!RT_L_DIVOK(a, b)) return rt_to_i64(rt_mod(rt_box_long(a), rt_box_long(b)));
+  int64_t r = a % b;
+  return r != 0 && ((r < 0) != (b < 0)) ? r + b : r;
+}
+/* (long d): in range, truncated; else (NaN too) as the generic one does */
+static inline int64_t rt_d2l(double d) {
+  return d >= -9223372036854775808.0 && d < 9223372036854775808.0 ? (int64_t)d
+       : rt_to_i64(rt_cast_long(rt_from_double(d)));
+}
+static inline double rt_d_signum(double d) { return d > 0 ? 1 : d < 0 ? -1 : d; }
 V rt_numeq(V a, V b);
 V rt_add_n(int n, V *a);
 V rt_mul_n(int n, V *a);

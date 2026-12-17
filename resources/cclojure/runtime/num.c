@@ -771,6 +771,7 @@ enum { C_LONG, C_BIG, C_RATIO, C_DEC, C_DOUBLE };     /* of two kinds the later 
 
 static void not_number(V v) __attribute__((noreturn));
 static void not_number(V v) {
+  if (v == NIL) rt_error("java.lang.NullPointerException", "Cannot use nil as a number");   /* as the JVM's unboxing */
   Buf b = {0};
   rt_print_plain(&b, v, true);
   buf_putc(&b, 0);
@@ -1092,7 +1093,7 @@ V rt_quot(V a, V b) {
   switch (c) {
   case C_LONG: {
     int64_t x = rt_to_i64(a), y = rt_to_i64(b);
-    CHK(x == INT64_MIN && y == -1);
+    if (y == -1) return rt_from_i64((int64_t)(0 - (uint64_t)x));   /* Java's /: MIN_VALUE / -1 is MIN_VALUE */
     return rt_from_i64(x / y);
   }
   case C_BIG: return as_int(z_div(z_norm(a), z_norm(b)));

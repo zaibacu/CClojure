@@ -34,6 +34,7 @@ static void out_of_range(const char *what, V x) {
 
 /* The long of x for a checked cast: chars give their code. */
 static int64_t cast_long(V x) {
+  if (x == NIL) rt_error("java.lang.NullPointerException", "Cannot use nil as a number");
   if (rt_type(x) == T_CHAR) return ((Char *)x)->cp;
   if (rt_type(x) == T_DOUBLE) {
     double d = ((Double *)x)->d;

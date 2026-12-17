@@ -1,12 +1,12 @@
-{"exception" ["Exception in thread \"main\" java.lang.ClassCastException"
+{"exception" ["Exception in thread \"main\" java.lang.NullPointerException"
               "\tat my-app.crash/price (test/debug/crash.clj:13)"
               "\tat clojure.core/map/fn (cclojure/prelude.clj:"
               "\tat my-app.crash/total (test/debug/crash.clj:15)"
               "\tat my-app.crash/-main (test/debug/crash.clj:24)"]
  ;; the frames of what was caught are gone: -main comes right after
- "caught" ["java.lang.ClassCastException" "\tat my-app.crash/-main (test/debug/crash.clj:26)"]
+ "caught" ["java.lang.NullPointerException" "\tat my-app.crash/-main (test/debug/crash.clj:26)"]
  "cause" ["ExceptionInfo: wrapped {:x 1}" "\tat my-app.crash/-main (test/debug/crash.clj:27)"
-          "Caused by: java.lang.ClassCastException" "\tat my-app.crash/price (test/debug/crash.clj:13)"]
+          "Caused by: java.lang.NullPointerException" "\tat my-app.crash/price (test/debug/crash.clj:13)"]
  "method" ["\tat my-app.crash/Sq.area (test/debug/crash.clj:9)"]
  "multi" ["\tat my-app.crash/cost :big (test/debug/crash.clj:11)"]
  "thread" ["Exception in thread \"Thread-0\"" "\tat my-app.crash/price (" "\tat my-app.crash/-main/fn (test/debug/crash.clj:30)"]
