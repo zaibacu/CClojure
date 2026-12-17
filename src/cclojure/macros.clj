@@ -160,7 +160,7 @@
                     seq-step (list 'recur (list (cc 'next) s2) nil 0 0)]
                 (list (cc 'loop) [s (list (cc 'seq) coll) c nil n 0 i 0]
                       (list 'if (list (cc '<) i n)
-                            (list (cc 'let) [bind (list (cc 'nth) c i)] (wrap chunk-step))
+                            (list (cc 'let) [bind (list (cc 'chunk-nth*) c i)] (wrap chunk-step))
                             (list (cc 'let) [s2 (list (cc 'seq) s)]
                                   (list 'if s2
                                         (list 'if (list (cc 'chunked-seq?) s2)

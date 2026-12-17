@@ -103,8 +103,27 @@ typedef struct { Obj h; V first; V rest; int64_t count; } Cons;
    others wait) or LAZY_DONE. */
 typedef struct { Obj h; V fn; V val; int64_t realized; } Lazy;
 enum { LAZY_NEW = 0, LAZY_DONE = 1, LAZY_BUSY = 2 };
-typedef struct { Obj h; int64_t cap; int64_t fill; V items[]; } VBuf;
-typedef struct { Obj h; int64_t count; VBuf *buf; } Vector;
+/* A persistent vector, as Clojure's: its last 32 items or fewer are in the
+   tail (buf), those before in a trie of 32-wide nodes (root, NULL while
+   there are none; its levels shift / 5). Nodes and leaves are VBufs of 32.
+   A tail is shared by the versions made from it: conj appends in place
+   when no other version has claimed the slot (fill). A VBuf's edit is the
+   transient that may change it in place. */
+typedef struct { Obj h; int64_t cap; int64_t fill; V edit; V items[]; } VBuf;
+typedef struct { Obj h; int64_t count; VBuf *buf; V root; int64_t shift; } Vector;
+static inline int64_t rt_vec_tailoff(int64_t count) { return count < 32 ? 0 : ((count - 1) >> 5) << 5; }
+/* the leaf (or the tail) holding item i, which is its [i & 31] */
+static inline VBuf *rt_vleaf(int64_t count, int64_t shift, V root, VBuf *tail, int64_t i) {
+  if (i >= rt_vec_tailoff(count)) return tail;
+  VBuf *n = (VBuf *)root;
+  for (int64_t s = shift; s > 0; s -= 5) n = (VBuf *)n->items[(i >> s) & 31];
+  return n;
+}
+static inline V *rt_vec_leaf(V v, int64_t i) {
+  Vector *x = (Vector *)v;
+  return rt_vleaf(x->count, x->shift, x->root, x->buf, i)->items;
+}
+static inline V rt_vec_nth(V v, int64_t i) { return rt_vec_leaf(v, i)[i & 31]; }
 /* A vector's seq, and a chunked seq: vec's items from i to end, then more
    (a seq, a lazy seq or nil). Chunks are of up to 32 items, at vec's
    multiples of 32 (chunk-first, chunk-rest). */
@@ -123,36 +142,48 @@ V rt_editable_p(V c);
 V rt_seq(V c);
 V rt_first(V c);
 V rt_next(V c);
-/* A walk over a seq that steps through a chunk by index, without making a
-   seq for each item: for (RtCur c = rt_cur_of(coll); rt_cur_more(&c); rt_cur_step(&c)) */
-typedef struct { V s; V *items; int64_t i, end; } RtCur;
+/* A walk over a seq that steps through a vector's leaves by pointer,
+   without making a seq for each item:
+     for (RtCur c = rt_cur_of(coll); rt_cur_more(&c); rt_cur_step(&c)) */
+typedef struct { V s; V *p, *pend; int64_t i, end; } RtCur;
+static inline void rt_cur_leaf(RtCur *c) {     /* p at item i of the VSeq s */
+  V *leaf = rt_vec_leaf(((VSeq *)c->s)->vec, c->i);
+  int64_t n = 32 - (c->i & 31);
+  if (n > c->end - c->i) n = c->end - c->i;
+  c->p = leaf + (c->i & 31); c->pend = c->p + n;
+}
 static inline void rt_cur_load(RtCur *c) {
   if (c->s && rt_type(c->s) == T_VSEQ) {
-    VSeq *v = (VSeq *)c->s;
-    c->items = ((Vector *)v->vec)->buf->items; c->i = v->i; c->end = v->end;
-  } else c->items = NULL;
+    c->i = ((VSeq *)c->s)->i; c->end = ((VSeq *)c->s)->end;
+    rt_cur_leaf(c);
+  } else c->p = NULL;
 }
-static inline RtCur rt_cur_of(V coll) { RtCur c = {rt_seq(coll), NULL, 0, 0}; rt_cur_load(&c); return c; }
+static inline RtCur rt_cur_of(V coll) { RtCur c = {rt_seq(coll), NULL, NULL, 0, 0}; rt_cur_load(&c); return c; }
 static inline bool rt_cur_more(RtCur *c) { return c->s != NIL; }
-static inline V rt_cur_get(RtCur *c) { return c->items ? c->items[c->i] : rt_first(c->s); }
+static inline V rt_cur_get(RtCur *c) { return c->p ? *c->p : rt_first(c->s); }
 static inline void rt_cur_step(RtCur *c) {
-  if (c->items) {
-    if (++c->i < c->end) return;
+  if (c->p) {
+    c->i++;
+    if (++c->p < c->pend) return;
+    if (c->i < c->end) { rt_cur_leaf(c); return; }
     c->s = rt_seq(((VSeq *)c->s)->more);
   } else c->s = rt_next(c->s);
   rt_cur_load(c);
 }
 
-/* item i of a chunk-first, i known to be in it (map, filter and keep) */
+/* item i of a chunk-first (which is within one leaf), i known to be in it
+   (map, filter and keep) */
 static inline V rt_chunk_nth(V c, V i) {
-  return ((Vector *)((VSeq *)c)->vec)->buf->items[((VSeq *)c)->i + FIXVAL(i)];
+  VSeq *s = (VSeq *)c;
+  return rt_vec_leaf(s->vec, s->i)[(s->i & 31) + FIXVAL(i)];
 }
-/* A transient. A vector's items are buf's first `count`, and the buffer is
-   no one else's once `owned`; a map or set is `coll`, the persistent one as
-   it is by now; an array map has room for `count`. TR_DONE after
+/* A transient. A vector is count, buf (the tail), root and shift as in a
+   Vector; the nodes whose edit is the transient are its to change. A map
+   or set is `coll`, the persistent one as it is by now, `owned` once it is
+   the transient's copy; an array map has room for `count`. TR_DONE after
    persistent!. */
 enum { TR_VECTOR, TR_COLL, TR_DONE };
-typedef struct { Obj h; V coll; VBuf *buf; int64_t count; int64_t kind; bool owned; } Transient;
+typedef struct { Obj h; V coll; VBuf *buf; int64_t count; int64_t kind; bool owned; V root; int64_t shift; } Transient;
 typedef struct { Obj h; int64_t count; V kvs[]; } AMap;
 typedef struct { Obj h; int64_t count; V root; bool has_nil; V nil_val; } HMap;
 /* 2 slots per entry. edit: the transient (or builder) that made the node

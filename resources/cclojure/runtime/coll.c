@@ -15,50 +15,169 @@ static void bad_type(const char *op, V v) {
 static VBuf *vbuf_new(int64_t cap) {
   if (cap < 4) cap = 4;
   VBuf *b = rt_alloc(sizeof(VBuf) + sizeof(V) * (size_t)cap);
-  b->h.tag = T_VBUF; b->cap = cap; b->fill = 0;
+  b->h.tag = T_VBUF; b->cap = cap; b->fill = 0; b->edit = NIL;
   return b;
 }
-static V vec_make(VBuf *b, int64_t n) {
+static V vec_new(int64_t count, VBuf *tail, V root, int64_t shift) {
   Vector *v = NEW(Vector, T_VECTOR);
-  v->buf = b; v->count = n;
+  v->count = count; v->buf = tail; v->root = root; v->shift = shift;
   return (V)v;
 }
-V rt_vec_from_array(int64_t n, V *items) {
-  VBuf *b = vbuf_new(n);
-  if (n) memcpy(b->items, items, sizeof(V) * (size_t)n);
-  b->fill = n;
-  return vec_make(b, n);
-}
+/* a vector of no more than 32 items: all in the tail */
+static V vec_make(VBuf *b, int64_t n) { return vec_new(n, b, NIL, 5); }
 static V empty_vector(void) { return vec_make(vbuf_new(4), 0); }
 
-/* Vectors share an append-only buffer: conj appends in place when this
- * vector owns the tail of the buffer, so building vectors is amortised O(1)
- * while older versions stay valid (they only see their first `count` items). */
+/* -- the trie. A node (or leaf) is a VBuf of 32; fill 32 so that no conj
+   claims a slot in a leaf that becomes a tail again (pop). */
+static VBuf *vnode_new(V edit) {
+  VBuf *n = vbuf_new(32);
+  n->fill = 32; n->edit = edit;
+  return n;
+}
+/* node as edit's to change: itself if it is (edit not NIL), else a copy
+   that is (a new node for NULL) */
+static VBuf *vnode_editable(VBuf *n, V edit) {
+  if (n && edit != NIL && n->edit == edit) return n;
+  VBuf *c = vnode_new(edit);
+  if (n) memcpy(c->items, n->items, sizeof(V) * 32);
+  return c;
+}
+static V new_path(V edit, int64_t level, V node) {
+  if (level == 0) return node;
+  VBuf *r = vnode_new(edit);
+  r->items[0] = new_path(edit, level - 5, node);
+  return (V)r;
+}
+static V push_tail(V edit, int64_t count, int64_t level, VBuf *parent, V leaf) {
+  int64_t sub = ((count - 1) >> level) & 31;
+  V child = parent ? parent->items[sub] : NIL;
+  VBuf *r = vnode_editable(parent, edit);
+  r->items[sub] = level == 5 ? leaf
+                : child ? push_tail(edit, count, level - 5, (VBuf *)child, leaf)
+                        : new_path(edit, level - 5, leaf);
+  return (V)r;
+}
+/* the full tail of a vector of count items into its trie (root, shift) */
+static void vec_push_tail(V edit, int64_t count, V *root, int64_t *shift, VBuf *tail) {
+  if ((count >> 5) > ((int64_t)1 << *shift)) {        /* the root is full: one level more */
+    VBuf *r = vnode_new(edit);
+    r->items[0] = *root;
+    r->items[1] = new_path(edit, *shift, (V)tail);
+    *root = (V)r; *shift += 5;
+  } else *root = push_tail(edit, count, *shift, (VBuf *)*root, (V)tail);
+}
+static V do_assoc(V edit, int64_t level, VBuf *node, int64_t i, V x) {
+  VBuf *r = vnode_editable(node, edit);
+  if (level == 0) r->items[i & 31] = x;
+  else {
+    int64_t sub = (i >> level) & 31;
+    r->items[sub] = do_assoc(edit, level - 5, (VBuf *)r->items[sub], i, x);
+  }
+  return (V)r;
+}
+/* the trie without its last leaf, for a vector of count items; NIL when
+   nothing is left */
+static V pop_tail(V edit, int64_t count, int64_t level, VBuf *node) {
+  int64_t sub = ((count - 2) >> level) & 31;
+  if (level > 5) {
+    V child = pop_tail(edit, count, level - 5, (VBuf *)node->items[sub]);
+    if (child == NIL && sub == 0) return NIL;
+    VBuf *r = vnode_editable(node, edit);
+    r->items[sub] = child;
+    return (V)r;
+  }
+  if (sub == 0) return NIL;
+  VBuf *r = vnode_editable(node, edit);
+  r->items[sub] = NIL;
+  return (V)r;
+}
+/* after pop_tail: a root with a single child gives way to it */
+static void trim_root(V *root, int64_t *shift) {
+  if (*root == NIL) *shift = 5;
+  else if (*shift > 5 && ((VBuf *)*root)->items[1] == NIL) {
+    *root = ((VBuf *)*root)->items[0];
+    *shift -= 5;
+  }
+}
+
+/* A vector of n items: leaves of 32 copied, the trie built in place (its
+   nodes are the vector's until it is returned) */
+V rt_vec_from_array(int64_t n, V *items) {
+  if (n <= 32) {
+    VBuf *b = vbuf_new(n);
+    if (n) memcpy(b->items, items, sizeof(V) * (size_t)n);
+    b->fill = n;
+    return vec_make(b, n);
+  }
+  Vector *v = (Vector *)vec_new(n, NULL, NIL, 5);
+  int64_t toff = rt_vec_tailoff(n);
+  for (int64_t at = 0; at < toff; at += 32) {
+    VBuf *leaf = vnode_new((V)v);
+    memcpy(leaf->items, items + at, sizeof(V) * 32);
+    vec_push_tail((V)v, at + 32, &v->root, &v->shift, leaf);
+  }
+  VBuf *tail = vbuf_new(32);
+  memcpy(tail->items, items + toff, sizeof(V) * (size_t)(n - toff));
+  tail->fill = n - toff;
+  v->buf = tail;
+  return (V)v;
+}
+
+/* conj appends in place to the tail when this vector owns its end (no other
+   version has claimed the slot), so building vectors is cheap while older
+   versions stay valid (they only see their first `count` items). A full
+   tail goes into the trie, which copies one path. */
 static V vec_conj(V vv, V x) {
   Vector *v = (Vector *)vv;
+  int64_t n = v->count, tn = n - rt_vec_tailoff(n);
   VBuf *b = v->buf;
-  int64_t n = v->count;
-  /* claim the slot after our last item, unless another version did */
-  if (n < b->cap && __atomic_load_n(&b->fill, __ATOMIC_RELAXED) == n &&
-      __atomic_compare_exchange_n(&b->fill, &n, n + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-    b->items[n] = x;
-    return vec_make(b, n + 1);
+  if (tn < 32) {
+    int64_t f = tn;
+    if (tn < b->cap && __atomic_load_n(&b->fill, __ATOMIC_RELAXED) == tn &&
+        __atomic_compare_exchange_n(&b->fill, &f, tn + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+      b->items[tn] = x;
+      return vec_new(n + 1, b, v->root, v->shift);
+    }
+    VBuf *nb = vbuf_new(tn < 4 ? 8 : tn >= 16 ? 32 : tn * 2);
+    memcpy(nb->items, b->items, sizeof(V) * (size_t)tn);
+    nb->items[tn] = x;
+    nb->fill = tn + 1;
+    return vec_new(n + 1, nb, v->root, v->shift);
   }
-  VBuf *nb = vbuf_new(v->count < 4 ? 8 : v->count * 2);
-  memcpy(nb->items, b->items, sizeof(V) * (size_t)v->count);
-  nb->items[v->count] = x;
-  nb->fill = v->count + 1;
-  return vec_make(nb, v->count + 1);
+  V root = v->root;
+  int64_t shift = v->shift;
+  vec_push_tail(NIL, n, &root, &shift, b);
+  VBuf *nb = vbuf_new(32);
+  nb->items[0] = x;
+  nb->fill = 1;
+  return vec_new(n + 1, nb, root, shift);
 }
 static V vec_assoc(V vv, int64_t i, V x) {
   Vector *v = (Vector *)vv;
   if (i == v->count) return vec_conj(vv, x);
   if (i < 0 || i > v->count) rt_error("java.lang.IndexOutOfBoundsException", "Index %lld out of bounds for length %lld", (long long)i, (long long)v->count);
-  VBuf *nb = vbuf_new(v->count);
-  memcpy(nb->items, v->buf->items, sizeof(V) * (size_t)v->count);
-  nb->items[i] = x;
-  nb->fill = v->count;
-  return vec_make(nb, v->count);
+  int64_t toff = rt_vec_tailoff(v->count);
+  if (i >= toff) {
+    int64_t tn = v->count - toff;
+    VBuf *nb = vbuf_new(tn < 4 ? 8 : tn >= 16 ? 32 : tn * 2);
+    memcpy(nb->items, v->buf->items, sizeof(V) * (size_t)tn);
+    nb->items[i - toff] = x;
+    nb->fill = tn;
+    return vec_new(v->count, nb, v->root, v->shift);
+  }
+  return vec_new(v->count, v->buf, do_assoc(NIL, v->shift, (VBuf *)v->root, i, x), v->shift);
+}
+static V vec_pop(V vv) {
+  Vector *v = (Vector *)vv;
+  int64_t n = v->count;
+  if (!n) rt_error("java.lang.IllegalStateException", "Can't pop empty vector");
+  if (n == 1) return empty_vector();
+  if (n - rt_vec_tailoff(n) > 1) return vec_new(n - 1, v->buf, v->root, v->shift);   /* the tail, shared */
+  VBuf *tail = rt_vleaf(n, v->shift, v->root, v->buf, n - 2);
+  V root = pop_tail(NIL, n, v->shift, (VBuf *)v->root);
+  int64_t shift = v->shift;
+  trim_root(&root, &shift);
+  return vec_new(n - 1, tail, root, shift);
 }
 static V vseq_make(V vec, int64_t i, int tag) {
   VSeq *s = NEW(VSeq, (uint32_t)tag);
@@ -104,8 +223,12 @@ V rt_chunk_buffer(V n) {
 }
 V rt_chunk_append(V bv, V x) {
   Vector *v = (Vector *)bv;
-  if (v->count == v->buf->cap) {                    /* past its capacity: as a vector grows */
-    VBuf *nb = vbuf_new(v->buf->cap * 2);
+  if (v->count >= 32) {                             /* past a chunk: as a vector grows */
+    *v = *(Vector *)vec_conj(bv, x);
+    return NIL;
+  }
+  if (v->count == v->buf->cap) {
+    VBuf *nb = vbuf_new(v->buf->cap * 2 > 32 ? 32 : v->buf->cap * 2);
     memcpy(nb->items, v->buf->items, sizeof(V) * (size_t)v->count);
     v->buf = nb;
   }
@@ -799,9 +922,8 @@ V rt_first(V c) {
   switch (rt_type(c)) {
   case T_NIL: case T_EMPTY: return NIL;
   case T_CONS: return ((Cons *)c)->first;
-  case T_VSEQ: return ((Vector *)((VSeq *)c)->vec)->buf->items[((VSeq *)c)->i];
-  case T_RSEQ: return ((Vector *)((VSeq *)c)->vec)->buf->items[((VSeq *)c)->i];
-  case T_VECTOR: return ((Vector *)c)->count ? ((Vector *)c)->buf->items[0] : NIL;
+  case T_VSEQ: case T_RSEQ: return rt_vec_nth(((VSeq *)c)->vec, ((VSeq *)c)->i);
+  case T_VECTOR: return ((Vector *)c)->count ? rt_vec_nth(c, 0) : NIL;
   case T_INSTANCE: if (rt_iflags(c) & IF_SEQ) return rt_icall(c, IM_first, "clojure.lang.ISeq", 0); break;
   }
   V s = rt_seq(c);
@@ -894,7 +1016,7 @@ V rt_count(V c) { return FIX(rt_count_c(c)); }
 static V tr_view(V x) {
   Transient *t = (Transient *)x;
   if (t->kind == TR_DONE) rt_error("java.lang.IllegalAccessError", "Transient used after persistent! call");
-  return t->kind == TR_VECTOR ? vec_make(t->buf, t->count) : t->coll;
+  return t->kind == TR_VECTOR ? vec_new(t->count, t->buf, t->root, t->shift) : t->coll;
 }
 
 static V nth_impl(V c, V iv, V nf, bool has_nf) {
@@ -903,7 +1025,7 @@ static V nth_impl(V c, V iv, V nf, bool has_nf) {
   case T_NIL: return has_nf ? nf : NIL;
   case T_VECTOR: {
     Vector *v = (Vector *)c;
-    if (i >= 0 && i < v->count) return v->buf->items[i];
+    if (i >= 0 && i < v->count) return rt_vec_nth(c, i);
     break;
   }
   case T_ARRAY: {
@@ -927,7 +1049,8 @@ static V nth_impl(V c, V iv, V nf, bool has_nf) {
   }
   case T_TRANSIENT: {
     Transient *t = (Transient *)c;
-    if (t->kind == TR_VECTOR && i >= 0 && i < t->count) return t->buf->items[i];
+    if (t->kind == TR_VECTOR && i >= 0 && i < t->count)
+      return rt_vleaf(t->count, t->shift, t->root, t->buf, i)->items[i & 31];
     if (t->kind != TR_VECTOR) { tr_view(c); bad_type("nth", c); }
     break;
   }
@@ -940,7 +1063,7 @@ static V nth_impl(V c, V iv, V nf, bool has_nf) {
     /* fall through: by its seq */
   case T_VSEQ:                                        /* a chunk */
     if (rt_type(c) == T_VSEQ && i >= 0 && i < ((VSeq *)c)->end - ((VSeq *)c)->i)
-      return ((Vector *)((VSeq *)c)->vec)->buf->items[((VSeq *)c)->i + i];
+      return rt_vec_nth(((VSeq *)c)->vec, ((VSeq *)c)->i + i);
     /* fall through */
   default: {
     if (i >= 0) {
@@ -948,7 +1071,7 @@ static V nth_impl(V c, V iv, V nf, bool has_nf) {
       for (V s = rt_seq(c); s;) {
         if (rt_type(s) == T_VSEQ) {                   /* a chunk at a time */
           VSeq *v = (VSeq *)s;
-          if (k < v->end - v->i) return ((Vector *)v->vec)->buf->items[v->i + k];
+          if (k < v->end - v->i) return rt_vec_nth(v->vec, v->i + k);
           k -= v->end - v->i;
           s = rt_seq(v->more);
           continue;
@@ -1073,16 +1196,17 @@ V rt_vector_at(void *mem, int n, V *a) {
   memset(mem, 0, RT_VECTOR_AT_SIZE(n));
   Vector *v = mem;
   VBuf *b = (VBuf *)((char *)mem + RT_HDR16(Vector));
-  b->h.tag = T_VBUF; b->cap = n; b->fill = n;
-  memcpy(b->items, a, sizeof(V) * (size_t)n);
-  v->h.tag = T_VECTOR; v->buf = b; v->count = n;
+  b->h.tag = T_VBUF; b->cap = n; b->fill = n; b->edit = NIL;
+  memcpy(b->items, a, sizeof(V) * (size_t)n);                /* n <= 32: all in the tail */
+  v->h.tag = T_VECTOR; v->buf = b; v->count = n; v->root = NIL; v->shift = 5;
   return (V)v;
 }
+static void tr_push(Transient *t, V x);
 V rt_vec(V c) {
   if (rt_type(c) == T_VECTOR) return rt_put_meta(c, NIL);
-  V v = empty_vector();
-  for (RtCur q = rt_cur_of(c); rt_cur_more(&q); rt_cur_step(&q)) v = vec_conj(v, rt_cur_get(&q));
-  return v;
+  V t = rt_transient(empty_vector());              /* its nodes change in place */
+  for (RtCur q = rt_cur_of(c); rt_cur_more(&q); rt_cur_step(&q)) tr_push((Transient *)t, rt_cur_get(&q));
+  return rt_persistent(t);
 }
 
 V rt_get3(V m, V k, V nf) {
@@ -1106,7 +1230,7 @@ V rt_get3(V m, V k, V nf) {
     if (rt_type(k = rt_num_norm(k)) != T_LONG) return nf;
     int64_t i = rt_to_i64(k);
     Vector *v = (Vector *)m;
-    return (i >= 0 && i < v->count) ? v->buf->items[i] : nf;
+    return (i >= 0 && i < v->count) ? rt_vec_nth(m, i) : nf;
   }
   case T_TRANSIENT: return rt_get3(tr_view(m), k, nf);
   case T_STRING: {
@@ -1257,7 +1381,7 @@ V rt_val(V e) {
 V rt_peek(V c) {
   switch (rt_type(c)) {
   case T_NIL: return NIL;
-  case T_VECTOR: { Vector *v = (Vector *)c; return v->count ? v->buf->items[v->count - 1] : NIL; }
+  case T_VECTOR: { Vector *v = (Vector *)c; return v->count ? rt_vec_nth(c, v->count - 1) : NIL; }
   case T_EMPTY: return NIL;
   case T_CONS: return ((Cons *)c)->first;
   case T_QUEUE: return rt_first(((Queue *)c)->front);
@@ -1268,11 +1392,7 @@ V rt_peek(V c) {
 static V pop_plain(V c) {
   switch (rt_type(c)) {
   case T_NIL: return NIL;
-  case T_VECTOR: {
-    Vector *v = (Vector *)c;
-    if (!v->count) rt_error("java.lang.IllegalStateException", "Can't pop empty vector");
-    return vec_make(v->buf, v->count - 1);
-  }
+  case T_VECTOR: return vec_pop(c);
   case T_EMPTY: rt_error("java.lang.IllegalStateException", "Can't pop empty list");
   case T_CONS: { V r = ((Cons *)c)->rest; return r ? r : EMPTY_V; }
   case T_QUEUE: return queue_pop(c);
@@ -1311,6 +1431,7 @@ V rt_transient(V c) {
     if (c->aux == RT_MAP_ENTRY) break;
     t = NEW(Transient, T_TRANSIENT);
     t->kind = TR_VECTOR; t->buf = ((Vector *)c)->buf; t->count = ((Vector *)c)->count;
+    t->root = ((Vector *)c)->root; t->shift = ((Vector *)c)->shift;
     return (V)t;
   case T_AMAP: case T_HMAP: case T_SET:
     t = NEW(Transient, T_TRANSIENT);
@@ -1329,33 +1450,47 @@ static Transient *tr_open(V x, const char *cls) {
 V rt_persistent(V x) {
   Transient *t = tr_open(x, "clojure.lang.ITransientCollection");
   V r = tr_view(x);
-  t->kind = TR_DONE; t->coll = NIL; t->buf = NULL;
+  t->kind = TR_DONE; t->coll = NIL; t->buf = NULL; t->root = NIL;
   return r;
 }
 
-/* the buffer made the transient's own, with room for `cap` items */
-static void tr_own(Transient *t, int64_t cap) {
-  if (t->owned && cap <= t->buf->cap) return;
-  VBuf *b = vbuf_new(cap);
-  memcpy(b->items, t->buf->items, sizeof(V) * (size_t)t->count);
-  b->fill = t->count;
-  t->buf = b; t->owned = true;
+/* the transient's tail made its own (edit), the same items */
+static VBuf *tr_tail(Transient *t) {
+  if (t->buf->edit == (V)t) return t->buf;
+  int64_t tn = t->count - rt_vec_tailoff(t->count);
+  VBuf *b = vbuf_new(32);
+  b->edit = (V)t;
+  memcpy(b->items, t->buf->items, sizeof(V) * (size_t)tn);
+  b->fill = tn;
+  return t->buf = b;
 }
 static void tr_push(Transient *t, V x) {
-  int64_t n = t->count;
+  int64_t n = t->count, tn = n - rt_vec_tailoff(n);
   VBuf *b = t->buf;
-  /* a buffer shared with the vector it came from: claim the slot after the
-     last item, as conj does, unless another version did. The slots claimed
-     are ours alone, so (into v xs) does not copy v. */
-  if (!t->owned && n < b->cap && __atomic_load_n(&b->fill, __ATOMIC_RELAXED) == n &&
-      __atomic_compare_exchange_n(&b->fill, &n, n + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-    b->items[n] = x;
+  if (tn < 32) {
+    /* a tail shared with the vector it came from: claim the slot after the
+       last item, as conj does, unless another version did. The slots
+       claimed are ours alone, so (into v xs) does not copy v's tail. */
+    int64_t f = tn;
+    if (b->edit != (V)t && tn < b->cap && __atomic_load_n(&b->fill, __ATOMIC_RELAXED) == tn &&
+        __atomic_compare_exchange_n(&b->fill, &f, tn + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+      b->items[tn] = x;
+      t->count = n + 1;
+      return;
+    }
+    b = tr_tail(t);
+    b->items[tn] = x;
+    b->fill = tn + 1;
     t->count = n + 1;
     return;
   }
-  if (!t->owned || n == t->buf->cap) tr_own(t, n < 8 ? 16 : n * 2);
-  t->buf->items[n] = x;
-  t->buf->fill = t->count = n + 1;
+  vec_push_tail((V)t, n, &t->root, &t->shift, b);   /* nodes that are the transient's change in place */
+  VBuf *nb = vbuf_new(32);
+  nb->edit = (V)t;
+  nb->items[0] = x;
+  nb->fill = 1;
+  t->buf = nb;
+  t->count = n + 1;
 }
 
 /* An entry put into a transient map. An array map that is full goes on as
@@ -1413,8 +1548,9 @@ V rt_assoc_b(V x, V k, V v) {
     if (i == t->count) tr_push(t, v);
     else {
       if (i < 0 || i > t->count) rt_error("java.lang.IndexOutOfBoundsException", "Index %lld out of bounds for length %lld", (long long)i, (long long)t->count);
-      tr_own(t, t->count);
-      t->buf->items[i] = v;
+      int64_t toff = rt_vec_tailoff(t->count);
+      if (i >= toff) tr_tail(t)->items[i - toff] = v;
+      else t->root = do_assoc(x, t->shift, (VBuf *)t->root, i, v);
     }
   } else if (rt_type(t->coll) == T_SET) cannot_cast(x, "clojure.lang.ITransientAssociative");
   else return tr_map_put(x, k, v);
@@ -1460,9 +1596,18 @@ V rt_disj_b_n(int n, V *a) {
 V rt_pop_b(V x) {
   Transient *t = tr_open(x, "clojure.lang.ITransientVector");
   if (t->kind != TR_VECTOR) cannot_cast(x, "clojure.lang.ITransientVector");
-  if (!t->count) rt_error("java.lang.IllegalStateException", "Can't pop empty vector");
-  t->count--;
-  if (t->owned) { t->buf->items[t->count] = NIL; t->buf->fill = t->count; }
+  int64_t n = t->count;
+  if (!n) rt_error("java.lang.IllegalStateException", "Can't pop empty vector");
+  int64_t tn = n - rt_vec_tailoff(n);
+  if (n == 1 || tn > 1) {
+    t->count = n - 1;
+    if (t->buf->edit == x) { t->buf->items[tn - 1] = NIL; t->buf->fill = tn - 1; }
+    return x;
+  }
+  t->buf = rt_vleaf(n, t->shift, t->root, t->buf, n - 2);
+  t->root = pop_tail(x, n, t->shift, (VBuf *)t->root);
+  trim_root(&t->root, &t->shift);
+  t->count = n - 1;
   return x;
 }
 
@@ -1470,8 +1615,17 @@ V rt_subvec3(V v, V s, V e) {
   if (rt_type(v) != T_VECTOR) bad_type("subvec", v);
   int64_t a = rt_to_i64(s), b = rt_to_i64(e), n = ((Vector *)v)->count;
   if (a < 0 || b > n || a > b) rt_error("java.lang.IndexOutOfBoundsException", "subvec %lld %lld out of bounds", (long long)a, (long long)b);
-  if (a == 0) return vec_make(((Vector *)v)->buf, b);
-  return rt_vec_from_array(b - a, ((Vector *)v)->buf->items + a);
+  Vector *x = (Vector *)v;
+  if (a == 0 && b == n) return rt_put_meta(v, NIL);
+  if (a == 0 && b > 32) {
+    /* a prefix shares the trie (whose items past b it never reads) and takes
+       the leaf of its last item as its tail */
+    VBuf *tail = rt_vleaf(n, x->shift, x->root, x->buf, b - 1);
+    return vec_new(b, tail, x->root, x->shift);
+  }
+  V *items = rt_alloc(sizeof(V) * (size_t)(b - a ? b - a : 1));
+  for (int64_t i = a; i < b; i++) items[i - a] = rt_vec_nth(v, i);
+  return rt_vec_from_array(b - a, items);
 }
 V rt_subvec2(V v, V s) { return rt_subvec3(v, s, rt_count(v)); }
 
@@ -1508,7 +1662,9 @@ V rt_into_array(V c) {
   Array *a = rt_alloc(sizeof(Array) + sizeof(V) * (size_t)n);
   a->h.tag = T_ARRAY; a->n = n;
   int64_t i = 0;
-  if (rt_type(c) == T_VECTOR) memcpy(a->items, ((Vector *)c)->buf->items, sizeof(V) * (size_t)n);
+  if (rt_type(c) == T_VECTOR)
+    for (int64_t at = 0; at < n; at += 32)
+      memcpy(a->items + at, rt_vec_leaf(c, at), sizeof(V) * (size_t)(n - at < 32 ? n - at : 32));
   else for (RtCur q = rt_cur_of(c); rt_cur_more(&q) && i < n; rt_cur_step(&q)) a->items[i++] = rt_cur_get(&q);
   return (V)a;
 }
@@ -1596,11 +1752,14 @@ V rt_reduce3(V f, V acc, V coll) {
   if (rt_type(coll) == T_INSTANCE && rt_imethod(coll, IM_reduce))   /* IReduceInit */
     return rt_call(rt_imethod(coll, IM_reduce), 3, (V[]){coll, f, acc});
   if (rt_type(coll) == T_VECTOR) {
-    Vector *v = (Vector *)coll;
-    for (int64_t i = 0; i < v->count; i++) {
-      args[0] = acc; args[1] = v->buf->items[i];
-      acc = rt_call(f, 2, args);
-      if (rt_type(acc) == T_REDUCED) return ((Reduced *)acc)->val;
+    int64_t n = ((Vector *)coll)->count;
+    for (int64_t at = 0; at < n; at += 32) {            /* a leaf at a time */
+      V *leaf = rt_vec_leaf(coll, at);
+      for (int64_t j = 0; j < 32 && at + j < n; j++) {
+        args[0] = acc; args[1] = leaf[j];
+        acc = rt_call(f, 2, args);
+        if (rt_type(acc) == T_REDUCED) return ((Reduced *)acc)->val;
+      }
     }
     return acc;
   }
@@ -1609,9 +1768,10 @@ V rt_reduce3(V f, V acc, V coll) {
   while (s) {
     if (rt_type(s) == T_VSEQ) {                       /* a chunk at a time */
       VSeq *c = (VSeq *)s;
-      V *items = ((Vector *)c->vec)->buf->items;
+      V *leaf = NULL;
       for (int64_t i = c->i; i < c->end; i++) {
-        args[0] = acc; args[1] = items[i];
+        if (!leaf || !(i & 31)) leaf = rt_vec_leaf(c->vec, i);
+        args[0] = acc; args[1] = leaf[i & 31];
         acc = rt_call(f, 2, args);
         if (rt_type(acc) == T_REDUCED) return ((Reduced *)acc)->val;
       }
@@ -1641,7 +1801,7 @@ V rt_reduce_kv(V f, V acc, V m) {
   if (rt_type(m) == T_VECTOR) {
     Vector *v = (Vector *)m;
     for (int64_t i = 0; i < v->count; i++) {
-      V args[3] = {acc, FIX(i), v->buf->items[i]};
+      V args[3] = {acc, FIX(i), rt_vec_nth(m, i)};
       acc = rt_call(f, 3, args);
       if (rt_type(acc) == T_REDUCED) return ((Reduced *)acc)->val;
     }

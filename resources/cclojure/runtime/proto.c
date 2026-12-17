@@ -198,7 +198,7 @@ static V make_instance(V type, V data, V impls) {
   return (V)i;
 }
 
-V rt_field_at(V x, V i) { return ((Vector *)((Instance *)x)->data)->buf->items[FIXVAL(i)]; }
+V rt_field_at(V x, V i) { return rt_vec_nth(((Instance *)x)->data, FIXVAL(i)); }
 
 V rt_record_with(V r, V map) { return make_instance(((Instance *)r)->type, map, NIL); }
 

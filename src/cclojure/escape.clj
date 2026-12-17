@@ -31,7 +31,7 @@
   #{"rt_nth2" "rt_nth3" "rt_get2" "rt_get3" "rt_count" "rt_contains_p" "rt_first"
     "rt_empty_p" "rt_nil_p" "rt_some_p" "rt_map_p" "rt_vector_p" "rt_seq_p"})
 
-(def ^:private max-items 64)
+(def ^:private max-items 32)            ; a vector of more has a trie
 
 (defn- const-keys? [items]
   (let [ks (take-nth 2 items)]

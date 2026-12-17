@@ -1065,7 +1065,7 @@ bool rt_equiv(V a, V b) {
       Vector *x = (Vector *)a, *y = (Vector *)b;
       if (x->count != y->count) return false;
       for (int64_t i = 0; i < x->count; i++)
-        if (!rt_equiv(x->buf->items[i], y->buf->items[i])) return false;
+        if (!rt_equiv(rt_vec_nth(a, i), rt_vec_nth(b, i))) return false;
       return true;
     }
     return rt_seq_equiv(a, b);
@@ -1182,7 +1182,7 @@ uint32_t rt_hash32(V v) {
   case T_VECTOR: {
     Vector *x = (Vector *)v;
     uint32_t h = 1;
-    for (int64_t i = 0; i < x->count; i++) h = 31 * h + rt_hash32(x->buf->items[i]);
+    for (int64_t i = 0; i < x->count; i++) h = 31 * h + rt_hash32(rt_vec_nth(v, i));
     return rt_mix_coll(h, (uint32_t)x->count);
   }
   }
@@ -1283,7 +1283,7 @@ int rt_compare_c(V a, V b) {
     Vector *x = (Vector *)a, *y = (Vector *)b;
     if (x->count != y->count) return x->count < y->count ? -1 : 1;
     for (int64_t i = 0; i < x->count; i++) {
-      int c = rt_compare_c(x->buf->items[i], y->buf->items[i]);
+      int c = rt_compare_c(rt_vec_nth(a, i), rt_vec_nth(b, i));
       if (c) return c;
     }
     return 0;
