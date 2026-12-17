@@ -116,8 +116,14 @@ static inline int64_t rt_vec_tailoff(int64_t count) { return count < 32 ? 0 : ((
 static inline VBuf *rt_vleaf(int64_t count, int64_t shift, V root, VBuf *tail, int64_t i) {
   if (i >= rt_vec_tailoff(count)) return tail;
   VBuf *n = (VBuf *)root;
-  for (int64_t s = shift; s > 0; s -= 5) n = (VBuf *)n->items[(i >> s) & 31];
-  return n;
+  switch (shift) {                                 /* unrolled: a chain of loads */
+  default: for (int64_t s = shift; s > 20; s -= 5) n = (VBuf *)n->items[(i >> s) & 31];
+    /* fall through */
+  case 20: n = (VBuf *)n->items[(i >> 20) & 31]; /* fall through */
+  case 15: n = (VBuf *)n->items[(i >> 15) & 31]; /* fall through */
+  case 10: n = (VBuf *)n->items[(i >> 10) & 31]; /* fall through */
+  case 5: return (VBuf *)n->items[(i >> 5) & 31];
+  }
 }
 static inline V *rt_vec_leaf(V v, int64_t i) {
   Vector *x = (Vector *)v;
@@ -594,6 +600,18 @@ V rt_neg(V a);
 V rt_abs(V a);
 V rt_cast_long(V x);
 static inline V rt_box_long(int64_t n) { return n >= FIX_MIN && n <= FIX_MAX ? FIX(n) : rt_from_i64(n); }
+V rt_nth2(V c, V i);
+/* (nth c i): a vector's item in place, anything else by rt_nth2 (compiled
+   code calls these; i a long known to the compiler: rt_nth_l) */
+static inline V rt_nth_fast(V c, V i) {
+  if (IS_FIX(i) && IS_OBJ(c) && TAG(c) == T_VECTOR && (uint64_t)FIXVAL(i) < (uint64_t)((Vector *)c)->count)
+    return rt_vec_nth(c, FIXVAL(i));
+  return rt_nth2(c, i);
+}
+static inline V rt_nth_l(V c, int64_t i) {
+  if (IS_OBJ(c) && TAG(c) == T_VECTOR && (uint64_t)i < (uint64_t)((Vector *)c)->count) return rt_vec_nth(c, i);
+  return rt_nth2(c, rt_box_long(i));
+}
 static inline int64_t rt_l_add(int64_t a, int64_t b) {
   int64_t r;
   if (__builtin_expect(__builtin_add_overflow(a, b, &r), 0)) return rt_to_i64(rt_add(rt_box_long(a), rt_box_long(b)));

@@ -291,7 +291,7 @@
    'nnext {:arities {1 "rt_next(rt_next(%1))"}}
    'cons {:arities {2 "rt_cons"}}
    'count {:arities {1 "rt_count"}}
-   'nth {:arities {2 "rt_nth2" 3 "rt_nth3"}}
+   'nth {:arities {2 "rt_nth_fast" 3 "rt_nth3"}}
    'empty? {:arities {1 "rt_empty_p"}}
    'not-empty {:arities {1 "rt_not_empty"}}
    'conj {:arities {0 "rt_conj_n(0, NULL)" 1 "rt_conj1" 2 "rt_conj"} :varargs "rt_conj_n" :fold "rt_conj"}

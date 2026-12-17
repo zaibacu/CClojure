@@ -28,7 +28,7 @@
 (def ^:private reads-only
   "Primitives (by C name) that read argument 0 and return no part of it but
   its items, keep it nowhere, and call no code of the program with it."
-  #{"rt_nth2" "rt_nth3" "rt_get2" "rt_get3" "rt_count" "rt_contains_p" "rt_first"
+  #{"rt_nth2" "rt_nth_fast" "rt_nth3" "rt_get2" "rt_get3" "rt_count" "rt_contains_p" "rt_first"
     "rt_empty_p" "rt_nil_p" "rt_some_p" "rt_map_p" "rt_vector_p" "rt_seq_p"})
 
 (def ^:private max-items 32)            ; a vector of more has a trie

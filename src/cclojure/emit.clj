@@ -474,6 +474,10 @@
                 st ", " (array-arg args) ")")
         (:fold node) (reduce (fn [acc a] (str (:fold node) "(" acc ", " a ")")) args)
         (:varargs node) (str (:varargs node) "(" (array-arg args) ")")
+        ;; nth at a long index the compiler keeps in a C variable: unboxed
+        (and (= "rt_nth_fast" (:c node)) (= :local (:op (second (:args node))))
+             *ltypes* (= :long (@*ltypes* (:cname (second (:args node))))))
+        (str "rt_nth_l(" (first args) ", " (:cname (second (:args node))) ")")
         :else (apply-template (:c node) args)))
     :invoke
     (if-let [spec (and (:spec-types node) (ensure-spec (:fn node) (:spec-types node)))]
