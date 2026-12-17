@@ -146,7 +146,13 @@
    (lazy-seq
     (let [s (seq coll)]
       (when s
-        (cons (f (first s)) (map f (rest s)))))))
+        (if (chunked-seq? s)
+          (let [c (chunk-first s)
+                n (count c)
+                b (chunk-buffer n)]
+            (loop [i 0] (when (< i n) (chunk-append b (f (chunk-nth* c i))) (recur (inc i))))
+            (chunk-cons (chunk b) (map f (chunk-rest s))))
+          (cons (f (first s)) (map f (rest s))))))))
   ([f c1 c2]
    (lazy-seq
     (let [s1 (seq c1) s2 (seq c2)]
@@ -181,13 +187,23 @@
        ([result] (rf result))
        ([result input] (if (pred input) (rf result input) result)))))
   ([pred coll]
+   ;; rejected items and empty chunks are skipped in a loop, not by nesting
+   ;; lazy seqs
    (lazy-seq
     (loop [s (seq coll)]
       (when s
-        (let [x (first s)]
-          (if (pred x)
-            (cons x (filter pred (rest s)))
-            (recur (next s)))))))))
+        (if (chunked-seq? s)
+          (let [c (chunk-first s)
+                n (count c)
+                b (chunk-buffer n)]
+            (loop [i 0] (when (< i n) (let [x (chunk-nth* c i)] (when (pred x) (chunk-append b x))) (recur (inc i))))
+            (if (zero? (count b))
+              (recur (chunk-next s))
+              (chunk-cons (chunk b) (filter pred (chunk-rest s)))))
+          (let [x (first s)]
+            (if (pred x)
+              (cons x (filter pred (rest s)))
+              (recur (next s))))))))))
 
 (defn filterv [pred coll]
   (reduce (fn [v x] (if (pred x) (conj v x) v)) [] coll))
@@ -209,10 +225,18 @@
    (lazy-seq
     (loop [s (seq coll)]
       (when s
-        (let [v (f (first s))]
-          (if (nil? v)
-            (recur (next s))
-            (cons v (keep f (rest s))))))))))
+        (if (chunked-seq? s)
+          (let [c (chunk-first s)
+                n (count c)
+                b (chunk-buffer n)]
+            (loop [i 0] (when (< i n) (let [v (f (chunk-nth* c i))] (when-not (nil? v) (chunk-append b v))) (recur (inc i))))
+            (if (zero? (count b))
+              (recur (chunk-next s))
+              (chunk-cons (chunk b) (keep f (chunk-rest s)))))
+          (let [v (f (first s))]
+            (if (nil? v)
+              (recur (next s))
+              (cons v (keep f (rest s)))))))))))
 
 (defn map-indexed
   ([f]
@@ -405,18 +429,22 @@
   ([end] (range 0 end 1))
   ([start end] (range start end 1))
   ([start end step]
+   ;; chunks of 32, as Clojure's LongRange and Range
    (lazy-seq
-    (when (if (pos? step) (< start end) (if (neg? step) (> start end) (not= start end)))
-      (cons start (range (+ start step) end step))))))
+    (let [b (range-chunk* start end step)
+          n (count b)]
+      (when (pos? n)
+        ;; +': past Long/MAX_VALUE, a BigInt the next chunk ends at
+        (chunk-cons b (range (+' (nth b (dec n)) step) end step)))))))
 
 (defn reverse [coll] (reduce conj (list) coll))
 
 (defn doall
-  ([coll] (loop [s (seq coll)] (when s (recur (next s)))) coll)
+  ([coll] (loop [s (seq coll)] (when s (recur (if (chunked-seq? s) (chunk-next s) (next s))))) coll)
   ([n coll] (loop [n n s (seq coll)] (when (and s (pos? n)) (recur (dec n) (next s)))) coll))
 
 (defn dorun
-  ([coll] (loop [s (seq coll)] (when s (recur (next s)))) nil)
+  ([coll] (loop [s (seq coll)] (when s (recur (if (chunked-seq? s) (chunk-next s) (next s))))) nil)
   ([n coll] (doall n coll) nil))
 
 (defn run! [proc coll]

@@ -143,20 +143,31 @@
   (letfn [(emit [groups]
             (if (empty? groups)
               (list* 'do body)
+              ;; as Clojure's: a chunked seq is walked by index within its
+              ;; chunks, in the same loop
               (let [{:keys [bind coll mods]} (first groups)
-                    s (gensym "seq__")
-                    step (list 'recur (list (cc 'next) s))
-                    inner (list 'do (emit (rest groups)) step)
-                    wrapped (reduce (fn [acc [k v]]
-                                      (case k
-                                        :let (list (cc 'let) v acc)
-                                        :when (list 'if v acc step)
-                                        :while (list 'if v acc nil)))
-                                    inner (reverse mods))]
-                (list (cc 'loop) [s (list (cc 'seq) coll)]
-                      (list 'if s
-                            (list (cc 'let) [bind (list (cc 'first) s)] wrapped)
-                            nil)))))]
+                    s (gensym "seq__") c (gensym "chunk__") n (gensym "count__") i (gensym "i__")
+                    s2 (gensym "s__") cf (gensym "cf__")
+                    wrap (fn [step]
+                           (reduce (fn [acc [k v]]
+                                     (case k
+                                       :let (list (cc 'let) v acc)
+                                       :when (list 'if v acc step)
+                                       :while (list 'if v acc nil)))
+                                   (list 'do (emit (rest groups)) step)
+                                   (reverse mods)))
+                    chunk-step (list 'recur s c n (list (cc 'inc) i))
+                    seq-step (list 'recur (list (cc 'next) s2) nil 0 0)]
+                (list (cc 'loop) [s (list (cc 'seq) coll) c nil n 0 i 0]
+                      (list 'if (list (cc '<) i n)
+                            (list (cc 'let) [bind (list (cc 'nth) c i)] (wrap chunk-step))
+                            (list (cc 'let) [s2 (list (cc 'seq) s)]
+                                  (list 'if s2
+                                        (list 'if (list (cc 'chunked-seq?) s2)
+                                              (list (cc 'let) [cf (list (cc 'chunk-first) s2)]
+                                                    (list 'recur (list (cc 'chunk-rest) s2) cf (list (cc 'count) cf) 0))
+                                              (list (cc 'let) [bind (list (cc 'first) s2)] (wrap seq-step)))
+                                        nil)))))))]
     (list 'do (emit (parse-seq-bindings bindings)) nil)))
 
 (defn expand-for [[_ bindings body]]

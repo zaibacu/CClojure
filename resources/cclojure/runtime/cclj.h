@@ -105,7 +105,24 @@ typedef struct { Obj h; V fn; V val; int64_t realized; } Lazy;
 enum { LAZY_NEW = 0, LAZY_DONE = 1, LAZY_BUSY = 2 };
 typedef struct { Obj h; int64_t cap; int64_t fill; V items[]; } VBuf;
 typedef struct { Obj h; int64_t count; VBuf *buf; } Vector;
-typedef struct { Obj h; V vec; int64_t i; } VSeq;
+/* A vector's seq, and a chunked seq: vec's items from i to end, then more
+   (a seq, a lazy seq or nil). Chunks are of up to 32 items, at vec's
+   multiples of 32 (chunk-first, chunk-rest). */
+typedef struct { Obj h; V vec; int64_t i; int64_t end; V more; } VSeq;
+#define RT_CHUNK 32
+V rt_chunked_seq_p(V s);
+V rt_chunk_first(V s);
+V rt_chunk_rest(V s);
+V rt_chunk_next(V s);
+V rt_chunk_buffer(V n);
+V rt_chunk_append(V b, V x);
+V rt_chunk(V b);
+V rt_chunk_cons(V chunk, V rest);
+V rt_range_chunk(V start, V end, V step);
+/* item i of a chunk-first, i known to be in it (map, filter and keep) */
+static inline V rt_chunk_nth(V c, V i) {
+  return ((Vector *)((VSeq *)c)->vec)->buf->items[((VSeq *)c)->i + FIXVAL(i)];
+}
 /* A transient. A vector's items are buf's first `count`, and the buffer is
    no one else's once `owned`; a map or set is `coll`, the persistent one as
    it is by now; an array map has room for `count`. TR_DONE after

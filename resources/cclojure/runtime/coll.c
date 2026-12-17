@@ -62,8 +62,91 @@ static V vec_assoc(V vv, int64_t i, V x) {
 }
 static V vseq_make(V vec, int64_t i, int tag) {
   VSeq *s = NEW(VSeq, (uint32_t)tag);
-  s->vec = vec; s->i = i;
+  s->vec = vec; s->i = i; s->end = ((Vector *)vec)->count;
   return (V)s;
+}
+static V vseq_of(V vec, int64_t i, int64_t end, V more) {
+  VSeq *s = NEW(VSeq, T_VSEQ);
+  s->vec = vec; s->i = i; s->end = end; s->more = more;
+  return (V)s;
+}
+/* past a VSeq's last item: its more, as rest (a seq-able) or next (a seq) */
+static V vseq_after(VSeq *s, bool next) {
+  if (next) return rt_seq(s->more);
+  return s->more != NIL ? s->more : EMPTY_V;
+}
+
+/* ------------------------------------------------------ chunked seqs */
+
+V rt_chunked_seq_p(V s) { return BOOL(rt_type(s) == T_VSEQ); }
+static int64_t chunk_end(VSeq *s) {
+  int64_t b = (s->i / RT_CHUNK + 1) * RT_CHUNK;
+  return b < s->end ? b : s->end;
+}
+/* the first chunk: a seq of its items alone, which count and nth read
+   directly */
+V rt_chunk_first(V sv) {
+  VSeq *s = (VSeq *)sv;
+  return vseq_of(s->vec, s->i, chunk_end(s), NIL);
+}
+V rt_chunk_rest(V sv) {
+  VSeq *s = (VSeq *)sv;
+  int64_t e = chunk_end(s);
+  return e < s->end ? vseq_of(s->vec, e, s->end, s->more) : vseq_after(s, false);
+}
+V rt_chunk_next(V sv) { return rt_seq(rt_chunk_rest(sv)); }
+/* a chunk being filled: a vector no one else sees until rt_chunk */
+V rt_chunk_buffer(V n) {
+  int64_t cap = rt_to_i64(n);
+  VBuf *b = vbuf_new(cap > 0 ? cap : 1);
+  return vec_make(b, 0);
+}
+V rt_chunk_append(V bv, V x) {
+  Vector *v = (Vector *)bv;
+  if (v->count == v->buf->cap) {                    /* past its capacity: as a vector grows */
+    VBuf *nb = vbuf_new(v->buf->cap * 2);
+    memcpy(nb->items, v->buf->items, sizeof(V) * (size_t)v->count);
+    v->buf = nb;
+  }
+  v->buf->items[v->count++] = x;
+  v->buf->fill = v->count;
+  return NIL;
+}
+V rt_chunk(V b) { return b; }
+/* range's next chunk: up to 32 numbers from start by step while they are
+   before end (step 0: start, while it is not end); empty at the end. As
+   Clojure's LongRange, longs stop where the next would overflow. */
+V rt_range_chunk(V start, V end, V step) {
+  VBuf *b = vbuf_new(RT_CHUNK);
+  int64_t n = 0;
+  if (rt_type(start) == T_LONG && rt_type(end) == T_LONG && rt_type(step) == T_LONG) {
+    int64_t x = rt_to_i64(start), e = rt_to_i64(end), d = rt_to_i64(step);
+    while (n < RT_CHUNK && (d > 0 ? x < e : d < 0 ? x > e : x != e)) {
+      b->items[n++] = rt_from_i64(x);
+      if (__builtin_add_overflow(x, d, &x)) break;
+    }
+    b->fill = n;
+    return vec_make(b, n);
+  }
+  {
+    int dir = rt_pos_p(step) == TRUE_V ? 1 : rt_neg_p(step) == TRUE_V ? -1 : 0;
+    V x = start;
+    while (n < RT_CHUNK && (dir > 0 ? rt_lt(x, end) == TRUE_V : dir < 0 ? rt_lt(end, x) == TRUE_V
+                                                               : rt_numeq(x, end) != TRUE_V)) {
+      b->items[n++] = x;
+      if (n < RT_CHUNK) x = rt_add(x, step);
+    }
+  }
+  b->fill = n;
+  return vec_make(b, n);
+}
+V rt_chunk_cons(V chunk, V rest) {
+  if (rt_type(chunk) == T_VSEQ) {                   /* a chunk-first */
+    VSeq *c = (VSeq *)chunk;
+    return vseq_of(c->vec, c->i, c->end, rest);
+  }
+  int64_t n = ((Vector *)chunk)->count;
+  return n ? vseq_of(chunk, 0, n, rest) : rest;
 }
 
 /* -------------------------------------------------------------- lists */
@@ -642,7 +725,7 @@ V rt_rest(V c) {
   case T_CONS: { V r = ((Cons *)c)->rest; return r ? r : EMPTY_V; }
   case T_VSEQ: {
     VSeq *s = (VSeq *)c;
-    return s->i + 1 < ((Vector *)s->vec)->count ? vseq_make(s->vec, s->i + 1, T_VSEQ) : EMPTY_V;
+    return s->i + 1 < s->end ? vseq_of(s->vec, s->i + 1, s->end, s->more) : vseq_after(s, false);
   }
   case T_RSEQ: {
     VSeq *s = (VSeq *)c;
@@ -659,7 +742,7 @@ V rt_next(V c) {
   case T_CONS: return rt_seq(((Cons *)c)->rest);
   case T_VSEQ: {
     VSeq *s = (VSeq *)c;
-    return s->i + 1 < ((Vector *)s->vec)->count ? vseq_make(s->vec, s->i + 1, T_VSEQ) : NIL;
+    return s->i + 1 < s->end ? vseq_of(s->vec, s->i + 1, s->end, s->more) : vseq_after(s, true);
   }
   case T_INSTANCE: if (rt_iflags(c) & IF_SEQ) return rt_icall(c, IM_next, "clojure.lang.ISeq", 0); break;
   }
@@ -689,7 +772,7 @@ int64_t rt_count_c(V c) {
     }
     return s->ncp;
   }
-  case T_VSEQ: return ((Vector *)((VSeq *)c)->vec)->count - ((VSeq *)c)->i;
+  case T_VSEQ: if (((VSeq *)c)->more == NIL) return ((VSeq *)c)->end - ((VSeq *)c)->i; break;
   case T_RSEQ: return ((VSeq *)c)->i + 1;
   case T_ARRAY: return ((Array *)c)->n;
   case T_SBUF: return ((SBuf *)c)->ncp;
@@ -701,10 +784,17 @@ int64_t rt_count_c(V c) {
   default: bad_type("count", c);
   }
   int64_t n = 0;
-  for (V s = rt_seq(c); s; s = rt_next(s)) {
+  V s = rt_seq(c);
+  while (s) {
     if (rt_type(s) == T_CONS && ((Cons *)s)->count > 0) return n + ((Cons *)s)->count;
-    if (rt_type(s) == T_VSEQ) return n + rt_count_c(s);
+    if (rt_type(s) == T_VSEQ) {                     /* a chunk at a time */
+      VSeq *v = (VSeq *)s;
+      n += v->end - v->i;
+      s = rt_seq(v->more);
+      continue;
+    }
     n++;
+    s = rt_next(s);
   }
   return n;
 }
@@ -759,11 +849,25 @@ static V nth_impl(V c, V iv, V nf, bool has_nf) {
                     : rt_icall(c, IM_nth, "clojure.lang.Indexed", 1, iv);
     if (!(rt_iflags(c) & IF_SEQUENTIAL)) bad_type("nth", c);
     /* fall through: by its seq */
+  case T_VSEQ:                                        /* a chunk */
+    if (rt_type(c) == T_VSEQ && i >= 0 && i < ((VSeq *)c)->end - ((VSeq *)c)->i)
+      return ((Vector *)((VSeq *)c)->vec)->buf->items[((VSeq *)c)->i + i];
+    /* fall through */
   default: {
     if (i >= 0) {
-      V s = rt_seq(c);
-      for (int64_t k = 0; s && k < i; k++) s = rt_next(s);
-      if (s) return rt_first(s);
+      int64_t k = i;
+      for (V s = rt_seq(c); s;) {
+        if (rt_type(s) == T_VSEQ) {                   /* a chunk at a time */
+          VSeq *v = (VSeq *)s;
+          if (k < v->end - v->i) return ((Vector *)v->vec)->buf->items[v->i + k];
+          k -= v->end - v->i;
+          s = rt_seq(v->more);
+          continue;
+        }
+        if (k == 0) return rt_first(s);
+        k--;
+        s = rt_next(s);
+      }
     }
   }
   }
@@ -1382,10 +1486,24 @@ V rt_reduce3(V f, V acc, V coll) {
     }
     return acc;
   }
-  for (V s = rt_seq(coll); s; s = rt_next(s)) {
+  V s = rt_seq(coll);
+  coll = NIL;
+  while (s) {
+    if (rt_type(s) == T_VSEQ) {                       /* a chunk at a time */
+      VSeq *c = (VSeq *)s;
+      V *items = ((Vector *)c->vec)->buf->items;
+      for (int64_t i = c->i; i < c->end; i++) {
+        args[0] = acc; args[1] = items[i];
+        acc = rt_call(f, 2, args);
+        if (rt_type(acc) == T_REDUCED) return ((Reduced *)acc)->val;
+      }
+      s = rt_seq(c->more);
+      continue;
+    }
     args[0] = acc; args[1] = rt_first(s);
     acc = rt_call(f, 2, args);
     if (rt_type(acc) == T_REDUCED) return ((Reduced *)acc)->val;
+    s = rt_next(s);
   }
   return acc;
 }

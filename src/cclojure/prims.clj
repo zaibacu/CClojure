@@ -329,6 +329,16 @@
    'shuffle {:arities {1 "rt_shuffle"}}
    'apply {:arities {} :varargs "rt_apply_n"}
    'lazy-seq* {:arities {1 "rt_make_lazy"}}
+   'chunked-seq? {:arities {1 "rt_chunked_seq_p"}}
+   'chunk-first {:arities {1 "rt_chunk_first"}}
+   'chunk-rest {:arities {1 "rt_chunk_rest"}}
+   'chunk-next {:arities {1 "rt_chunk_next"}}
+   'chunk-buffer {:arities {1 "rt_chunk_buffer"}}
+   'chunk-append {:arities {2 "rt_chunk_append"}}
+   'chunk {:arities {1 "rt_chunk"}}
+   'chunk-cons {:arities {2 "rt_chunk_cons"}}
+   'range-chunk* {:arities {3 "rt_range_chunk"}}
+   'chunk-nth* {:arities {2 "rt_chunk_nth"}}
    'delay? {:arities {1 "BOOL(rt_type(%1) == T_DELAY)"}}
    'delay* {:arities {1 "rt_make_delay"}}
    'force {:arities {1 "rt_force"}}

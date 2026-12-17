@@ -1049,14 +1049,21 @@ warm-up within the same run:
 | `(fib 30)` | 7 ms | 7 ms |
 | a loop of double arithmetic calling a 4-argument `defn` (2M iterations) | 54 ms | 59 ms |
 | Mandelbrot set, 300×300, up to 200 iterations | 17 ms | 18 ms |
-| `(reduce + (map sq (filter odd? (range 3e6))))` | ~180 ms | ~50 ms |
-| `(frequencies (map #(mod % 1000) (range 1e6)))` | ~150 ms | ~50 ms |
+| `(reduce + (map sq (filter odd? (range 3e6))))` | 64 ms | 46 ms |
+| `(count (filter even? (range 1e6)))` | 12 ms | 19 ms |
+| `(doseq [x (range 1e6)] ...)` | 12 ms | 12 ms |
+| `(frequencies (map #(mod % 1000) (range 1e6)))` | 160 ms | 63 ms |
 
 Thread support costs about 10% here: per-thread state is reached through
 thread-local storage, and functions check for a pending collection on
-entry. Startup takes a few milliseconds. Lazy-sequence-heavy code is slower than on
-the JVM, because Clojure uses chunked sequences there and this compiler does
-not yet.
+entry. Startup takes a few milliseconds.
+
+Sequences are chunked as Clojure's are: `range`, a vector's seq, `map`,
+`filter`, `keep`, `doseq`, `reduce`, `count` and `nth` go 32 items at a
+time, and the chunk functions (`chunk-first`, `chunk-cons`, ...) are
+there for code of its own. As on the JVM, taking the first item of
+`(map f (range 100))` calls `f` on 32. `frequencies` and the like are slower for
+their hash map updates.
 
 ## License
 
