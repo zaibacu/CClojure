@@ -13,6 +13,10 @@
   test/debug/crash.clj is built with --debug and made to crash in each way
   crash.edn lists, which also has what it must then print.
 
+  A program with the line `;; test: native only` has expected output
+  written by hand (--regen leaves it); `;; test: not with --debug` is
+  skipped in a --debug run.
+
     clojure -M:test            run all tests
     clojure -M:test 03 seqs    run tests whose name contains any argument
     clojure -M:test --debug    the same, all of it built with --debug
@@ -59,11 +63,19 @@
   [out]
   (if *debug* (str/replace out #"(?m)^\t(at |\.\.\.).*\n" "") out))
 
+(defn- marked?
+  "Whether any source file of the program f has the text s."
+  [f s]
+  (some #(str/includes? (slurp %) s)
+        (filter #(re-find #"\.cljc?$" (.getName %)) (file-seq f))))
+
 (defn- run-test [f tmp]
   (let [name (base f)
         expected (slurp (io/file "test/expected" (str name ".out")))
         exe (str tmp "/" name)
         t0 (System/nanoTime)]
+    (if (and *debug* (marked? f ";; test: not with --debug"))
+      {:name name :ok true :skip true}
     (try
       (let [program (c/compile-program (str (entry f))
                                        (assoc (if-let [d (deps-file f)] {:deps-file d} {:no-deps true}) :debug *debug*))]
@@ -76,14 +88,13 @@
           (not= (plain out) expected) {:name name :ok false :msg (first-diff expected (plain out))}
           :else {:name name :ok true :ms ms}))
       (catch Exception e
-        {:name name :ok false :msg (str "  " (.getMessage e))}))))
+        {:name name :ok false :msg (str "  " (.getMessage e))})))))
 
 (defn- native?
-  "Programs using C interop (cclojure.c) can't run on the JVM; their expected
-  output is written by hand."
+  "Programs using C interop (cclojure.c), or marked, can't run on the JVM;
+  their expected output is written by hand."
   [f]
-  (some #(str/includes? (slurp %) "cclojure.c")
-        (filter #(re-find #"\.cljc?$" (.getName %)) (file-seq f))))
+  (or (marked? f "cclojure.c") (marked? f ";; test: native only")))
 
 (defn- regen [files]
   (doseq [f (remove native? files)]
@@ -183,7 +194,8 @@
                            [#(run-crash-tests tmp)]))
             results (doall (for [job jobs]
                              (let [r (binding [*debug* debug] (job))]
-                               (println (if (:ok r) "PASS" "FAIL") (:name r) (if (:ok r) (str "(" (:ms r) " ms)") ""))
+                               (println (cond (:skip r) "SKIP" (:ok r) "PASS" :else "FAIL") (:name r)
+                                        (if (and (:ok r) (not (:skip r))) (str "(" (:ms r) " ms)") ""))
                                (when-not (:ok r) (println (:msg r)))
                                (flush)
                                r)))

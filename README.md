@@ -898,6 +898,11 @@ Behavioural differences from the JVM:
 - Agents run their actions on a thread started for the purpose, not a pool;
   `await-for` ignores its timeout, `agent` takes no options and
   `future-cancel` does not interrupt the thread, it only drops its result.
+- Calls in tail position are jumps, so recursion through them, self or
+  mutual, runs in constant stack at any depth, where the JVM throws
+  `StackOverflowError`. Not in a `--debug` build, which keeps every frame
+  for its stack traces, and not inside `try`, whose handler runs after the
+  call.
 - Futures and agent threads do not keep the program alive: it ends when its
   top-level forms are done, after waiting for every started non-daemon
   `Thread`, as the JVM does. (On the JVM, idle future and agent threads
@@ -939,7 +944,10 @@ Key design points:
   an inline fixnum fast path.
 - **Arguments** travel in a shared buffer that the callee copies out at entry.
   Calls in tail position therefore don't point into the caller's frame, and
-  the C compiler turns them into real tail calls.
+  are compiled as jumps (`rt_tailcall`, `musttail`), as is `apply` in tail
+  position (`rt_apply_tail`). A frame value (see below) that the call does not
+  read is cleared first; a call that reads one stays a call. A typed version
+  of a function (whose C signature differs) leaves the jump to the C compiler.
 - **Exceptions** use `setjmp`/`longjmp` with a handler stack; catch clauses
   match by class name along a table of the JVM exception hierarchy
   (`core.c`).
@@ -1033,8 +1041,10 @@ multi-namespace program whose entry namespace is in `main.clj`
 (`test/programs/16_namespaces`). Its expected output in `test/expected` is
 what the same program prints on the JVM (`test/jvm-run.clj`), so the suite
 checks the compiled program against real Clojure. Programs using C interop
-(`17_c_interop`) can't run on the JVM: their expected output is written by
-hand, and `--regen` skips them. A directory with a `deps.edn` is a project
+(`17_c_interop`) can't run on the JVM, nor can those with the line
+`;; test: native only` (`55_tail_calls`, which recurses deeper than a JVM
+stack allows): their expected output is written by hand, and `--regen`
+skips them. One with `;; test: not with --debug` is skipped by `--debug`. A directory with a `deps.edn` is a project
 (`21_deps`): its entry is `src/**/main.clj`, and its libraries come from
 that `deps.edn`. Other tests ignore the repository's own `deps.edn`.
 

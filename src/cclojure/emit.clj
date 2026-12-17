@@ -460,6 +460,46 @@
     (line "}")
     r))
 
+(defn- musttail?
+  "Whether a call in tail position is made a jump that leaves this frame
+  (musttail): from a fn of FnCode's signature (a typed version's is not), not
+  in a debug build (its frames are popped on return), and the call reads no
+  value in the frame it leaves."
+  [node]
+  (and (:generic *frame*) (not *debug*)
+       (not-any? #(contains? (:sites *frame*) %) (:reads node))))
+
+(defn- tail-call!
+  "Emits node, a call in tail position, as a jump (rt_tailcall,
+  rt_apply_tail) and returns true; nil for any other call. A call of a typed
+  version keeps it where the frame holds no values (C makes that call a jump
+  itself)."
+  [node]
+  (when (musttail? node)
+    (let [argbuf! (fn [args]
+                    (doseq [[i a] (map-indexed vector args)] (line "rt_argbuf[" i "] = " a ";"))
+                    (if (seq args) "rt_argbuf" "NULL"))]
+      (cond
+        (and (= :invoke (:op node)) (<= (count (:args node)) 64)
+             (not (and (:spec-types node) (empty? (:sites *frame*)) (ensure-spec (:fn node) (:spec-types node)))))
+        (let [f (emit-expr (:fn node))
+              args (mapv emit-expr (:args node))]
+          (at-line! node)
+          (let [buf (argbuf! args)]
+            (clear-unread! node)
+            (line "RT_MUSTTAIL return rt_tailcall(" f ", " (count args) ", " buf ");"))
+          true)
+
+        (and (= :prim-call (:op node)) (= "rt_apply_n" (:varargs node)) (not (frame-site node))
+             (<= 2 (count (:args node)) 65))
+        (let [[f & args] (mapv emit-expr (:args node))]
+          (c-ns-ref (:c-ns node))
+          (at-line! node)
+          (let [buf (argbuf! args)]
+            (clear-unread! node)
+            (line "RT_MUSTTAIL return rt_apply_tail(" f ", " (count args) ", " buf ");"))
+          true)))))
+
 (defn- call-expr
   "C expression for a call node whose arguments are already atoms."
   [node]
@@ -667,9 +707,10 @@
     (:prim-call :invoke)
     (if (#{:long :double :bool} (:t node))
       (deliver-value dest node)
-      (let [e (call-expr node)]
-        (when (and (= :return (first dest)) (seq (:sites *frame*))) (clear-unread! node))
-        (deliver dest e)))
+      (when-not (and (= :return (first dest)) (tail-call! node))
+        (let [e (call-expr node)]
+          (when (and (= :return (first dest)) (seq (:sites *frame*))) (clear-unread! node))
+          (deliver dest e))))
 
     (deliver-value dest node)))
 
@@ -690,7 +731,7 @@
   (let [{node :node sites :sites} (if *stack-alloc* (escape/analyze-fn node) {:node node :sites {}})
         sb (StringBuilder.)
         free (:order @(:free node))]
-    (binding [*sb* sb *indent* "" *at* (volatile! nil) *frame* {:id (:id node) :sites sites}
+    (binding [*sb* sb *indent* "" *at* (volatile! nil) *frame* {:id (:id node) :sites sites :generic true}
               *ltypes* (atom {})]
       (when (and (:file node) (:line node)) (vreset! *at* [(:file node) (:line node)]))
       (line "static V " (:id node) "(V self, int argc, V *argv) {")

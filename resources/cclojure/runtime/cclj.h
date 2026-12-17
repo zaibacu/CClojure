@@ -531,7 +531,26 @@ static inline V rt_call(V f, int argc, V *argv) {
 void rt_arity_error(V f, int argc) __attribute__((noreturn));
 V rt_list_from_array(int n, V *items);
 
+/* A call in tail position, from a compiled fn (whose signature is that of
+   FnCode): a jump, so tail calls (self, mutual, to anything) run in constant
+   stack. Where the compiler has no musttail, a call it may still make a
+   jump. */
+#if defined(__has_attribute)
+#if __has_attribute(musttail)
+#define RT_MUSTTAIL __attribute__((musttail))
+#endif
+#endif
+#ifndef RT_MUSTTAIL
+#define RT_MUSTTAIL
+#endif
+static inline V rt_tailcall(V f, int argc, V *argv) {
+  if (IS_OBJ(f) && f->tag == T_FN) { RT_MUSTTAIL return ((Fn *)f)->code(f, argc, argv); }
+  RT_MUSTTAIL return rt_call_other(f, argc, argv);
+}
+
 V rt_apply_n(int argc, V *argv);
+/* (apply f args...) in tail position: args in rt_argbuf, the last a seq */
+V rt_apply_tail(V f, int argc, V *argv);
 
 /* ------------------------------------------------------------------ */
 /* Numbers                                                             */

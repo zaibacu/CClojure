@@ -1,0 +1,14 @@
+count-down 50000005000000
+even2? true false
+typed 20000000
+frame-vec 10000000
+multi 10000000
+variadic [1 :x]
+cond :done case :done or :done
+apply 30000000
+many-args [2 3 4 5 6 7 8 9 1]
+letfn :even :odd
+closure 20000000
+var :done
+ping-pong :ping :pong
+lazy seq 49999995000000

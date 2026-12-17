@@ -33,6 +33,7 @@
     ([x y & zs] (not (apply f x y zs)))))
 
 (defn comp
+  ;; fixed arities, as Clojure's for two fns, and for three
   ([] identity)
   ([f] f)
   ([f g]
@@ -40,8 +41,17 @@
      ([] (f (g)))
      ([x] (f (g x)))
      ([x y] (f (g x y)))
-     ([x y & z] (f (apply g x y z)))))
-  ([f g & fs] (reduce comp (list* f g fs))))
+     ([x y z] (f (g x y z)))
+     ([x y z & args] (f (apply g x y z args)))))
+  ([f g h]
+   (fn
+     ([] (f (g (h))))
+     ([x] (f (g (h x))))
+     ([x y] (f (g (h x y))))
+     ([x y z] (f (g (h x y z))))
+     ([x y z & args] (f (g (apply h x y z args))))))
+  ;; more: nested comps of three, half the calls of Clojure's comps of two
+  ([f g h & fs] (apply comp (comp f g h) fs)))
 
 (defn concat
   ([] (lazy-seq nil))
@@ -66,10 +76,30 @@
      (cat (concat x y) zs))))
 
 (defn partial
+  ;; as Clojure's: fixed arities, so a call of up to 3 more args makes no
+  ;; list and no apply
   ([f] f)
-  ([f a] (fn [& args] (apply f a args)))
-  ([f a b] (fn [& args] (apply f a b args)))
-  ([f a b c] (fn [& args] (apply f a b c args)))
+  ([f a]
+   (fn
+     ([] (f a))
+     ([x] (f a x))
+     ([x y] (f a x y))
+     ([x y z] (f a x y z))
+     ([x y z & args] (apply f a x y z args))))
+  ([f a b]
+   (fn
+     ([] (f a b))
+     ([x] (f a b x))
+     ([x y] (f a b x y))
+     ([x y z] (f a b x y z))
+     ([x y z & args] (apply f a b x y z args))))
+  ([f a b c]
+   (fn
+     ([] (f a b c))
+     ([x] (f a b c x))
+     ([x y] (f a b c x y))
+     ([x y z] (f a b c x y z))
+     ([x y z & args] (apply f a b c x y z args))))
   ([f a b c & more] (fn [& args] (apply f a b c (concat more args)))))
 
 (defn every? [pred coll]

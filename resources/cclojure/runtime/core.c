@@ -864,18 +864,55 @@ V rt_list_from_array(int n, V *items) {
   return n ? l : NIL;
 }
 
-V rt_apply_n(int argc, V *argv) {
-  if (argc < 2) rt_error("clojure.lang.ArityException", "Wrong number of args (%d) passed to: apply", argc);
-  V f = argv[0];
-  int64_t fixed = argc - 2;
-  V tail = argv[argc - 1];
-  int64_t n = fixed;
-  for (RtCur q = rt_cur_of(tail); rt_cur_more(&q); rt_cur_step(&q)) n++;
-  V *args = rt_alloc(sizeof(V) * (size_t)(n ? n : 1));
-  for (int64_t i = 0; i < fixed; i++) args[i] = argv[i + 1];
+/* how many items c has, if walking it runs no code (no lazy seq to
+   realize), else -1 */
+static int64_t known_len(V c) {
+  switch (rt_type(c)) {
+  case T_NIL: case T_EMPTY: return 0;
+  case T_VECTOR: return ((Vector *)c)->count;
+  case T_CONS: return ((Cons *)c)->count > 0 ? ((Cons *)c)->count : -1;     /* a list */
+  case T_VSEQ: return ((VSeq *)c)->more == NIL ? ((VSeq *)c)->end - ((VSeq *)c)->i : -1;
+  }
+  return -1;
+}
+/* apply's arguments: the `fixed` ones, then tail's items; their count in *n */
+static V *apply_args(int64_t fixed, V *fx, V tail, int64_t *n) {
+  int64_t k = known_len(tail);
+  if (k >= 0) k += fixed;
+  else {
+    k = fixed;
+    for (RtCur q = rt_cur_of(tail); rt_cur_more(&q); rt_cur_step(&q)) k++;
+  }
+  V *args = rt_alloc(sizeof(V) * (size_t)(k ? k : 1));
+  for (int64_t i = 0; i < fixed; i++) args[i] = fx[i];
   int64_t i = fixed;
   for (RtCur q = rt_cur_of(tail); rt_cur_more(&q); rt_cur_step(&q)) args[i++] = rt_cur_get(&q);
-  return rt_call(f, (int)n, args);
+  *n = k;
+  return args;
+}
+V rt_apply_n(int argc, V *argv) {
+  if (argc < 2) rt_error("clojure.lang.ArityException", "Wrong number of args (%d) passed to: apply", argc);
+  int64_t n;
+  V *args = apply_args(argc - 2, argv + 1, argv[argc - 1], &n);
+  return rt_call(argv[0], (int)n, args);
+}
+V rt_apply_tail(V f, int argc, V *argv) {
+  if (argc < 1) rt_error("clojure.lang.ArityException", "Wrong number of args (%d) passed to: apply", argc + 1);
+  int64_t fixed = argc - 1, k = known_len(argv[fixed]), n;
+  V *args;
+  if (k >= 0) {                     /* nothing runs that could reuse argv, the shared buffer */
+    n = fixed + k;
+    args = rt_alloc(sizeof(V) * (size_t)(n ? n : 1));
+    for (int64_t i = 0; i < fixed; i++) args[i] = argv[i];
+    int64_t i = fixed;
+    for (RtCur q = rt_cur_of(argv[fixed]); rt_cur_more(&q); rt_cur_step(&q)) args[i++] = rt_cur_get(&q);
+  } else {                          /* realizing the seq may: argv copied first */
+    V *saved = rt_alloc(sizeof(V) * (size_t)argc);
+    for (int i = 0; i < argc; i++) saved[i] = argv[i];
+    args = apply_args(fixed, saved, saved[fixed], &n);
+  }
+  for (int i = 0; i < argc; i++) argv[i] = NIL;
+  RT_MUSTTAIL return rt_tailcall(f, (int)n, args);
 }
 
 /* --------------------------------------------------------------- numbers */
