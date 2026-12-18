@@ -7,4 +7,10 @@ cp="$(cd "$here" && clojure -Spath)" || exit 1
 # the checkout's own paths (src, resources) are relative to it
 cp="$(printf '%s' "$cp" | awk -v here="$here" 'BEGIN { RS = ":"; ORS = "" }
   { sub(/\n$/, ""); if (NR > 1) print ":"; print (substr($0, 1, 1) == "/" ? $0 : here "/" $0) }')"
+# stderr a terminal: cclj tells the stage in one line, as wide as the terminal
+if [ -t 2 ]; then
+  export CCLJ_TTY=1
+  cols="$(stty size < /dev/tty 2>/dev/null | cut -d' ' -f2)"
+  [ "${cols:-0}" -gt 0 ] 2>/dev/null && export COLUMNS="$cols"
+fi
 exec clojure -Scp "$cp" -M -m cclojure.main "$@"

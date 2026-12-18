@@ -24,12 +24,18 @@
   on that classpath, as on the JVM. build --resources copies them into
   resources/ beside the program, where it looks.
 
+  While it works, cclj tells on stderr what it is doing: on a terminal in
+  one changing line, which it wipes at the end, elsewhere a line a stage
+  (`run` keeps quiet there, its output being the program's). -q or --quiet
+  says nothing.
+
   --debug, with any command, makes a debug build: an uncaught exception and a
   crash in C say which Clojure functions were running and at what lines, and
   the program has debug symbols, which show the Clojure source, or with
   --keep-c the generated C."
   (:require [cclojure.compiler :as c]
             [cclojure.deps :as deps]
+            [cclojure.progress :as p]
             [clojure.java.io :as io]
             [clojure.string :as str])
   (:gen-class))
@@ -42,6 +48,7 @@
   (println "       cclj lib     <file.clj>... [-o libname.a|.so|.dylib] [--prefix name] [--cc CC] [--keep-c] [source options]")
   (println "       cclj runtime <dir>")
   (println "any command: --debug, a build for finding what crashed: Clojure stack traces, debug symbols")
+  (println "             -q, --quiet: no word on stderr of what the build is doing")
   (println "source options: --src DIR (also -I DIR), --deps deps.edn, -A:alias..., --no-deps"))
 
 (defn- parse-opts [args]
@@ -54,6 +61,7 @@
         "--debug" (recur more (assoc opts :debug true))
         "--keep-c" (recur more (assoc opts :keep-c true))
         "--resources" (recur more (assoc opts :resources true))
+        ("-q" "--quiet") (recur more (assoc opts :quiet true))
         "--prefix" (recur (rest more) (assoc opts :prefix (first more)))
         ("--src" "-I") (recur (rest more) (update opts :source-paths (fnil conj []) (first more)))
         "--deps" (recur (rest more) (assoc opts :deps-file (first more)))
@@ -119,7 +127,8 @@
   [exe args copts]
   (let [pb (doto (ProcessBuilder. ^java.util.List (into [(.getAbsolutePath (io/file exe))] args)) (.inheritIO))
         env (.environment pb)
-        dirs (concat (remove empty? [(get env "CCLJ_RESOURCE_PATH")]) (map str (deps/resource-dirs (c/dep-roots copts))))]
+        dirs (concat (remove empty? [(get env "CCLJ_RESOURCE_PATH")])
+                     (map str (deps/resource-dirs (binding [p/*mode* nil] (c/dep-roots copts)))))]
     (when (seq dirs) (.put env "CCLJ_RESOURCE_PATH" (str/join ":" dirs)))
     (.waitFor (.start pb))))
 
@@ -135,23 +144,29 @@
       (spit file (test-program nss))
       (let [program (c/compile-program (str file) (update copts :source-paths #(into (vec %) roots)))]
         (c/build-c (c/write-program program (str (io/file dir "c" "user_tests.c"))) exe (build-opts program)))
+      (p/done (when out (str "built " out)))
       (run-program exe [] copts)
       (finally (delete-tree dir)))))
 
 (defn -main [& argv]
   (let [[cmd & args] argv
-        {:keys [positional out cc keep-c prefix debug resources] :as opts} (parse-opts args)
+        {:keys [positional out cc keep-c prefix debug resources quiet] :as opts} (parse-opts args)
+        tty (= "1" (System/getenv "CCLJ_TTY"))
         file (first positional)
         ;; the C, if it stays, is what a debugger shows
         debug (when debug (if (or keep-c (= cmd "compile")) :c :clj))
         copts (cond-> (select-keys opts [:source-paths :deps-file :aliases :no-deps]) debug (assoc :debug debug))
         build-opts (fn [program] (cond-> (select-keys program [:native :libs]) cc (assoc :cc cc) debug (assoc :debug debug)))
         status
+        (binding [p/*mode* (cond quiet nil tty :tty (= cmd "run") nil :else :lines)]
+        (p/start!)
         (try
           (case cmd
             "compile"
             (let [out (or out (str (base-name file) ".c"))]
-              (note-native (:native (compile-to file out copts)))
+              (let [{:keys [native]} (compile-to file out copts)]
+                (p/done (str "wrote " out))
+                (note-native native))
               0)
             "build"
             (let [exe (or out (base-name file))
@@ -165,13 +180,17 @@
                     (finally
                       (doseq [f (reverse (file-seq (.toFile dir)))] (io/delete-file f true))))))
               (when resources
-                (deps/copy-resources! (c/dep-roots copts) (io/file (.getParentFile (.getAbsoluteFile (io/file exe))) "resources")))
+                (let [roots (c/dep-roots copts)]
+                  (p/stage "copying resources")
+                  (deps/copy-resources! roots (io/file (.getParentFile (.getAbsoluteFile (io/file exe))) "resources"))))
+              (p/done (str "built " exe))
               0)
             "run"
             (let [dir (java.nio.file.Files/createTempDirectory "cclj" (make-array java.nio.file.attribute.FileAttribute 0))
                   exe (str dir "/" (base-name file))]
               (let [{:keys [c-paths] :as program} (compile-to file (str exe ".c") copts)]
                 (c/build-c c-paths exe (build-opts program)))
+              (p/done)
               (run-program exe (rest positional) copts))
             "test"
             (run-tests positional opts copts build-opts)
@@ -181,6 +200,7 @@
                                                        (cond-> (assoc copts :keep-c keep-c)
                                                          cc (assoc :cc cc)
                                                          prefix (assoc :prefix prefix)))]
+              (p/done)
               (println (str "wrote " lib ", " header " and " pc))
               (when (seq host-ldflags)
                 (println "note: programs linking" lib "also need:" (str/join " " host-ldflags)
@@ -189,6 +209,6 @@
             "runtime"
             (do (c/write-runtime file debug) 0)
             (do (usage) 2))
-          (catch Exception e (report-error e file)))]
+          (catch Exception e (p/done) (report-error e file))))]
     (shutdown-agents)
     (System/exit status)))

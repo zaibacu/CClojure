@@ -7,6 +7,7 @@
             [cclojure.deps :as deps]
             [cclojure.emit :as e]
             [cclojure.macro-host]
+            [cclojure.progress :as p]
             [cclojure.test-macros :as tm]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -295,6 +296,7 @@
   :lib {:name :key}|nil}] in load order (dependencies first), :entries [ns
   str per entry file]}. :lib is the library a namespace came from."
   [entry-files source-paths & [dep-roots]]
+  (p/stage "reading sources")
   (let [entries (for [f entry-files]
                   (let [file (io/file f)
                         {:keys [forms]} (load-file-forms file 'user)
@@ -357,7 +359,7 @@
                     (:done :skipped) nil
                     (load-ns r file ns path)))
                 (swap! units assoc-in [ns :state] :done)
-                (swap! order conj ns)))
+                (p/step (count (swap! order conj ns)) nil ns)))
             (visit-late [ns]
               (let [{:keys [file forms]} (get @units ns)]
                 (doseq [r (late-of forms) :when (not (get @units r))]
@@ -437,9 +439,11 @@
   "Analyzes the prelude, then each unit in order, in the current a/*state*.
   Returns [{:ns :items}]."
   [units]
+  (p/stage "analyzing")
   (analyze-prelude)
-  (doall
-   (for [{:keys [ns file forms requires] :as unit} units]
+  (p/each
+   units :ns
+   (fn [{:keys [ns file forms requires] :as unit}]
      (do (a/enter-ns! ns)
          (when (:bundled unit)
            (swap! a/*state* #(-> (update % :bundled (fnil conj #{}) ns)
@@ -464,8 +468,10 @@
         c-info (:c-info @a/*state*)
         c-defs (:c-defs @a/*state*)
         c-cb-defs (:c-cb-defs @a/*state*)]
+    (p/stage "generating C")
     (into {}
-          (mapcat (fn [{:keys [ns items]} {:keys [requires]}]
+          (p/each-cat (map vector analyzed units) (comp :ns first)
+                  (fn [[{:keys [ns items]} {:keys [requires]}]]
                     (let [entry? (= ns entry-ns)
                           {:keys [c h]} (e/emit-ns-unit
                                          {:ns ns :items items :entry? entry?
@@ -477,8 +483,7 @@
                                           :c-cb-defs (get c-cb-defs ns)
                                           :main (when entry? (get-in globals [ns '-main :cname]))})]
                       (cond-> [[(str (a/ns-c-prefix ns) ".c") c]]
-                        h (conj [(str (a/ns-c-prefix ns) ".h") h]))))
-                  analyzed units))))
+                        h (conj [(str (a/ns-c-prefix ns) ".h") h]))))))))
 
 (defn- native-info
   "C sources and flags namespaces `nss` (default: all analyzed ones) asked for
@@ -508,6 +513,7 @@
   [{:keys [deps-file aliases no-deps]}]
   (when-not no-deps
     (when-let [f (or deps-file (deps/default-deps-file))]
+      (p/stage "resolving deps.edn")
       (deps/resolve-deps f aliases))))
 
 (defn compile-program
@@ -654,6 +660,10 @@
 
 (def dead-strip-flags (if mac? ["-Wl,-dead_strip"] ["-Wl,--gc-sections"]))
 
+(def ^:private jobs
+  "How many C compilers run at once."
+  (.availableProcessors (Runtime/getRuntime)))
+
 (defn runtime-lib
   "Returns the directory holding the runtime headers and a compiled
   libcclj.a, building and caching it on first use."
@@ -669,10 +679,12 @@
             _ (write-runtime tmp debug)
             map-dir (when debug [(str "-fdebug-prefix-map=" tmp "=" dir)])
             c-files (sort (filter #(str/ends-with? % ".c") (seq (.list tmp))))
-            objs (doall (for [f c-files]
-                          (let [o (str (subs f 0 (- (count f) 2)) ".o")]
-                            (apply sh! (concat [cc "-c"] cflags section-flags map-dir [f "-o" o] [:dir tmp]))
-                            o)))]
+            _ (p/stage "compiling the runtime" "once for these flags")
+            objs (p/each-parallel c-files jobs identity
+                                  (fn [f]
+                                    (let [o (str (subs f 0 (- (count f) 2)) ".o")]
+                                      (apply sh! (concat [cc "-c"] cflags section-flags map-dir [f "-o" o] [:dir tmp]))
+                                      o)))]
         (apply sh! (concat ["ar" "rcs" "libcclj.a"] objs [:dir tmp]))
         (when-not (.renameTo tmp dir)
           (when-not (.exists lib)
@@ -690,6 +702,9 @@
   (or cflags (if debug debug-cflags default-cflags)))
 
 (defn- file-base [path] (str/replace (.getName (io/file path)) #"\.[^.]*$" ""))
+
+(defn- delete-tree [f]
+  (doseq [x (reverse (file-seq (io/file f)))] (io/delete-file x true)))
 
 (defn- cached-object
   "Object file <name>-<hash>.o in `dir`, made by (compile! path) if missing."
@@ -714,18 +729,25 @@
   (let [module-key (fn [p] (get (:modules libs) (.getName (io/file p))))
         lib-dir (fn [k] (io/file rt "libs" k))
         lib-sources (set (mapcat :sources (vals (:native libs))))
-        compile-with (fn [args src] (fn [o] (apply sh! (concat [cc "-c"] args [src "-o" o]))))]
-    {:objects (doall
-               (concat
-                (for [p c-paths :let [k (module-key p)] :when k]
-                  (let [args (concat cflags section-flags (get-in libs [:native k :cflags]) ["-I" rt])]
-                    (cached-object (lib-dir k) (file-base p) (sha1 (str (slurp p) "\n" (str/join " " args)))
-                                   (compile-with args p))))
-                (for [[k {lib-cflags :cflags srcs :sources}] (:native libs) src srcs]
-                  (let [args (concat cflags section-flags lib-cflags ["-I" rt])]
-                    (cached-object (lib-dir k) (file-base src)
-                                   (sha1 (str src "\n" (slurp src) "\n" (str/join " " args)))
-                                   (compile-with args src))))))
+        compile-with (fn [args src] (fn [o] (apply sh! (concat [cc "-c"] args [src "-o" o]))))
+        ;; [dir name hash compile! source] of each object
+        specs (concat
+               (for [p c-paths :let [k (module-key p)] :when k]
+                 (let [args (concat cflags section-flags (get-in libs [:native k :cflags]) ["-I" rt])]
+                   [(lib-dir k) (file-base p) (sha1 (str (slurp p) "\n" (str/join " " args)))
+                    (compile-with args p) p]))
+               (for [[k {lib-cflags :cflags srcs :sources}] (:native libs) src srcs]
+                 (let [args (concat cflags section-flags lib-cflags ["-I" rt])]
+                   [(lib-dir k) (file-base src)
+                    (sha1 (str src "\n" (slurp src) "\n" (str/join " " args)))
+                    (compile-with args src) src])))
+        made? (fn [[dir name hash]] (.isFile (io/file dir (str name "-" hash ".o"))))
+        todo (vals (into {} (for [s (remove made? specs)] [(take 3 s) s])))]
+    (when (seq todo)
+      (p/stage "compiling libraries" (str (count todo) " of " (p/files (count specs)) ", kept for later builds"))
+      (p/each-parallel todo jobs #(file-base (nth % 4))
+                       (fn [[dir name hash compile!]] (cached-object dir name hash compile!))))
+    {:objects (mapv (fn [[dir name hash compile!]] (cached-object dir name hash compile!)) specs)
      :c-paths (remove module-key c-paths)
      :sources (remove lib-sources sources)}))
 
@@ -740,12 +762,25 @@
         c-paths (if (string? c-paths) [c-paths] c-paths)
         {:keys [objects c-paths sources]} (library-objects c-paths (:sources native) libs
                                                            (assoc opts :rt rt))]
-    ;; link flags of libraries' namespaces are in :ldflags too
-    (apply sh! (concat [cc] cflags (:cflags native) ["-I" rt] c-paths sources objects
-                       [(str rt "/libcclj.a")] (:ldflags native) ["-lm" "-lpthread"]
-                       dead-strip-flags
-                       (when (and debug (not mac?)) ["-rdynamic"])     ; names for backtrace()
-                       ["-o" exe-path]))
+    (let [tmp (.toFile (java.nio.file.Files/createTempDirectory "cclj-obj" (make-array java.nio.file.attribute.FileAttribute 0)))
+          srcs (vec (concat c-paths sources))]
+      (try
+        (p/stage "compiling C" (p/files (count srcs)))
+        (let [own (p/each-parallel (map-indexed vector srcs) jobs #(file-base (second %))
+                                   (fn [[i src]]
+                                     (let [o (str (io/file tmp (str i "-" (file-base src) ".o")))]
+                                       (apply sh! (concat [cc "-c"] cflags (:cflags native) ["-I" rt src "-o" o]))
+                                       o)))]
+          (p/stage "linking")
+          ;; link flags of libraries' namespaces are in :ldflags too
+          (apply sh! (concat [cc] cflags own objects
+                             [(str rt "/libcclj.a")] (:ldflags native) ["-lm" "-lpthread"]
+                             dead-strip-flags
+                             (when (and debug (not mac?)) ["-rdynamic"])     ; names for backtrace()
+                             ["-o" exe-path]))
+          ;; on a Mac the debug symbols stay in the objects: gather them first
+          (when (and debug mac?) (sh! "dsymutil" exe-path)))
+        (finally (delete-tree tmp))))
     exe-path))
 
 (defn write-program
@@ -776,9 +811,6 @@
       (str/replace #"\.(a|so|dylib)$" "")
       (str/replace #"^lib" "")
       (e/c-ident)))
-
-(defn- delete-tree [f]
-  (doseq [x (reverse (file-seq (io/file f)))] (io/delete-file x true)))
 
 (defn- pkg-config
   "Text of a pkg-config file for library `out-file` with header in the same
@@ -834,19 +866,17 @@
             {cached :objects c-paths :c-paths sources :sources}
             (library-objects c-paths (:sources native) (:libs lib)
                              {:cc cc :cflags (cflags-of opts) :rt rt})
-            objs (doall (concat
-                         (for [p c-paths]
-                           (let [o (str (subs p 0 (- (count p) 2)) ".o")]
-                             (apply sh! (concat [cc "-c"] cflags section-flags (:cflags native)
-                                                ["-I" rt p "-o" o] [:dir tmp]))
-                             o))
-                         (for [[i src] (map-indexed vector sources)]
-                           (let [o (str "native_" i ".o")]
-                             (apply sh! (concat [cc "-c"] cflags section-flags (:cflags native)
-                                                ["-I" rt src "-o" o] [:dir tmp]))
-                             o))
-                         cached))
+            todo (concat (for [p c-paths] [p (str (subs p 0 (- (count p) 2)) ".o")])
+                         (for [[i src] (map-indexed vector sources)] [src (str "native_" i ".o")]))
+            _ (p/stage "compiling C" (p/files (count todo)))
+            objs (concat (p/each-parallel todo jobs #(file-base (first %))
+                                          (fn [[src o]]
+                                            (apply sh! (concat [cc "-c"] cflags section-flags (:cflags native)
+                                                               ["-I" rt src "-o" o] [:dir tmp]))
+                                            o))
+                         cached)
             rt-lib (str rt "/libcclj.a")]
+        (p/stage "linking")
         (spit (io/file tmp "exports.txt") (str (str/join "\n" (map sym (:exports lib))) "\n"))
         (spit (io/file tmp "exports.map")
               (str "{ global: " (str/join " " (map #(str % ";") (:exports lib))) " local: *; };\n"))
