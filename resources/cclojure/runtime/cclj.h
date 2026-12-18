@@ -200,7 +200,7 @@ typedef struct { Obj h; uint32_t hash; uint32_t n; V kvs[]; } HColl;
 typedef struct { Obj h; V map; } Set;
 typedef V (*FnCode)(V self, int argc, V *argv);
 typedef struct { Obj h; FnCode code; const char *name; int64_t nfree; V free[]; } Fn;
-typedef struct { Obj h; V val; V validator; } Atom;
+typedef struct { Obj h; V val; V validator; V watches; } Atom;   /* watches: {key fn} or NULL */
 typedef struct { Obj h; V msg; V data; V cause; const char *cls; V fields;  /* fields: a host's own (SQLState…) */
 #ifdef RT_DEBUG
   V trace;                /* string: where it was made */
@@ -1252,7 +1252,7 @@ enum { TYPE_RECORD, TYPE_DEFTYPE, TYPE_REIFY };
   X(comparator) X(entryKey) X(seqFrom) X(meta) X(withMeta) X(swap) X(reset) X(compareAndSet) \
   X(swapVals) X(resetVals) X(compareTo) X(close) X(run) X(call) X(first) X(next) X(more) \
   X(reduce) X(kvreduce) X(hasNext) X(iterator) X(size) X(isEmpty) X(containsValue) X(keySet) \
-  X(values) X(entrySet) X(toArray) X(containsAll) X(remove)
+  X(values) X(entrySet) X(toArray) X(containsAll) X(remove) X(alterMeta) X(resetMeta)
 #define RT_IM_ENUM(n) IM_##n,
 enum { RT_IMETHODS(RT_IM_ENUM) IM_N };
 
@@ -1267,7 +1267,9 @@ enum {
   IF_JSET = 1 << 20, IF_JMAP = 1 << 21, IF_COMPARABLE = 1 << 22
 };
 
-typedef struct { Obj h; V m[IM_N]; } IMethods;   /* fn or NIL, by IM_ */
+/* m: fn or NIL, by IM_; other: {:name fn} of the methods of other names
+   (an interface's of the JVM's, newThread, currentNS ...), for (.name x) */
+typedef struct { Obj h; V m[IM_N]; V other; } IMethods;
 /* ifaces: the full names (symbols) of the interfaces it implements, for
    protocol dispatch; methods: their implementations; flags: IF_ */
 typedef struct {
@@ -1284,6 +1286,10 @@ static inline bool rt_is_record(V v) {
   return rt_type(v) == T_INSTANCE && ((TypeObj *)((Instance *)v)->type)->kind == TYPE_RECORD;
 }
 static inline TypeObj *rt_itype(V v) { return (TypeObj *)((Instance *)v)->type; }
+/* a reify's instance: as on the JVM, an IObj (it has metadata) */
+static inline bool rt_is_reify(V v) {
+  return rt_type(v) == T_INSTANCE && ((TypeObj *)((Instance *)v)->type)->kind == TYPE_REIFY;
+}
 /* the interface flags of x (0 when not a deftype / reify / record) */
 static inline int64_t rt_iflags(V v) { return rt_type(v) == T_INSTANCE ? rt_itype(v)->flags : 0; }
 /* instance x's implementation of interface method m, or NIL */
@@ -1304,7 +1310,25 @@ V rt_map_to_record(V type, V m);
 V rt_record_p(V v);
 V rt_instance_of(V type, V x);
 V rt_field(V x, V k);
-V rt_field_at(V x, V i);                 /* a deftype's i-th field */
+V rt_field_at(V x, V i);
+V rt_set_field_at(V x, V i, V v);
+V rt_has_imethod_p(V x, V name);
+V rt_local_var(V val);
+V rt_find_var(V sym);
+V rt_ns_publics(V ns);
+V rt_file_set_modified(V file, V ms);
+V rt_all_ns(void);
+V rt_getenv_all(void);
+V rt_std_out(void);
+V rt_std_err(void);
+V rt_std_in(void);
+V rt_set_field(V x, V k, V v);
+V rt_var_set_root(V v, V val);
+V rt_var_sym(V v);
+V rt_add_watch(V r, V k, V f);
+V rt_remove_watch(V r, V k);
+void rt_notify_watches(V r, V old, V nv);
+V rt_var_thread_bound_p(V v);                 /* a deftype's i-th field */
 V rt_reify(V type, V impls, V fns);
 V rt_make_protocol(V name, V methods);
 V rt_extend(V key, V proto, V fns);

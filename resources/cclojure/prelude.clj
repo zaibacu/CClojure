@@ -806,25 +806,152 @@
 
 (defn vary-meta [x f & args] (with-meta x (apply f (meta x) args)))
 
+;; ----------------------------------------------------------- hierarchies
+
+(defn make-hierarchy
+  "Creates a hierarchy object for use with derive, isa? etc."
+  [] {:parents {} :descendants {} :ancestors {}})
+
+(def ^:private global-hierarchy (make-hierarchy))
+
+(defn isa?
+  "Returns true if (= child parent), or child is directly or indirectly derived
+  from parent through a relationship established via derive, or (for vectors)
+  each element of child isa? the one of parent. Classes are isa? only by
+  derive and equality here."
+  ([child parent] (isa? global-hierarchy child parent))
+  ([h child parent]
+   (or (= child parent)
+       (contains? ((:ancestors h) child) parent)
+       (and (vector? parent) (vector? child)
+            (= (count parent) (count child))
+            (loop [ret true i 0]
+              (if (or (not ret) (= i (count parent)))
+                ret
+                (recur (isa? h (child i) (parent i)) (inc i))))))))
+
+(defn parents
+  "The immediate parents of tag, through derive."
+  ([tag] (parents global-hierarchy tag))
+  ([h tag] (not-empty (get (:parents h) tag))))
+
+(defn ancestors
+  "The immediate and indirect parents of tag, through derive."
+  ([tag] (ancestors global-hierarchy tag))
+  ([h tag] (not-empty (get (:ancestors h) tag))))
+
+(defn descendants
+  "The immediate and indirect children of tag, through derive."
+  ([tag] (descendants global-hierarchy tag))
+  ([h tag] (if (class? tag)
+             (throw (UnsupportedOperationException. "Can't get descendants of classes"))
+             (not-empty (get (:descendants h) tag)))))
+
+(defn derive
+  "Establishes a parent/child relationship between parent and tag. With no h,
+  in the global hierarchy, and then both are namespace-qualified."
+  ([tag parent]
+   (assert (namespace parent))
+   (assert (or (class? tag) (and (or (keyword? tag) (symbol? tag)) (namespace tag))))
+   (alter-var-root #'global-hierarchy derive tag parent) nil)
+  ([h tag parent]
+   (assert (not= tag parent))
+   (assert (or (class? tag) (keyword? tag) (symbol? tag)))
+   (assert (or (keyword? parent) (symbol? parent)))
+   (let [tp (:parents h) td (:descendants h) ta (:ancestors h)
+         tf (fn [m source sources target targets]
+              (reduce (fn [ret k]
+                        (assoc ret k (reduce conj (get targets k #{}) (cons target (targets target)))))
+                      m (cons source (sources source))))]
+     (or (when-not (contains? (tp tag) parent)
+           (when (contains? (ta tag) parent)
+             (throw (Exception. (print-str tag "already has" parent "as ancestor"))))
+           (when (contains? (ta parent) tag)
+             (throw (Exception. (print-str "Cyclic derivation:" parent "has" tag "as ancestor"))))
+           {:parents (assoc (:parents h) tag (conj (get tp tag #{}) parent))
+            :ancestors (tf (:ancestors h) tag td parent ta)
+            :descendants (tf (:descendants h) parent ta tag td)})
+         h))))
+
+(defn underive
+  "Removes a parent/child relationship between parent and tag."
+  ([tag parent] (alter-var-root #'global-hierarchy underive tag parent) nil)
+  ([h tag parent]
+   (let [parent-map (:parents h)
+         childs-parents (if (parent-map tag) (disj (parent-map tag) parent) #{})
+         new-parents (if (not-empty childs-parents)
+                       (assoc parent-map tag childs-parents)
+                       (dissoc parent-map tag))
+         deriv-seq (flatten (map #(cons (key %) (interpose (key %) (val %))) (seq new-parents)))]
+     (if (contains? (parent-map tag) parent)
+       (reduce #(apply derive %1 %2) (make-hierarchy) (partition 2 deriv-seq))
+       h))))
+
 ;; ---------------------------------------------------------- multimethods
 
+;; {multi-fn {:name :methods (atom {dv f}) :prefers (atom {dv #{dv}}) :default :hierarchy :cache (atom)}}
 (def ^:private multi-tables (atom {}))
 
-(defn make-multi [mname dispatch-fn default-val]
-  (let [methods (atom {})
-        f (fn [& args]
-            (let [dv (apply dispatch-fn args)
-                  ms @methods
-                  m (or (get ms dv) (get ms default-val))]
-              (if m
-                (apply m args)
-                (throw (IllegalArgumentException.
-                        (str "No method in multimethod '" mname "' for dispatch value: " (pr-str dv)))))))]
-    (swap! multi-tables assoc f methods)
-    f))
+(defn- multi-prefers? [pt h x y]
+  (or (contains? (get pt x) y)
+      (some #(multi-prefers? pt h x %) (parents h y))
+      (some #(multi-prefers? pt h % y) (parents h x))
+      false))
+
+(defn- multi-find
+  "The method for dispatch value dv, as clojure.lang.MultiFn finds it: its
+  own, else the most specific that dv isa? (prefer-method decides between
+  two), else the default's; nil if none. Found ones are cached until the
+  methods, preferences or hierarchy change."
+  [{mname :name :keys [methods prefers default hierarchy cache]} dv]
+  (let [ms @methods]
+    (or (get ms dv)
+        (let [h (if hierarchy @hierarchy global-hierarchy)
+              pt @prefers
+              c @cache
+              c (if (and c (identical? (:ms c) ms) (identical? (:pt c) pt) (identical? (:h c) h))
+                  c
+                  (reset! cache {:ms ms :pt pt :h h :found {}}))
+              found (:found c)]
+          (if (contains? found dv)
+            (get found dv)
+            (let [dominates? (fn [x y] (or (multi-prefers? pt h x y) (isa? h x y)))
+                  best (reduce (fn [best [k f :as e]]
+                                 (if (isa? h dv k)
+                                   (let [best (if (or (nil? best) (dominates? k (key best))) e best)]
+                                     (when-not (dominates? (key best) k)
+                                       (throw (IllegalArgumentException.
+                                               (str "Multiple methods in multimethod '" mname
+                                                    "' match dispatch value: " (pr-str dv) " -> " (pr-str k)
+                                                    " and " (pr-str (key best)) ", and neither is preferred"))))
+                                     best)
+                                   best))
+                               nil ms)
+                  f (if best (val best) (get ms default))]
+              (swap! cache (fn [c] (if (identical? (:ms c) ms) (assoc-in c [:found dv] f) c)))
+              f))))))
+
+(defn make-multi
+  ([mname dispatch-fn default-val] (make-multi mname dispatch-fn default-val nil))
+  ([mname dispatch-fn default-val hierarchy]
+   (let [table {:name mname :methods (atom {}) :prefers (atom {}) :default default-val
+                :hierarchy hierarchy :cache (atom nil)}
+         f (fn [& args]
+             (let [dv (apply dispatch-fn args)
+                   m (multi-find table dv)]
+               (if m
+                 (apply m args)
+                 (throw (IllegalArgumentException.
+                         (str "No method in multimethod '" mname "' for dispatch value: " (pr-str dv)))))))]
+     (swap! multi-tables assoc f table)
+     f)))
+
+(defn- multi-table [multi]
+  (or (get @multi-tables multi)
+      (throw (ClassCastException. (str "class " (class multi) " cannot be cast to class clojure.lang.MultiFn")))))
 
 (defn add-method [multi dispatch-val f]
-  (swap! (get @multi-tables multi) assoc dispatch-val f)
+  (swap! (:methods (multi-table multi)) assoc dispatch-val f)
   multi)
 
 ;; The printer (str.c) looks here for the methods a program adds, and prints
@@ -832,26 +959,65 @@
 (def print-method
   (let [methods (atom {})
         f (fn [x w] (print-method* x w))]
-    (swap! multi-tables assoc f methods)
+    (swap! multi-tables assoc f {:name 'print-method :methods methods :prefers (atom {}) :default :default
+                                 :cache (atom nil)})
     (print-table* methods)
     f))
 ;; for code that adds methods to it: *print-dup* is ignored
 (def print-dup (make-multi 'print-dup (fn [x w] (class x)) :default))
 
 (defn multi?* [f] (contains? @multi-tables f))
-(defn methods [multi] @(get @multi-tables multi))
+(defn methods
+  "Given a multimethod, returns a map of dispatch values -> dispatch fns"
+  [multi] @(:methods (multi-table multi)))
 
 (defn get-method
-  "The method multi has for dispatch-val, else its default's, or nil."
+  "Given a multimethod and a dispatch value, returns the dispatch fn that
+  would apply to that value, or nil if none apply and there is no default"
   [multi dispatch-val]
-  (let [ms (methods multi)]
-    (or (get ms dispatch-val) (get ms :default)
-        ;; the printer's own
-        (when (= multi print-method) (fn [x w] (print-builtin* x w))))))
+  (or (multi-find (multi-table multi) dispatch-val)
+      ;; the printer's own
+      (when (= multi print-method) (fn [x w] (print-builtin* x w)))))
 
-(defn remove-method [multi dispatch-val]
-  (swap! (get @multi-tables multi) dissoc dispatch-val)
+(defn remove-method
+  "Removes the method of multimethod associated with dispatch-value."
+  [multi dispatch-val]
+  (swap! (:methods (multi-table multi)) dissoc dispatch-val)
   multi)
+
+(defn remove-all-methods
+  "Removes all of the methods of multimethod."
+  [multi]
+  (reset! (:methods (multi-table multi)) {})
+  multi)
+
+(defn prefer-method
+  "Causes the multimethod to prefer matches of dispatch-val-x over dispatch-val-y
+  when there is a conflict"
+  [multi dispatch-val-x dispatch-val-y]
+  (let [{:keys [prefers hierarchy name]} (multi-table multi)
+        h (if hierarchy @hierarchy global-hierarchy)]
+    (when (multi-prefers? @prefers h dispatch-val-y dispatch-val-x)
+      (throw (IllegalStateException.
+              (str "Preference conflict in multimethod '" name "': " (pr-str dispatch-val-y)
+                   " is already preferred to " (pr-str dispatch-val-x)))))
+    (swap! prefers update dispatch-val-x (fnil conj #{}) dispatch-val-y)
+    multi))
+
+(defn prefers
+  "Given a multimethod, returns a map of preferred value -> set of other values"
+  [multi] @(:prefers (multi-table multi)))
+
+;; clojure.lang.MultiFn, for code that makes or calls one as a Java object
+(defn- multi-fn-new [mname dispatch-fn default-val hierarchy]
+  (make-multi (symbol (str mname)) dispatch-fn default-val hierarchy))
+(defn- multi-fn-reset [multi]
+  (let [{:keys [methods prefers]} (multi-table multi)]
+    (reset! methods {}) (reset! prefers {}) multi))
+(java-class* clojure.lang.MultiFn
+  {:new multi-fn-new :instance multi?*
+   :methods {addMethod add-method getMethod get-method removeMethod remove-method preferMethod prefer-method
+             getMethodTable methods getPreferTable prefers reset multi-fn-reset}})
 
 ;; ------------------------------------------------------------------ misc
 
@@ -904,7 +1070,7 @@
 (defn file-mkdir* [f] (file-change* 1 f))
 (defn file-create* [f] (file-change* 2 f))
 (defn file-parent* [f]
-  (let [p (file-path* f) i (clojure.string/last-index-of p "/")]
+  (let [p (file-path* f) i (last-index-of-2* p "/")]
     (cond (nil? i) nil
           (pos? i) (subs p 0 i)
           (> (count p) 1) "/")))
@@ -1030,17 +1196,33 @@
   (when-let [parent (file-parent-file* (apply clojure.java.io/file f more))]
     (file-mkdirs* parent)))
 
-(defn clojure.java.io/copy [in out & opts]
-  (let [buf (byte-array 8192)
-        in (if (stream-kind* in) in (clojure.java.io/input-stream in))]
-    (if (= :writer (stream-kind* out))
-      (write-str* out (slurp in))
-      (loop []
-        (let [n (read-bytes* in buf 0 8192)]
-          (when (pos? n)
-            (write-bytes* out buf 0 n)
-            (recur)))))
-    nil))
+(defn clojure.java.io/copy
+  "Copies input (a stream, a reader, a File, bytes or a String's text) to
+  output (a stream, a writer, or a File, opened and closed around it)."
+  [in out & opts]
+  (if-not (stream-kind* out)
+    (with-open [o (clojure.java.io/output-stream out)]
+      (apply clojure.java.io/copy in o opts))
+    (let [buf (byte-array 8192)]
+      (cond
+        (string? in)
+        (if (= :writer (stream-kind* out))
+          (write-str* out in)
+          (let [b (string-bytes* in (or (:encoding (apply hash-map opts)) "UTF-8"))]
+            (write-bytes* out b 0 (count b))))
+        :else
+        (let [opened? (not (stream-kind* in))
+              in (if opened? (clojure.java.io/input-stream in) in)]
+          (try
+            (if (= :writer (stream-kind* out))
+              (write-str* out (slurp in))
+              (loop []
+                (let [n (read-bytes* in buf 0 8192)]
+                  (when (pos? n)
+                    (write-bytes* out buf 0 n)
+                    (recur)))))
+            (finally (when opened? (.close in))))))
+      nil)))
 
 (defn string-split* [s re] (clojure.string/split s (re-pattern re)))
 
@@ -1065,7 +1247,7 @@
   ([x y from] (or (clojure.string/index-of x (needle* y) from) -1)))
 (defn method-last-index-of*
   ([x y] (if (string? x)
-           (or (clojure.string/last-index-of x (needle* y)) -1)
+           (or (last-index-of-2* x (needle* y)) -1)
            (loop [i 0 s (seq x) found -1]
              (if s (recur (inc i) (next s) (if (= y (first s)) i found)) found))))
   ([x y from] (if (neg? from)
@@ -1122,6 +1304,52 @@
              (apply dissoc m (keys kmap))
              kmap))
 
+(defn clojure.set/project
+  "Returns a rel of the elements of xrel with only the keys in ks"
+  [xrel ks]
+  (with-meta (set (map #(select-keys % ks) xrel)) (meta xrel)))
+
+(defn clojure.set/rename
+  "Returns a rel of the maps in xrel with the keys in kmap renamed to the vals in kmap"
+  [xrel kmap]
+  (with-meta (set (map #(clojure.set/rename-keys % kmap) xrel)) (meta xrel)))
+
+(defn clojure.set/index
+  "Returns a map of the distinct values of ks in the xrel mapped to a
+  set of the maps in xrel with the corresponding values of ks."
+  [xrel ks]
+  (reduce
+   (fn [m x]
+     (let [ik (select-keys x ks)]
+       (assoc m ik (conj (get m ik #{}) x))))
+   {} xrel))
+
+(defn clojure.set/join
+  "When passed 2 rels, returns the rel corresponding to the natural
+  join. When passed an additional keymap, joins on the corresponding
+  keys."
+  ([xrel yrel]
+   (if (and (seq xrel) (seq yrel))
+     (let [ks (clojure.set/intersection (set (keys (first xrel))) (set (keys (first yrel))))
+           [r s] (if (<= (count xrel) (count yrel)) [xrel yrel] [yrel xrel])
+           idx (clojure.set/index r ks)]
+       (reduce (fn [ret x]
+                 (if-let [found (idx (select-keys x ks))]
+                   (reduce #(conj %1 (merge %2 x)) ret found)
+                   ret))
+               #{} s))
+     #{}))
+  ([xrel yrel km]
+   (let [[r s k] (if (<= (count xrel) (count yrel))
+                   [xrel yrel (clojure.set/map-invert km)]
+                   [yrel xrel km])
+         idx (clojure.set/index r (vals k))]
+     (reduce (fn [ret x]
+               (if-let [found (idx (clojure.set/rename-keys (select-keys x (keys k)) k))]
+                 (reduce #(conj %1 (merge %2 x)) ret found)
+                 ret))
+             #{} s))))
+
 ;; clojure.walk
 (defn clojure.walk/walk [inner outer form]
   (cond
@@ -1137,6 +1365,35 @@
 
 (defn clojure.walk/prewalk [f form]
   (clojure.walk/walk (fn [x] (clojure.walk/prewalk f x)) identity (f form)))
+
+(defn clojure.walk/postwalk-replace
+  "Recursively transforms form by replacing keys in smap with their values.
+  Does replacement at the leaves of the tree first."
+  [smap form]
+  (clojure.walk/postwalk (fn [x] (if (contains? smap x) (smap x) x)) form))
+
+(defn clojure.walk/prewalk-replace
+  "Recursively transforms form by replacing keys in smap with their values.
+  Does replacement at the root of the tree first."
+  [smap form]
+  (clojure.walk/prewalk (fn [x] (if (contains? smap x) (smap x) x)) form))
+
+(defn clojure.walk/postwalk-demo
+  "Demonstrates the behavior of postwalk by printing each form as it is
+  walked. Returns form."
+  [form]
+  (clojure.walk/postwalk (fn [x] (print "Walked: ") (prn x) x) form))
+
+(defn clojure.walk/prewalk-demo
+  "Demonstrates the behavior of prewalk by printing each form as it is
+  walked. Returns form."
+  [form]
+  (clojure.walk/prewalk (fn [x] (print "Walked: ") (prn x) x) form))
+
+(defn clojure.walk/macroexpand-all
+  "Recursively performs all possible macroexpansions in form: a compiled
+  program has no macros at run time, so form."
+  [form] form)
 
 (defn clojure.walk/keywordize-keys [m]
   (clojure.walk/postwalk
@@ -1201,14 +1458,19 @@
   [& fns]
   (pmap (fn [f] (f)) fns))
 
-;; clojure.core/Inst: a host object whose class registers :inst-ms
-(defn inst? [x] (boolean (some-> (host-class* x) (host-class-opt* :inst-ms))))
+;; clojure.core/Inst: a host object whose class registers :inst-ms, or a
+;; type extending the protocol
+(defprotocol Inst (inst-ms* [inst]))
+(defn- host-inst-ms [x] (some-> (host-class* x) (host-class-opt* :inst-ms)))
+(defn inst? [x] (boolean (or (host-inst-ms x) (and (some? x) (satisfies? Inst x)))))
 (defn inst-ms [x]
-  (if-let [f (some-> (host-class* x) (host-class-opt* :inst-ms))]
+  (if-let [f (host-inst-ms x)]
     (f x)
-    (throw (IllegalArgumentException.
-            (str "No implementation of method: :inst-ms* of protocol: #'clojure.core/Inst found for class: "
-                 (if (nil? x) "nil" (type x)))))))
+    (if (and (some? x) (satisfies? Inst x))
+      (inst-ms* x)
+      (throw (IllegalArgumentException.
+              (str "No implementation of method: :inst-ms* of protocol: #'clojure.core/Inst found for class: "
+                   (if (nil? x) "nil" (type x))))))))
 
 (defn infinite? [num] (let [d (double num)] (or (== d ##Inf) (== d ##-Inf))))
 
@@ -1220,6 +1482,88 @@
 (defn bit-and-not [x y] (bit-and x (bit-not y)))
 (defn vector-of [t & xs] (vec xs))   ; no primitive vectors: a plain one
 (defn clojure-version [] "1.12.0")
+(def ^:dynamic *clojure-version* {:major 1 :minor 12 :incremental 0 :qualifier nil})
+(def ^:dynamic *unchecked-math* false)
+(def ^:dynamic *flush-on-newline* true)
+(defn any? "Returns true given any argument." [_x] true)
+(def ^:private system-newline "\n")
+(defn- print-simple [o w] (.write w (str o)))
+
+(defn special-symbol?
+  "Returns true if s names a special form"
+  [s]
+  (contains? '#{& monitor-exit case* try reify* finally loop* do letfn* if clojure.core/import* new
+                deftype* let* fn* recur set! . var quote catch throw monitor-enter def}
+             s))
+
+(def ^:private munge-chars
+  [["-" "_"] [":" "_COLON_"] ["+" "_PLUS_"] [">" "_GT_"] ["<" "_LT_"] ["=" "_EQ_"] ["~" "_TILDE_"]
+   ["!" "_BANG_"] ["@" "_CIRCA_"] ["#" "_SHARP_"] ["'" "_SINGLEQUOTE_"] ["\"" "_DOUBLEQUOTE_"]
+   ["%" "_PERCENT_"] ["^" "_CARET_"] ["&" "_AMPERSAND_"] ["*" "_STAR_"] ["|" "_BAR_"] ["{" "_LBRACE_"]
+   ["}" "_RBRACE_"] ["[" "_LBRACK_"] ["]" "_RBRACK_"] ["/" "_SLASH_"] ["\\" "_BSLASH_"] ["?" "_QMARK_"]])
+(def ^:private munge-map (into {} (map (fn [[c s]] [(first c) s]) munge-chars)))
+(def ^:private demunge-map (into {} (map (fn [[c s]] [s c]) munge-chars)))
+(def ^:private demunge-pattern
+  (re-pattern (clojure.string/join "|" (map #(java.util.regex.Pattern/quote %)
+                                            (sort-by count > (keys demunge-map))))))
+
+(defn- compiler-munge [s]
+  (apply str (map (fn [c] (get munge-map c c)) (str s))))
+(defn munge [s] ((if (symbol? s) symbol str) (compiler-munge s)))
+(defn- compiler-demunge [s]
+  (clojure.string/replace (str s) demunge-pattern (fn [m] (get demunge-map m))))
+(java-class* clojure.lang.Compiler {:static {munge compiler-munge demunge compiler-demunge}})
+
+(defn thread-bound?
+  "Returns true if all of the vars provided as arguments have thread-local bindings."
+  [& vars] (every? var-thread-bound?* vars))
+
+(defn alter-var-root*
+  "(alter-var-root v f args...) of a var that is a value"
+  [v f & args]
+  (locking v (var-set-root* v (apply f (deref v) args))))
+(defn alter-var-root
+  "Atomically alters the root binding of var v by applying f to its current
+  value plus any args (as a function: (alter-var-root #'x f) is a macro)"
+  [v f & args] (apply alter-var-root* v f args))
+(defn resolve-at-runtime*
+  ([sym] (find-var* sym))
+  ([_env sym] (find-var* sym)))
+(defn resolve
+  "The var a qualified symbol names among the program's public globals, or nil."
+  ([sym] (find-var* sym))
+  ([_env sym] (find-var* sym)))
+(defn find-var
+  "Returns the global var named by the namespace-qualified symbol, or nil."
+  [sym] (find-var* sym))
+
+;; Namespaces at run time: a namespace is its name, and what it holds is
+;; what the program compiled into it, its public globals
+(defn all-ns
+  "The program's namespaces (those with public globals), as symbols."
+  [] (seq (all-ns*)))
+(defn find-ns
+  "The namespace named by the symbol, if the program has it, else nil."
+  [sym] (when (contains? (all-ns*) sym) sym))
+(defn ns-publics "{name var} of the public globals of namespace ns." [ns] (ns-publics* (the-ns ns)))
+(defn ns-interns "As ns-publics: private globals are not kept for run time." [ns] (ns-publics ns))
+(defn ns-map "As ns-publics: what a namespace refers is resolved at compile time." [ns] (ns-publics ns))
+(defn ns-aliases "Aliases are resolved at compile time: none are left at run time." [_ns] {})
+(defn ns-resolve
+  ([ns sym] (ns-resolve ns nil sym))
+  ([ns _env sym]
+   (if (namespace sym) (find-var* sym) (find-var* (symbol (str (the-ns ns)) (name sym))))))
+(defn create-ns
+  "A namespace is its name: code cannot be added to one at run time."
+  [sym] sym)
+(defn remove-ns [_sym] nil)
+(defn eval
+  "A compiled program has no compiler at run time: an UnsupportedOperationException."
+  [_form]
+  (throw (UnsupportedOperationException. "eval is not supported in a compiled program")))
+(defn var-set
+  "Sets the value of a var (here, of with-local-vars and anonymous vars) to val."
+  [v val] (var-set-root* v val))
 ;; printing never truncates; bound by programs that ask it not to
 (def ^:dynamic *print-length* nil)
 (def ^:dynamic *print-level* nil)
@@ -1250,6 +1594,29 @@
   (hashCode [_] (+ (* 31 (java-hash* tag)) (if (nil? form) 0 (java-hash* form)))))
 (defn tagged-literal [tag form] (TaggedLiteral. tag form))
 (defn tagged-literal? [x] (instance? TaggedLiteral x))
+(defmethod print-method TaggedLiteral [x w]
+  (.write w "#") (.write w (str (:tag x))) (.write w " ") (print-method (:form x) w))
+
+(deftype ReaderConditional [form splicing?]
+  clojure.lang.ILookup
+  (valAt [_ k] (case k :form form :splicing? splicing? nil))
+  (valAt [_ k nf] (case k :form form :splicing? splicing? nf))
+  Object
+  (equals [_ o] (and (instance? ReaderConditional o) (= form (:form o)) (= splicing? (:splicing? o))))
+  (hashCode [_] (+ (* 31 (java-hash* form)) (if splicing? 1231 1237))))
+(defn reader-conditional
+  "Construct a data representation of a reader conditional."
+  [form splicing?] (ReaderConditional. form (boolean splicing?)))
+(defn reader-conditional? [x] (instance? ReaderConditional x))
+(defmethod print-method ReaderConditional [x w]
+  (.write w (if (:splicing? x) "#?@" "#?")) (print-method (:form x) w))
+
+(def default-data-readers
+  "Default map of data reader functions provided by Clojure."
+  {'uuid (fn [s] (java.util.UUID/fromString s))
+   'inst (fn [s] (edn-read-string* {} (str "#inst " (pr-str s))))})
+(def ^:dynamic *data-readers* {})
+(def ^:dynamic *default-data-reader-fn* nil)
 
 (defn clojure.edn/read-string
   "The first form of string s as data. opts: :eof, what to return at the end
@@ -1894,7 +2261,9 @@
         (throw (make-exception* "java.nio.file.FileAlreadyExistsException" (str to) nil))
         (file-rename* from to) to
         :else (throw (make-exception* "java.nio.file.FileSystemException" (str from " -> " to) nil))))
-(java-class* java.nio.file.Files {:static {copy files-copy write files-write exists files-exists move files-move}})
+(defn- files-symlink? [f] (file-stat* 8 f))
+(java-class* java.nio.file.Files {:static {copy files-copy write files-write exists files-exists move files-move
+                                           isSymbolicLink files-symlink?}})
 (java-class* java.nio.file.StandardCopyOption
   {:static {REPLACE_EXISTING replace-existing COPY_ATTRIBUTES copy-attributes ATOMIC_MOVE atomic-move}})
 (java-class* java.nio.file.StandardOpenOption
@@ -1935,8 +2304,12 @@
 
 ;; vars, atoms and namespaces keep no metadata at run time: these give what it
 ;; would become (privacy, docs and the like are the compiler's, from the source)
-(defn alter-meta! [_ref f & args] (apply f nil args))
-(defn reset-meta! [_ref m] m)
+(defn alter-meta!
+  "A deftype or reify with clojure.lang.IReference changes its own metadata;
+  of others it is not kept (see the README)."
+  [r f & args]
+  (if (has-imethod?* r 'alterMeta) (.alterMeta r f args) (apply f (meta r) args)))
+(defn reset-meta! [r m] (if (has-imethod?* r 'resetMeta) (.resetMeta r m) m))
 
 (defn ident? [x] (or (keyword? x) (symbol? x)))
 (defn simple-ident? [x] (and (ident? x) (nil? (namespace x))))
@@ -1951,6 +2324,7 @@
   reducible that runs them again each time)."
   [& xforms]
   (sequence (apply comp (drop-last 1 xforms)) (last xforms)))
+(defn ->Eduction [xform coll] (sequence xform coll))
 
 ;; ------------------------------------------ java.util lists, queues, locks
 ;;
@@ -1985,6 +2359,170 @@
   {:type ArrayList :new new-array-list
    :methods {add al-add get al-get set al-set size al-size isEmpty al-empty? clear al-clear addAll al-add-all
              remove al-remove contains al-contains toArray al-to-array}})
+;; a list of its own is an ArrayList here
+(java-class* java.util.LinkedList {:type ArrayList :new new-array-list})
+
+;; ------------------------------------------- statics of clojure.lang and java.util
+
+(defn- array-map-with-check
+  "PersistentArrayMap/createWithCheck: the map of an array of keys and values,
+  which must all differ"
+  [arr]
+  (let [kvs (vec arr)]
+    (loop [i 0 seen #{}]
+      (when (< i (count kvs))
+        (let [k (kvs i)]
+          (when (contains? seen k) (throw (IllegalArgumentException. (str "Duplicate key: " k))))
+          (recur (+ i 2) (conj seen k)))))
+    (apply array-map kvs)))
+(defn- hash-set-with-check [items]
+  (loop [s (transient #{}) xs (seq items)]
+    (if xs
+      (let [x (first xs)]
+        (when (contains? s x) (throw (IllegalArgumentException. (str "Duplicate key: " x))))
+        (recur (conj! s x) (next xs)))
+      (persistent! s))))
+(defn- rt-map [arr] (apply hash-map (seq arr)))
+(def ^:private id-counter (atom 0))
+(defn- rt-next-id [] (swap! id-counter inc))
+(defn- list-create [coll] (apply list coll))
+(defn- reduce-bigint [b] (if (and (<= Long/MIN_VALUE b) (<= b Long/MAX_VALUE)) (long b) b))
+(defn- numbers-inc [x] (inc x))
+(defn- numbers-dec [x] (dec x))
+(java-class* clojure.lang.PersistentArrayMap {:static {createWithCheck array-map-with-check}})
+(java-class* clojure.lang.PersistentHashSet {:static {createWithCheck hash-set-with-check}})
+(java-class* clojure.lang.PersistentList {:static {create list-create}})
+(defn- rt-iter [coll] (.iterator (or coll [])))
+(java-class* clojure.lang.RT {:static {map rt-map nextID rt-next-id iter rt-iter get get}})
+(java-class* clojure.lang.Util {:static {equiv =}})
+;; GraalVM's workaround for locking, as SCI calls it
+(defn- lockfix-lock [lockee f] (locking lockee (f)))
+(java-class* borkdude.graal.LockFix {:static {lock lockfix-lock}})
+
+(defn- imap-cons
+  "(conj m x) of a map type's own: x a map entry, a vector pair or a map"
+  [m o]
+  (cond (map-entry? o) (assoc m (key o) (val o))
+        (vector? o) (if (= 2 (count o))
+                      (assoc m (nth o 0) (nth o 1))
+                      (throw (IllegalArgumentException. "Vector arg to map conj must be a pair")))
+        :else (reduce (fn [m e] (assoc m (key e) (val e))) m (seq o))))
+
+(defn bounded-count
+  "If coll is counted? returns its count, else will count at most the first n
+  elements of coll using its seq"
+  [n coll]
+  (if (counted? coll)
+    (count coll)
+    (loop [i 0 s (seq coll)]
+      (if (and s (< i n)) (recur (inc i) (next s)) i))))
+
+;; java.lang.Class: a class is its name here (or a type)
+(defn- class-component-type [c]
+  (get '{bytes byte shorts short ints int longs long floats float doubles double booleans boolean
+         chars char objects java.lang.Object} c))
+(defn- class-primitive? [c] (contains? '#{byte short int long float double boolean char void} c))
+(defn- class-array? [c] (some? (class-component-type c)))
+(defn- class-get-name [c] (if (symbol? c) (name c) (str c)))
+(defn- class-simple-name [c] (let [s (class-get-name c) i (last-index-of-2* s ".")] (if i (subs s (inc i)) s)))
+(defn- class-is-instance [c x] (instance? c x))
+(defn- class-constructors [_c] (object-array 0))
+(java-class* java.lang.Class
+  {:instance class?
+   :methods {getComponentType class-component-type isPrimitive class-primitive? isArray class-array?
+             getName class-get-name getSimpleName class-simple-name isInstance class-is-instance
+             getConstructors class-constructors}})
+
+;; clojure.lang.Var: its namespace (a symbol here) and its name
+(defn- var-ns [v] (symbol (namespace (var-sym* v))))
+(defn- var-name-sym [v] (symbol (name (var-sym* v))))
+(java-class* clojure.lang.Var {:instance var? :methods {ns var-ns sym var-name-sym}})
+
+;; clojure.lang.LineNumberingPushbackReader: no reader here is one, so
+;; nothing is an instance (code still names its methods)
+(defn- no-line-number [_r] 1)
+(defn- line-numbering-reader? [_x] false)
+(java-class* clojure.lang.LineNumberingPushbackReader
+  {:instance line-numbering-reader? :methods {getLineNumber no-line-number getColumnNumber no-line-number}})
+(java-class* clojure.lang.BigInt {:static {fromBigInteger bigint}})
+(defn- numbers-unchecked-inc [x] (unchecked-inc x))
+(defn- numbers-unchecked-dec [x] (unchecked-dec x))
+(defn- numbers-neg? [x] (neg? x))
+(defn- numbers-pos? [x] (pos? x))
+(defn- numbers-zero? [x] (zero? x))
+(java-class* clojure.lang.Numbers {:static {reduceBigInt reduce-bigint inc numbers-inc dec numbers-dec
+                                            isNeg numbers-neg? isPos numbers-pos? isZero numbers-zero?
+                                            add + minus - multiply * remainder rem equiv ==
+                                            lt < lte <= gt > gte >=
+                                            unchecked_add unchecked-add unchecked_minus unchecked-subtract
+                                            unchecked_multiply unchecked-multiply
+                                            unchecked_inc numbers-unchecked-inc unchecked_dec numbers-unchecked-dec}})
+;; a map is as safe to share as its own synchronization makes it: the
+;; JDK's maps here are their prelude types, which lock
+(defn- synchronized-map [m] m)
+(java-class* java.util.Collections {:static {synchronizedMap synchronized-map}})
+
+(defn clojure.string/last-index-of
+  "Return last index of value (string or char) in s, optionally searching
+  backward from from-index. Return nil if value not found."
+  ([s value] (last-index-of-2* s value))
+  ([s value from-index]
+   (let [r (method-last-index-of* (str s) (if (char? value) value (str value)) from-index)]
+     (when-not (neg? r) r))))
+
+(defn make-array
+  "An array of the primitive type (Integer/TYPE, ...) or of objects; with more
+  dimensions, of arrays (as a function: a call of make-array is a macro)"
+  ([type n]
+   (case type
+     byte (byte-array n) short (short-array n) int (int-array n) long (long-array n)
+     float (float-array n) double (double-array n) boolean (boolean-array n) char (char-array n)
+     (object-array n)))
+  ([type n & dims] (object-array (mapv (fn [_] (apply make-array type dims)) (range n)))))
+
+(defn long-to-string*
+  "Long/toString, Integer/toString: in a radix of 2 to 36, digits in lower case"
+  ([n] (str n))
+  ([n radix]
+   (let [radix (if (<= 2 radix 36) radix 10)]
+     (if (zero? n)
+       "0"
+       (loop [x (if (neg? n) (- (bigint n)) n) acc ()]
+         (if (zero? x)
+           (apply str (if (neg? n) (cons \- acc) acc))
+           (recur (quot x radix) (cons (nth "0123456789abcdefghijklmnopqrstuvwxyz" (int (rem x radix))) acc))))))))
+
+;; no java.io.Console here: code reading a password falls back to *in*
+(defn system-console* [] nil)
+(defn writer-println*
+  ([w] (.write w "\n") nil)
+  ([w x] (.write w (str x)) (.write w "\n") nil))
+
+(defn- hash-map-with-check [arr]
+  (let [kvs (vec arr)]
+    (loop [i 0 seen #{}]
+      (when (< i (count kvs))
+        (let [k (kvs i)]
+          (when (contains? seen k) (throw (IllegalArgumentException. (str "Duplicate key: " k))))
+          (recur (+ i 2) (conj seen k)))))
+    (apply hash-map kvs)))
+(java-class* clojure.lang.PersistentHashMap {:static {createWithCheck hash-map-with-check}})
+;; APersistentMap's statics, for maps a type keeps inside: hasheq, Java's
+;; hashCode (key ^ value of each entry), and Java's equals
+(defn- map-hasheq [m] (hash-unordered-coll m))
+(defn- map-hash [m] (reduce-kv (fn [h k v] (unchecked-add-int h (bit-xor (java-hash* k) (java-hash* v)))) 0 m))
+(defn- map-equals [m o]
+  (and (map? o) (= (count m) (count o))
+       (every? (fn [[k v]] (and (contains? o k) (= v (get o k)))) m)))
+(java-class* clojure.lang.APersistentMap {:static {mapHasheq map-hasheq mapHash map-hash mapEquals map-equals}})
+
+(defn sb-delete-char-at* [sb i]
+  (let [s (str sb)]
+    (when-not (< -1 i (count s))
+      (throw (StringIndexOutOfBoundsException. (str "index " i ",length " (count s)))))
+    (.setLength sb 0)
+    (.append sb (str (subs s 0 i) (subs s (inc i))))
+    sb))
 
 (deftype LinkedBlockingQueue [q]
   clojure.lang.Counted (count [_] (count @q))
@@ -2522,3 +3060,158 @@
 (defn cclojure.c/expired?
   "Whether the last owner of what w refers to has closed."
   [w] (zero? (cclojure.c/use-count w)))
+
+;; ------------------------------------------------- rarer clojure.core
+
+(defn comparator
+  "Returns an implementation of java.util.Comparator based upon pred."
+  [pred]
+  (fn [x y]
+    (cond (pred x y) -1 (pred y x) 1 :else 0)))
+
+(defn replicate
+  "DEPRECATED: Use 'repeat' instead. Returns a lazy seq of n xs."
+  [n x] (take n (repeat x)))
+
+(defn unchecked-divide-int [x y] (quot x y))
+(defn unchecked-remainder-int [x y] (rem x y))
+
+(def char-escape-string
+  "Returns escape string for char or nil if none"
+  {\newline "\\n" \tab "\\t" \return "\\r" \" "\\\"" \\ "\\\\" \formfeed "\\f" \backspace "\\b"})
+
+(def char-name-string
+  "Returns name string for char or nil if none"
+  {\newline "newline" \tab "tab" \space "space" \backspace "backspace" \formfeed "formfeed" \return "return"})
+
+(defn enumeration-seq
+  "Returns a seq on a java.util.Enumeration: here, anything seqable."
+  [e] (seq e))
+
+(defn namespace-munge
+  "Convert a Clojure namespace name to a legal Java package name."
+  [ns] (.replace (str ns) \- \_))
+
+(defn to-array-2d
+  "Returns a (potentially-ragged) 2-dimensional array of Objects containing
+  the contents of coll."
+  [coll] (to-array (map to-array coll)))
+
+(defn uri?
+  "Return true if x is a java.net.URI"
+  [x] (= "java.net.URI" (host-class* x)))
+
+(defn supers
+  "The superclasses and interfaces of a class: none here a class is a name."
+  [_class] nil)
+
+(defn test
+  "test [v] finds fn at key :test in var metadata and calls it, presuming
+  failure will throw exception"
+  [v]
+  (let [f (:test (meta v))]
+    (if f (do (f) :ok) :no-test)))
+
+(defn seque
+  "Creates a queued seq on another (presumably lazy) seq s. Here, s itself:
+  there is no background thread filling a queue."
+  ([s] s)
+  ([_n-or-q s] s))
+
+(defn xml-seq
+  "A tree seq on the xml elements as per xml/parse"
+  [root]
+  (tree-seq (complement string?) (comp seq :content) root))
+
+(defn clojure.string/re-quote-replacement
+  "Given a replacement string that you wish to be a literal replacement for a
+  pattern match in replace or replace-first, do the necessary escaping of
+  special characters in the replacement."
+  [replacement]
+  (clojure.string/escape (str replacement) {\$ "\\$" \\ "\\\\"}))
+
+(defn bean [_x] (throw (UnsupportedOperationException. "bean: no JavaBeans here")))
+(defn proxy-mappings [_proxy] {})
+(defn update-proxy [_proxy _mappings] (throw (UnsupportedOperationException. "update-proxy: no proxies here")))
+(defn proxy-call-with-super [_call _this _meth] (throw (UnsupportedOperationException. "proxy-call-with-super: no proxies here")))
+
+;; java.lang.reflect: what SCI and tools.reader call of it
+(defn- reflect-array-length [a] (count a))
+(java-class* java.lang.reflect.Array {:static {getLength reflect-array-length}})
+(defn- constructor? [_x] false)
+(defn- constructor-parameter-types [_c] (object-array 0))
+(java-class* java.lang.reflect.Constructor {:instance constructor? :methods {getParameterTypes constructor-parameter-types}})
+(defn- reflector-invoke-constructor [c _args]
+  (throw (UnsupportedOperationException. (str "No constructor of " c " to call by reflection"))))
+(defn- reflector-invoke-static [c m _args]
+  (throw (UnsupportedOperationException. (str "No static method " c "/" m " to call by reflection"))))
+(java-class* clojure.lang.Reflector {:static {invokeConstructor reflector-invoke-constructor
+                                              invokeStaticMethod reflector-invoke-static}})
+(defn seq-to-map-for-destructuring
+  "Builds a map from a seq as described in
+  https://clojure.org/reference/special_forms#keyword-arguments"
+  [s]
+  (if (next s)
+    ;; as the JVM's PersistentArrayMap/createAsIfByAssoc: in order, the last of a key winning
+    (reduce (fn [m [k v]] (assoc m k v)) (array-map) (partition 2 s))
+    (if (seq s) (first s) {})))
+(defn proxy-super [& _] (throw (UnsupportedOperationException. "proxy-super: no proxies here")))
+
+;; java.lang.StackTraceElement: a compiled program keeps no stack trace, so
+;; there are none (code still names their methods)
+(defn- stack-trace-element? [_x] false)
+(defn stack-trace* "(.getStackTrace e): empty" [_e] (object-array 0))
+(defn- ste-nil [_e] nil)
+(java-class* java.lang.StackTraceElement
+  {:instance stack-trace-element?
+   :methods {getFileName ste-nil getClassName ste-nil getMethodName ste-nil getLineNumber ste-nil}})
+(defn- compiler-exception? [_x] false)
+(java-class* clojure.lang.Compiler$CompilerException {:instance compiler-exception? :methods {source ste-nil}})
+
+;; java.nio.file.Path (a File here): (.relativize base other)
+(defn file-relativize*
+  "other relative to base, as a path: the names after their common start,
+  after a .. for each of base's names past it"
+  [base other]
+  (let [names (fn [p] (vec (remove #(or (= "" %) (= "." %)) (clojure.string/split (str p) #"/"))))
+        b (names base) o (names other)
+        common (count (take-while true? (map = b o)))]
+    (clojure.java.io/file
+     (clojure.string/join "/" (concat (repeat (- (count b) common) "..") (drop common o))))))
+
+;; java.io.Console: (System/console) is nil here, so this does not run
+(defn console-read-password* [_console fmt & _args]
+  (print fmt) (flush)
+  (char-array (or (read-line) "")))
+
+(defn load-file
+  "A compiled program has no compiler at run time: an UnsupportedOperationException."
+  [_name]
+  (throw (UnsupportedOperationException. "load-file is not supported in a compiled program")))
+
+(defn load-at-runtime*
+  "require, use or refer-clojure called as a function: a compiled program
+  cannot load code at run time"
+  [& args]
+  (throw (UnsupportedOperationException.
+          (str "loading code at run time is not supported in a compiled program: " (pr-str args)))))
+
+;; .startsWith / .endsWith: a String's, or a java.nio.file.Path's (a File
+;; here), which compares whole names
+(defn- path-names [p]
+  (let [s (str p)]
+    [(clojure.string/starts-with? s "/")
+     (vec (remove #(= "" %) (clojure.string/split s #"/")))]))
+(defn method-starts-with*
+  ([s prefix]
+   (if (file?* s)
+     (let [[abs-a a] (path-names s) [abs-b b] (path-names prefix)]
+       (and (= abs-a abs-b) (<= (count b) (count a)) (= b (subvec a 0 (count b)))))
+     (clojure.string/starts-with? s prefix)))
+  ([s prefix offset]
+   (and (<= 0 offset (count s)) (clojure.string/starts-with? (subs s offset) prefix))))
+(defn method-ends-with* [s suffix]
+  (if (file?* s)
+    (let [[_ a] (path-names s) [abs-b b] (path-names suffix)]
+      (and (not abs-b) (<= (count b) (count a)) (= b (subvec a (- (count a) (count b))))))
+    (clojure.string/ends-with? s suffix)))

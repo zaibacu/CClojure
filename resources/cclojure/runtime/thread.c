@@ -747,7 +747,8 @@ V rt_sync_call(V f) {
 static V ref_store(Atom *r, V v) {
   if (r->validator && !TRUTHY(rt_call(r->validator, 1, &v)))
     rt_error("java.lang.IllegalStateException", "Invalid reference state");
-  __atomic_store_n(&r->val, v, __ATOMIC_RELEASE);
+  V old = __atomic_exchange_n(&r->val, v, __ATOMIC_ACQ_REL);
+  if (r->watches) rt_notify_watches((V)r, old, v);
   return v;
 }
 

@@ -1,0 +1,15 @@
+;; calls by name at run time (cclojure.reflect): only cclojure has reflect*
+(def invoke-method (clojure.core/reflect* :invoke-method))
+(def invoke-static (clojure.core/reflect* :invoke-static))
+(def invoke-ctor (clojure.core/reflect* :invoke-ctor))
+(def static-field (clojure.core/reflect* :static-field))
+(def method-arities (clojure.core/reflect* :method-arities))
+(println (invoke-method "hello" "toUpperCase" []) (invoke-method "hello" "substring" [1 3])
+         (invoke-method [1 2 3] "get" [1]) (invoke-method {:a 1} "get" [:a]))
+(println (invoke-static 'java.lang.Math "abs" [-3]) (invoke-static 'java.lang.Long "parseLong" ["42"])
+         (static-field 'java.lang.Math "PI") (static-field "Long" "MAX_VALUE"))
+(let [sb (invoke-ctor 'java.lang.StringBuilder ["ab"])]
+  (invoke-method sb "append" ["cd"])
+  (println (str sb) (ex-message (invoke-ctor 'java.lang.IllegalStateException ["boom"]))))
+(println (method-arities nil "substring" false) (method-arities 'java.lang.Math "max" true))
+(println (try (invoke-method "x" "noSuchThing" []) (catch IllegalArgumentException e (ex-message e))))

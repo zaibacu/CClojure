@@ -291,8 +291,8 @@
   (let [more (if (string? (first more)) (rest more) more)
         more (if (map? (first more)) (rest more) more)
         [dispatch & opts] more
-        default (get (apply hash-map opts) :default :default)]
-    (list 'def name (list (cc 'make-multi) (list 'quote name) dispatch default))))
+        {:keys [default hierarchy] :or {default :default}} (apply hash-map opts)]
+    (list 'def name (list* (cc 'make-multi) (list 'quote name) dispatch default (when hierarchy [hierarchy])))))
 
 (defn expand-defmethod [[_ name dv & fn-tail]]
   (list (cc 'add-method) name dv (with-meta (list* (cc 'fn) fn-tail)
@@ -311,6 +311,14 @@
   expands, where they are reported at its form."
   [f]
   (fn [form] (clojure.walk/postwalk identity (f form))))
+
+(defn expand-definterface
+  "(definterface I (m [a b]) ...): a protocol whose methods take the object
+  first, so a deftype or reify may implement it and (.m x a b) calls it."
+  [[_ iname & specs]]
+  (list* (cc 'defprotocol) iname
+         (for [[m params & more] (filter seq? specs)]
+           (list* m (into ['this__] params) (filter string? more)))))
 
 (defn expand-defprotocol
   "(defprotocol P doc? opts* (m [this] [this a] doc?) ...): P holds the
@@ -338,14 +346,15 @@
                                 gs (vec (map-indexed (fn [j _] (gensym (str "p" j "__"))) params))]
                             (list gs (list* (list (cc 'protocol-fn*) pname i (first gs)) gs)))))))
              specs)
-            [(list 'quote pname)]))))
+            [(list 'clojure.core/protocol-methods* pname (vec methods))
+             (list 'quote pname)]))))
 
 (def ^:private class-keys
   "Short and full names of the JVM classes and interfaces protocols can be
   extended to, with the class each stands for."
   (let [lang ["Object" "String" "CharSequence" "Number" "Long" "Integer" "Short" "Byte" "Double" "Float"
               "Boolean" "Character" "Comparable" "Iterable" "Runnable" "Throwable" "Exception"
-              "RuntimeException" "Error"]
+              "RuntimeException" "Error" "Class" "StringBuilder" "Math" "System" "Thread" "Void"]
         clj ["Keyword" "Symbol" "Named" "IFn" "Fn" "AFn" "Ratio" "IPersistentMap" "APersistentMap"
              "PersistentArrayMap" "PersistentHashMap" "IPersistentVector" "APersistentVector"
              "PersistentVector" "IPersistentSet" "APersistentSet" "PersistentHashSet" "IPersistentList"
@@ -353,7 +362,7 @@
              "ILookup" "IDeref" "IRef" "IPending" "Atom" "IRecord" "LazySeq" "Cons" "ExceptionInfo"
              "BigInt" "Counted" "Indexed" "Reversible" "Sorted" "MapEquivalence" "IObj" "IMeta" "IAtom"
              "IAtom2" "IHashEq" "Agent" "Ref" "Volatile" "Delay" "PersistentQueue"
-             "PersistentTreeMap" "PersistentTreeSet" "IPersistentStack"]
+             "PersistentTreeMap" "PersistentTreeSet" "IPersistentStack" "LineNumberingPushbackReader"]
         math ["BigInteger" "BigDecimal"]
         io ["File" "InputStream" "OutputStream" "Reader" "Writer" "Closeable" "Flushable" "BufferedReader"
             "BufferedWriter" "PushbackReader" "StringReader" "StringWriter" "ByteArrayInputStream"
@@ -404,6 +413,7 @@
     clojure.lang.IBlockingDeref {:methods [deref]}
     clojure.lang.IPending {:methods [isRealized]}
     clojure.lang.IFn {:methods [invoke applyTo] :extends [java.lang.Runnable java.util.concurrent.Callable]}
+    clojure.lang.LispReader$Resolver {:methods [currentNS resolveClass resolveAlias resolveVar]}
     clojure.lang.Fn {}
     clojure.lang.ILookup {:methods [valAt]}
     clojure.lang.Seqable {:methods [seq]}
@@ -430,6 +440,9 @@
     clojure.lang.IMeta {:methods [meta]}
     clojure.lang.IObj {:methods [withMeta] :extends [clojure.lang.IMeta]}
     clojure.lang.IHashEq {:methods [hasheq]}
+    clojure.lang.IReference {:methods [alterMeta resetMeta] :extends [clojure.lang.IMeta]}
+    clojure.lang.IRecord {}
+    clojure.lang.IType {}
     clojure.lang.IAtom {:methods [swap reset compareAndSet]}
     clojure.lang.IAtom2 {:methods [swapVals resetVals] :extends [clojure.lang.IAtom]}
     clojure.lang.IRef {:methods [setValidator getValidator getWatches addWatch removeWatch]
@@ -442,6 +455,7 @@
     clojure.lang.Named {:methods [getName getNamespace]}
     java.lang.Comparable {:methods [compareTo]}
     java.lang.Runnable {:methods [run]}
+    java.util.concurrent.ThreadFactory {:methods [newThread]}
     java.util.concurrent.Callable {:methods [call]}
     java.lang.AutoCloseable {:methods [close]}
     java.io.Closeable {:extends [java.lang.AutoCloseable]}
@@ -496,7 +510,15 @@
     (if-let [[p & more] (seq body)]
       (do (when-not (symbol? p)
             (throw (ex-info (str "Expected a protocol or interface name, found " (pr-str p)) {})))
-          (let [[methods rest-body] (split-with seq? more)]
+          (let [[methods rest-body] (split-with seq? more)
+                methods (map (fn [[m & tail]] (list* (if (symbol? m) (symbol (name m)) m) tail)) methods)
+                ;; ns.P, as the JVM names the interface of a protocol: ns/P
+                p (if (and (nil? (namespace p)) (not (interface-name p))
+                           (re-find #"^[a-z][\w-]*(\.[a-z_][\w-]*)*\.[A-Z]\w*$" (name p))
+                           (not (re-find #"^(java|javax|clojure\.lang)\." (name p))))
+                    (let [s (name p) dot (.lastIndexOf s ".")]
+                      (symbol (clojure.string/replace (subs s 0 dot) "_" "-") (subs s (inc dot))))
+                    p)]
             (recur rest-body (conj out [p (vec methods)]))))
       out)))
 
@@ -535,39 +557,47 @@
 (defn- mentions? [form sym]
   (some #(= sym %) (tree-seq coll? seq form)))
 
+(defn- mutable? [f] (some #(get (meta f) %) [:volatile-mutable :unsynchronized-mutable :mutable]))
+
 (defn- field-arity
   "A method arity whose body sees the fields of `this` (its first parameter)
-  as locals: those it mentions, and its parameters don't shadow."
+  as locals: those it mentions, and its parameters don't shadow. A mutable
+  field is the instance's slot, read where it is used and changed by set!."
   [fields record?]
   (fn [params body]
     (when (empty? params)
       (throw (ex-info "A method needs a first parameter (the object itself)" {})))
     (let [t (gensym "this__")
-          used (keep-indexed (fn [i f] (when (and (mentions? body f) (not (mentions? params f))) [i f])) fields)]
+          used (keep-indexed (fn [i f] (when (and (mentions? body f) (not (mentions? params f))) [i f])) fields)
+          [slots plain] ((juxt filter remove) (comp mutable? second) used)
+          body (list* (cc 'let)
+                      (vec (concat (mapcat (fn [[i f]]
+                                             [f (if record?
+                                                  (list (cc 'field*) t (keyword (name f)))
+                                                  (list (cc 'field-at*) t i))])
+                                           plain)
+                                   [(first params) t]))
+                      body)]
       (list (into [t] (rest params))
-            (list* (cc 'let)
-                   (vec (concat (mapcat (fn [[i f]]
-                                          [f (if record?
-                                               (list (cc 'field*) t (keyword (name f)))
-                                               (list (cc 'field-at*) t i))])
-                                        used)
-                                [(first params) t]))
-                   body)))))
+            (if (seq slots)
+              (list 'clojure.core/mutable-fields* (vec (mapcat (fn [[i f]] [f t i]) slots)) body)
+              body)))))
 
-(defn- check-fields [fields]
+(defn- check-fields [fields record?]
   (when-not (and (vector? fields) (every? symbol? fields))
     (throw (ex-info "Fields must be a vector of symbols" {})))
-  (doseq [f fields]
-    (when (some #(get (meta f) %) [:volatile-mutable :unsynchronized-mutable])
-      (throw (ex-info (str "Mutable field " f " is not supported (use an atom)") {})))))
+  (when record?
+    (doseq [f fields :when (mutable? f)]
+      (throw (ex-info (str "A record's field " f " cannot be mutable") {})))))
 
 (defn- expand-type [kind [_ tname fields & body]]
-  (check-fields fields)
+  (check-fields fields (= kind :record))
   (let [body (drop-while #(or (keyword? %) (map? %)) body)  ; options
         record? (= kind :record)
         [protocols ifaces imethods] (split-impls body)
         wrap (field-arity fields record?)]
     (list* 'do
+           (list 'clojure.core/type-fields* (vec fields))
            (list 'def tname (list (cc 'make-type*) (list 'clojure.core/qualified-sym* tname)
                                   (mapv #(keyword (name %)) fields) (if record? 0 1)))
            (list (cc 'defn) (symbol (str "->" tname)) fields (list* (cc 'new*) tname fields))
@@ -575,8 +605,12 @@
             (when record?
               (let [m (gensym "m__")]
                 [(list (cc 'defn) (symbol (str "map->" tname)) [m] (list (cc 'map->record*) tname m))]))
-            (when (seq ifaces)
-              [(list (cc 'implement*) tname (list 'quote (vec ifaces)) (method-fns tname imethods wrap))])
+            (when (or (seq ifaces) (seq protocols))
+              ;; a protocol implemented inline is an interface of the type, as on the JVM
+              [(list (cc 'implement*) tname
+                     (vec (concat (map #(list 'quote %) ifaces)
+                                  (for [[p] protocols] (list 'clojure.core/protocol-iface* p))))
+                     (method-fns tname imethods wrap))])
             (for [[p methods] protocols]
               (list (cc 'extend*) tname p (method-fns tname methods wrap)))
             [tname]))))
@@ -599,7 +633,8 @@
         plain (fn [params body] (list* params body))]
     (list (cc 'reify*)
           (list (cc 'reify-type*) (list 'clojure.core/qualified-sym* (gensym "reify__"))
-                (list 'quote (vec ifaces)))
+                (vec (concat (map #(list 'quote %) ifaces)
+                             (for [[p] protocols] (list 'clojure.core/protocol-iface* p)))))
           (into {} (for [[p methods] protocols] [p (method-fns "reify" methods plain)]))
           (method-fns "reify" imethods plain))))
 
@@ -700,6 +735,7 @@
    'deftype (eager expand-deftype)
    'reify (eager expand-reify)
    'defprotocol (eager expand-defprotocol)
+   'definterface expand-definterface
    'extend-type (eager expand-extend-type)
    'extend-protocol (eager expand-extend-protocol)
    'extend (eager expand-extend)
@@ -732,9 +768,16 @@
    'into-array expand-into-array
    'with-precision expand-with-precision
    'alter-var-root (fn [[_ v f & args]]
-                     (let [sym (var-sym v)]
-                       ;; the root, even while this thread has a binding
-                       (list 'clojure.core/set-root!* sym (list* f (list 'clojure.core/var-root* sym) args))))
+                     (if (and (seq? v) (= 'var (first v)))
+                       (let [sym (var-sym v)]
+                         ;; the root, even while this thread has a binding
+                         (list 'clojure.core/set-root!* sym (list* f (list 'clojure.core/var-root* sym) args)))
+                       ;; a var that is a value
+                       (list* (cc 'alter-var-root*) v f args)))
+   'with-local-vars (fn [[_ bindings & body]]
+                      (list* (cc 'let)
+                             (vec (mapcat (fn [[s init]] [s (list (cc 'local-var*) init)]) (partition 2 bindings)))
+                             body))
    'future (fn [[_ & body]] (list (cc 'future-call) (list* 'fn* [] body)))
    'dosync (fn [[_ & body]] (list (cc 'sync*) (list* 'fn* [] body)))
    'sync (fn [[_ _ & body]] (list (cc 'sync*) (list* 'fn* [] body)))

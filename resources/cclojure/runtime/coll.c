@@ -1849,13 +1849,17 @@ V rt_deref(V r) {
 #define IATOM "clojure.lang.IAtom"
 V rt_reset(V a, V v) {
   if (rt_type(a) == T_INSTANCE) return rt_icall(a, IM_reset, IATOM, 1, v);
-  Atom *at = as_atom(a); validate(at, v); __atomic_store_n(&at->val, v, __ATOMIC_SEQ_CST); return v; }
+  Atom *at = as_atom(a); validate(at, v);
+  V old = __atomic_exchange_n(&at->val, v, __ATOMIC_SEQ_CST);
+  if (at->watches) rt_notify_watches(a, old, v);
+  return v; }
 V rt_vreset(V a, V v) { as_atom(a)->val = v; return v; }
 V rt_reset_vals(V a, V v) {
   if (rt_type(a) == T_INSTANCE) return rt_icall(a, IM_resetVals, "clojure.lang.IAtom2", 1, v);
   Atom *at = as_atom(a);
   validate(at, v);
   V old = __atomic_exchange_n(&at->val, v, __ATOMIC_SEQ_CST);
+  if (at->watches) rt_notify_watches(a, old, v);
   return rt_map_entry(old, v);
 }
 /* (f old args...) */
@@ -1888,7 +1892,7 @@ V rt_swap_n(int n, V *a) {
     V old = atom_get(at);
     V nv = swap_compute(n, a, old);
     if (at->h.tag == T_VOLATILE) { at->val = nv; return nv; }
-    if (atom_cas(at, old, nv)) return nv;
+    if (atom_cas(at, old, nv)) { if (at->watches) rt_notify_watches(a[0], old, nv); return nv; }
   }
 }
 V rt_swap_vals_n(int n, V *a) {
@@ -1898,7 +1902,7 @@ V rt_swap_vals_n(int n, V *a) {
   for (;;) {
     V old = atom_get(at);
     V nv = swap_compute(n, a, old);
-    if (atom_cas(at, old, nv)) return rt_map_entry(old, nv);
+    if (atom_cas(at, old, nv)) { if (at->watches) rt_notify_watches(a[0], old, nv); return rt_map_entry(old, nv); }
   }
 }
 V rt_cas(V a, V old, V nv) {
@@ -1906,6 +1910,35 @@ V rt_cas(V a, V old, V nv) {
   Atom *at = as_atom(a);
   if (atom_get(at) != old) return FALSE_V;
   validate(at, nv);
-  return BOOL(atom_cas(at, old, nv));
+  bool ok = atom_cas(at, old, nv);
+  if (ok && at->watches) rt_notify_watches(a, old, nv);
+  return BOOL(ok);
 }
 V rt_set_validator(V a, V f) { as_atom(a)->validator = f; return NIL; }
+
+/* Watches of an atom or a ref: {key fn}, each called (f key ref old new)
+   after a change, on the thread that made it */
+static Atom *as_watchable(V r) {
+  int t = rt_type(r);
+  if (t != T_ATOM && t != T_REF) bad_type("add-watch", r);
+  return (Atom *)r;
+}
+static void watches_update(Atom *a, V k, V f, bool add) {
+  for (;;) {
+    V old = __atomic_load_n(&a->watches, __ATOMIC_ACQUIRE);
+    V m = old ? old : rt_hash_map_n(0, NULL);
+    V nm = add ? rt_assoc(m, k, f) : rt_dissoc(m, k);
+    if (__atomic_compare_exchange_n(&a->watches, &old, nm, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return;
+  }
+}
+V rt_add_watch(V r, V k, V f) { watches_update(as_watchable(r), k, f, true); return r; }
+V rt_remove_watch(V r, V k) { watches_update(as_watchable(r), k, NIL, false); return r; }
+void rt_notify_watches(V r, V old, V nv) {
+  V w = __atomic_load_n(&((Atom *)r)->watches, __ATOMIC_ACQUIRE);
+  if (!w) return;
+  for (V s = rt_seq(w); s != NIL; s = rt_next(s)) {
+    V e = rt_first(s);
+    V args[4] = {rt_key(e), r, old, nv};
+    rt_call(rt_val(e), 4, args);
+  }
+}

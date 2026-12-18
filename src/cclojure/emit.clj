@@ -171,6 +171,8 @@
     (vector? v) (add-const! nil (str "rt_vector_n(" (array-arg (map const-expr v)) ")"))
     (map? v) (add-const! nil (str "rt_hash_map_n(" (array-arg (map const-expr (mapcat identity v))) ")"))
     (set? v) (add-const! nil (str "rt_hash_set_n(" (array-arg (map const-expr v)) ")"))
+    ;; a JVM class in a macro's expansion (a var's :tag): a class is its name here
+    (class? v) (const-expr (symbol (.getName ^Class v)))
     :else (throw (ex-info (str "Cannot emit constant: " (pr-str v)) {}))))
 
 ;; ----------------------------------------------------------- primitives

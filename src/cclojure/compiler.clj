@@ -8,6 +8,7 @@
             [cclojure.emit :as e]
             [cclojure.macro-host]
             [cclojure.progress :as p]
+            [cclojure.reflect :as reflect]
             [cclojure.test-macros :as tm]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -25,9 +26,16 @@
   library puts its `:cclj` branch before its `:clj` one.)"
   #{:cclj :clj})
 
-(defn- protected-ns? [sym]
-  (let [s (str sym)]
-    (or (= s "user") (some #(str/starts-with? s %) ["clojure." "cclojure." "java." "javax."]))))
+(defn- protected-ns?
+  "A namespace of the compiler's own JVM (clojure.core, clojure.string, ...),
+  which a program's twin must not change; a clojure.* library only the
+  program has (clojure.tools.reader, say) is the program's."
+  [sym]
+  (let [s (str sym)
+        path (-> s (str/replace "-" "_") (str/replace "." "/"))]
+    (or (= s "user") (some #(str/starts-with? s %) ["cclojure." "java." "javax."])
+        (and (str/starts-with? s "clojure.")
+             (boolean (some #(io/resource (str path %)) [".clj" ".cljc" "__init.class"]))))))
 
 (defn- reset-ns!
   "Namespace `sym` with no vars or aliases of its own (one compilation's
@@ -454,6 +462,22 @@
               (catch clojure.lang.ExceptionInfo e
                 (throw (ex-info (.getMessage e) (update (ex-data e) :file #(or % file)) e))))))))
 
+(defn- with-reflect
+  "[analyzed units], with namespace cclojure.reflect analyzed after the
+  others when the program uses reflect* (see cclojure.reflect)."
+  [analyzed units]
+  (if-not (:reflect @a/*state*)
+    [analyzed units]
+    (let [ns reflect/reflect-ns
+          unit {:ns ns :file "cclojure/reflect.clj" :requires (vec (distinct (map :ns units)))}]
+      (p/stage "generating the reflection table")
+      (a/enter-ns! ns)
+      (swap! a/*state* assoc :file (:file unit))
+      (let [forms (reflect/forms)]
+        (a/enter-ns! ns)
+        [(conj (vec analyzed) {:ns ns :items (map :node (analyze-all forms))})
+         (conj (vec units) unit)]))))
+
 (defn- share-late-refs!
   "The globals requiring-resolve names are seen outside their file."
   []
@@ -533,7 +557,7 @@
     (check-c-names (map :ns units))
     (binding [a/*state* (a/new-state) e/*debug* debug]
       (swap! a/*state* assoc :entry-ns entry-ns)
-      (let [analyzed (analyze-units units)]
+      (let [[analyzed units] (with-reflect (analyze-units units) units)]
         (share-late-refs!)
         {:entry (str (a/ns-c-prefix entry-ns) ".c")
          :files (emit-units analyzed units entry-ns)
@@ -555,7 +579,7 @@
     (when-not (re-matches #"[A-Za-z_][A-Za-z0-9_]*" prefix)
       (cerror (str "Library prefix \"" prefix "\" is not a C identifier (use --prefix)")))
     (binding [a/*state* (a/new-state) e/*debug* debug]
-      (let [analyzed (analyze-units units)
+      (let [[analyzed units] (with-reflect (analyze-units units) units)
             exports (:exports @a/*state*)
             sigs (mapv #(e/export-signature prefix (assoc % :file (file-of (:ns %)))) exports)
             reserved (set (map #(str prefix %) ["_init" "_last_error" "_free"]))]

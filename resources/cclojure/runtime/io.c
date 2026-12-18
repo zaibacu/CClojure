@@ -830,6 +830,10 @@ V rt_cur_in(void) { return rt_dyn_get(rt_sym_in, rt_in_root); }
 V rt_cur_out(void) { return rt_dyn_get(rt_sym_out, rt_out_root); }
 V rt_cur_err(void) { return rt_dyn_get(rt_sym_err, rt_err_root); }
 V rt_stdin(void) { return rt_stdin_stream; }
+/* System/out, System/err, System/in */
+V rt_std_out(void) { return rt_out_root; }
+V rt_std_err(void) { return rt_err_root; }
+V rt_std_in(void) { return rt_stdin_stream; }
 
 /* --------------------------------------------------------- java.io.File */
 
@@ -867,7 +871,8 @@ V rt_file_stat(V which, V file) {
   const char *p = path_of(file);
   struct stat st;
   int w = (int)FIXVAL(which);
-  if (w >= 5) return BOOL(access(p, w == 5 ? R_OK : w == 6 ? W_OK : X_OK) == 0);
+  if (w >= 5 && w <= 7) return BOOL(access(p, w == 5 ? R_OK : w == 6 ? W_OK : X_OK) == 0);
+  if (w == 8) return BOOL(lstat(p, &st) == 0 && S_ISLNK(st.st_mode));   /* Files/isSymbolicLink */
   bool ok = stat(p, &st) == 0;
   switch (w) {
   case 0: return BOOL(ok);
@@ -880,6 +885,14 @@ V rt_file_stat(V which, V file) {
   default: return rt_from_i64(ok ? (int64_t)st.st_mtim.tv_sec * 1000 + st.st_mtim.tv_nsec / 1000000 : 0);
 #endif
   }
+}
+/* (.setLastModified file ms): whether its modification time is now ms (its
+   access time is kept) */
+V rt_file_set_modified(V file, V ms) {
+  int64_t t = rt_to_i64(ms);
+  if (t < 0) rt_error("java.lang.IllegalArgumentException", "Negative time");
+  struct timespec ts[2] = {{0, UTIME_OMIT}, {t / 1000, (t % 1000) * 1000000}};
+  return BOOL(utimensat(AT_FDCWD, path_of(file), ts, 0) == 0);
 }
 /* (file-change* which file): 0 delete it, 1 make a directory of it, 2 create
    it, empty; whether that was done */
@@ -957,6 +970,8 @@ V rt_system_property(V name) {
   if (!strcmp(n, "path.separator")) return rt_str_cstr(":");
   if (!strcmp(n, "line.separator")) return rt_str_cstr("\n");
   if (!strcmp(n, "file.encoding")) return rt_str_cstr("UTF-8");
+  /* what runs the program: code can tell it is compiled, with no eval */
+  if (!strcmp(n, "java.vm.name")) return rt_str_cstr("cclojure");
   if (!strcmp(n, "user.home") || !strcmp(n, "user.name")) {
     struct passwd *p = getpwuid(getuid());
     const char *v = n[5] == 'h' ? (p ? p->pw_dir : getenv("HOME")) : (p ? p->pw_name : getenv("USER"));

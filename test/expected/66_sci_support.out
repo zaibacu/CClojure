@@ -1,0 +1,13 @@
+{:tag :x} hi true nil
+[[:w true 0 1] [:w true 1 10] [:w true 10 15] [:w true 15 16]] 17
+[[1 7]]
+named-by-factory
+1 2 true [:a 1] {} 3 [1 2] #{2} 3
+abc "abc"
+true true true
+héllo bytes
+c/d ../x true false
+-1 1 (3 2 1) 5 2 true {:a 1, :b 2} {:c 3} (:x :x :x) a_b.c_d \n 3 1 [[1] [2 3]]
+[:b {:b 1}] [:one 2]
+({:id 1} {:id 2}) ({:id 1, :key a} {:id 2, :key b}) #{{:id 1, :n a}} ({:id 1, :n a, :c x} {:id 2, :n b, :c y}) ({:k 1, :z 0, :id 1, :n a})
+\$1\\ a$b

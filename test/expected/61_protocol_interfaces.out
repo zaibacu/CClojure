@@ -1,0 +1,12 @@
+true false 1
+true true 3
+true false 5
+false false 3
+true false 20
+false false nil
+false false nil
+false false nil
+5 8 add
+x.txt
+42 1
+no getName

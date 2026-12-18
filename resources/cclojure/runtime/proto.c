@@ -93,17 +93,30 @@ static int imethod_index(V k) {
   return -1;
 }
 
-/* {:method fn} as IMethods; methods neither the core functions nor
-   (.method x ...) are to find (spliterator, putAll, ...) are dropped */
+/* {:method fn} as IMethods: those the core functions call by index, the
+   rest by name, for (.method x ...) */
 static IMethods *imethods_of(V fns, IMethods *base) {
   IMethods *ms = NEW(IMethods, T_VBUF);
-  if (base) memcpy(ms->m, base->m, sizeof ms->m);
+  if (base) { memcpy(ms->m, base->m, sizeof ms->m); ms->other = base->other; }
   for (V s = rt_seq(fns); s; s = rt_next(s)) {
     V e = rt_first(s);
     int i = imethod_index(rt_key(e));
     if (i >= 0) ms->m[i] = rt_val(e);
+    else if (rt_type(rt_key(e)) == T_KEYWORD || rt_type(rt_key(e)) == T_SYMBOL) {
+      V k = rt_keyword(NULL, rt_cstr(((Named *)rt_key(e))->name));
+      ms->other = rt_assoc(ms->other ? ms->other : rt_hash_map_n(0, NULL), k, rt_val(e));
+    }
   }
   return ms;
+}
+
+/* instance x's method of a name not among the indexed ones, or NIL */
+static V other_imethod(V x, V name) {
+  if (rt_type(x) != T_INSTANCE) return NIL;
+  Instance *in = (Instance *)x;
+  IMethods *ms = in->methods ? in->methods : rt_itype(x)->methods;
+  if (!ms || !ms->other) return NIL;
+  return rt_get3(ms->other, rt_keyword(NULL, rt_cstr(((Named *)name)->name)), NIL);
 }
 
 static void set_ifaces(TypeObj *t, V ifaces) {
@@ -111,6 +124,7 @@ static void set_ifaces(TypeObj *t, V ifaces) {
   V all = t->ifaces ? t->ifaces : rt_vector_n(0, NULL);
   for (V s = rt_seq(ifaces); s; s = rt_next(s)) {
     V i = rt_first(s);
+    if (rt_type(i) != T_SYMBOL) continue;     /* (protocol-iface* P) of no known protocol */
     const char *nm = rt_cstr(((Named *)i)->name);
     for (size_t j = 0; j < sizeof iface_flags / sizeof *iface_flags; j++)
       if (!strcmp(nm, iface_flags[j].name)) flags |= iface_flags[j].flags;
@@ -164,9 +178,83 @@ V rt_icall(V x, int m, const char *iface, int argc, ...) {
 }
 
 /* (.method x args...) */
+/* (set! (.-f x) v) of a deftype's mutable field */
+V rt_set_field(V x, V k, V v) {
+  if (rt_type(x) == T_INSTANCE) {
+    TypeObj *t = rt_itype(x);
+    if (t->kind != TYPE_RECORD) {
+      int64_t nf = rt_count_c(t->basis);
+      for (int64_t j = 0; j < nf; j++)
+        if (rt_nth2(t->basis, FIX(j)) == k) return rt_set_field_at(x, FIX(j), v);
+    }
+  }
+  rt_error("java.lang.IllegalArgumentException", "No matching field found: %s for class %s",
+           rt_cstr(((Named *)k)->name), x == NIL ? "nil" : rt_type_name(x));
+  return NIL;
+}
+
+/* whether instance x has interface method `name` (a symbol) */
+V rt_has_imethod_p(V x, V name) {
+  int i = imethod_index(name);
+  return BOOL(rt_type(x) == T_INSTANCE && ((i >= 0 && rt_imethod(x, i)) || other_imethod(x, name)));
+}
+
+/* (.m x args) of a Clojure interface method on a value of the runtime's own
+   (a map, a vector, a fn): what the core function does, as the JVM's
+   classes implement those interfaces. *ok false: not one of them */
+static V builtin_imethod(const char *m, V x, V args, bool *ok) {
+  V a[3] = {NIL, NIL, NIL};
+  int n = 0;
+  for (V s = rt_seq(args); s && n < 3; s = rt_next(s)) a[n++] = rt_first(s);
+  if (rt_seq(args) && rt_count_c(args) > 3) { *ok = false; return NIL; }
+  *ok = true;
+#define M(s, k) (!strcmp(m, s) && n == (k))
+  if (M("valAt", 1) || M("get", 1)) return rt_get2(x, a[0]);
+  if (M("valAt", 2)) return rt_get3(x, a[0], a[1]);
+  if (M("entryAt", 1)) return rt_find(x, a[0]);
+  if (M("containsKey", 1)) return rt_contains_p(x, a[0]);
+  if (M("count", 0) || M("size", 0)) return rt_count(x);
+  if (M("seq", 0)) return rt_seq(x);
+  if (M("cons", 1)) return rt_conj(x, a[0]);
+  if (M("empty", 0)) return rt_empty(x);
+  if (M("equiv", 1)) return rt_eq(x, a[0]);
+  if (M("assoc", 2) || M("assocN", 2)) return rt_assoc(x, a[0], a[1]);
+  if (M("without", 1)) return rt_dissoc(x, a[0]);
+  if (M("disjoin", 1)) return rt_disj(x, a[0]);
+  if (M("nth", 1)) return rt_nth2(x, a[0]);
+  if (M("nth", 2)) return rt_nth3(x, a[0], a[1]);
+  if (M("peek", 0)) return rt_peek(x);
+  if (M("pop", 0)) return rt_pop(x);
+  if (M("first", 0)) return rt_first(x);
+  if (M("next", 0)) return rt_next(x);
+  if (M("more", 0)) return rt_rest(x);
+  if (M("meta", 0)) return rt_meta(x);
+  if (M("withMeta", 1)) return rt_with_meta(x, a[0]);
+  if (M("deref", 0)) return rt_deref(x);
+  if (M("applyTo", 1)) return rt_apply_n(2, (V[]){x, a[0]});
+  if (!strcmp(m, "invoke")) return rt_apply_n(2, (V[]){x, args});
+#undef M
+  *ok = false;
+  return NIL;
+}
+
 V rt_imethod_call(V x, V name, V args) {
+  if (rt_type(x) != T_INSTANCE && x != NIL) {
+    bool ok;
+    V r = builtin_imethod(rt_cstr(((Named *)name)->name), x, args, &ok);
+    if (ok) return r;
+  }
   int i = imethod_index(name);
   V f = (rt_type(x) == T_INSTANCE && i >= 0) ? rt_imethod(x, i) : NIL;
+  if (!f) f = other_imethod(x, name);
+  if (!f && rt_type(x) == T_INSTANCE && !rt_seq(args)) {
+    /* (.f x): a field of its type */
+    TypeObj *t = rt_itype(x);
+    V k = rt_keyword(NULL, rt_cstr(((Named *)name)->name));
+    if (t->kind == TYPE_RECORD) { if (rt_contains_p(((Instance *)x)->data, k) == TRUE_V) return rt_get2(((Instance *)x)->data, k); }
+    else for (int64_t j = 0; j < rt_count_c(t->basis); j++)
+      if (rt_nth2(t->basis, FIX(j)) == k) return rt_field_at(x, FIX(j));
+  }
   if (!f)
     rt_error("java.lang.IllegalArgumentException", "No matching method %s found for class %s",
              rt_cstr(((Named *)name)->name), x == NIL ? "nil" : rt_type_name(x));
@@ -198,7 +286,19 @@ static V make_instance(V type, V data, V impls) {
   return (V)i;
 }
 
-V rt_field_at(V x, V i) { return rt_vec_nth(((Instance *)x)->data, FIXVAL(i)); }
+V rt_field_at(V x, V i) {
+  V *leaf = rt_vec_leaf(((Instance *)x)->data, FIXVAL(i));
+  return __atomic_load_n(&leaf[FIXVAL(i) & 31], __ATOMIC_ACQUIRE);
+}
+
+/* (set! f v) of a mutable field (^:volatile-mutable, ^:unsynchronized-mutable)
+   in a method of its type: the field vector is the instance's own, made by
+   its constructor and never handed out, so it changes in place */
+V rt_set_field_at(V x, V i, V v) {
+  V *leaf = rt_vec_leaf(((Instance *)x)->data, FIXVAL(i));
+  __atomic_store_n(&leaf[FIXVAL(i) & 31], v, __ATOMIC_RELEASE);
+  return v;
+}
 
 V rt_record_with(V r, V map) { return make_instance(((Instance *)r)->type, map, NIL); }
 
@@ -427,6 +527,7 @@ static const char *const *supertypes(V x) {
     {"java.io.Reader", "java.lang.Readable", CLOSEABLE}, {"java.io.Writer", "java.io.Flushable", "java.lang.Appendable", CLOSEABLE}};
 #undef CLOSEABLE
   static const char *const none[] = {NULL};
+  static const char *const reified[] = {C "IObj", C "IMeta", NULL};
 #undef C
 #undef U
 #undef IFN
@@ -456,7 +557,7 @@ static const char *const *supertypes(V x) {
   case T_REF: case T_AGENT: return ref;
   case T_VOLATILE: return deref;
   case T_DELAY: case T_FUTURE: return pending;
-  case T_INSTANCE: return rt_is_record(x) ? record : none;
+  case T_INSTANCE: return rt_is_record(x) ? record : rt_is_reify(x) ? reified : none;
   }
   return none;
 }

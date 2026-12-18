@@ -233,7 +233,7 @@
    'System/currentTimeMillis {:arities {0 "rt_current_time_millis()"}}
    'System/nanoTime {:arities {0 "rt_nano_time()"}}
    'System/exit {:arities {1 "rt_system_exit"}}
-   'System/getenv {:arities {1 "rt_getenv"}}
+   'System/getenv {:arities {0 "rt_getenv_all()" 1 "rt_getenv"}}
    'system-property* {:arities {1 "rt_system_property"}}
    'add-shutdown-hook* {:arities {1 "rt_add_shutdown_hook"}}
    'remove-shutdown-hook* {:arities {1 "rt_remove_shutdown_hook"}}
@@ -402,6 +402,8 @@
    'reset-vals! {:arities {2 "rt_reset_vals"}}
    'compare-and-set! {:arities {3 "rt_cas"}}
    'set-validator! {:arities {2 "rt_set_validator"}}
+   'add-watch {:arities {3 "rt_add_watch"}}
+   'remove-watch {:arities {2 "rt_remove_watch"}}
    'volatile! {:arities {1 "rt_volatile"}}
    'vreset! {:arities {2 "rt_vreset"}}
    'atom? {:arities {1 "rt_atom_p"}}
@@ -421,6 +423,16 @@
    'reify-type* {:arities {2 "rt_reify_type"}}
    'implement* {:arities {3 "rt_implement"}}
    'field-at* {:arities {2 "rt_field_at"}}
+   'set-field-at* {:arities {3 "rt_set_field_at"}}
+   'has-imethod?* {:arities {2 "rt_has_imethod_p"}}
+   'local-var* {:arities {1 "rt_local_var"}}
+   'find-var* {:arities {1 "rt_find_var"}}
+   'ns-publics* {:arities {1 "rt_ns_publics"}}
+   'all-ns* {:arities {0 "rt_all_ns()"}}
+   'set-field* {:arities {3 "rt_set_field"}}
+   'var-set-root* {:arities {2 "rt_var_set_root"}}
+   'var-thread-bound?* {:arities {1 "rt_var_thread_bound_p"}}
+   'var-sym* {:arities {1 "rt_var_sym"}}
    'coll-hash* {:arities {1 "rt_coll_hash"}}
    'equals* {:arities {2 "rt_host_equals"}}
    'map-equiv* {:arities {2 "BOOL(rt_map_equiv(%1, %2))"}}
@@ -611,7 +623,7 @@
    'clojure.string/ends-with? {:arities {2 "rt_str_ends_with"}}
    'clojure.string/includes? {:arities {2 "rt_str_includes"}}
    'clojure.string/index-of {:arities {2 "rt_str_index_of2" 3 "rt_str_index_of3"}}
-   'clojure.string/last-index-of {:arities {2 "rt_str_last_index_of"}}
+   'last-index-of-2* {:arities {2 "rt_str_last_index_of"}}
    'clojure.string/join {:arities {1 "rt_str_join1" 2 "rt_str_join2"}}
    'clojure.string/split {:arities {2 "rt_str_split2" 3 "rt_str_split3"}}
    'clojure.string/split-lines {:arities {1 "rt_str_split_lines"}}
@@ -672,6 +684,7 @@
    'file?* {:arities {1 "rt_file_p"}}
    'file-path* {:arities {1 "rt_file_path"}}
    'file-stat* {:arities {2 "rt_file_stat"}}
+   'file-set-modified* {:arities {2 "rt_file_set_modified"}}
    'file-change* {:arities {2 "rt_file_change"}}
    'file-rename* {:arities {2 "rt_file_rename"}}
    'file-real* {:arities {1 "rt_file_real"}}
@@ -699,6 +712,9 @@
    'Long/MAX_VALUE Long/MAX_VALUE
    'Long/MIN_VALUE Long/MIN_VALUE
    'Integer/MAX_VALUE (long Integer/MAX_VALUE)
+   ;; the classes of the primitive types, as (class x) would name them
+   'Integer/TYPE 'int 'Long/TYPE 'long 'Byte/TYPE 'byte 'Short/TYPE 'short 'Float/TYPE 'float
+   'Double/TYPE 'double 'Boolean/TYPE 'boolean 'Character/TYPE 'char 'Void/TYPE 'void
    'Integer/MIN_VALUE (long Integer/MIN_VALUE)
    'Double/MAX_VALUE Double/MAX_VALUE
    'Double/MIN_VALUE Double/MIN_VALUE
@@ -741,6 +757,13 @@
 (def static-fns
   "Java static methods that are functions of the prelude."
   {'System/getProperty 'get-property*
+   'Character/valueOf 'identity
+   'Integer/toString 'long-to-string*
+   'Long/toString 'long-to-string*
+   'System/console 'system-console*
+   'clojure.lang.RT/aset 'aset
+   'clojure.lang.Numbers/unchecked_inc 'unchecked-inc
+   'clojure.lang.Numbers/unchecked_dec 'unchecked-dec
    'File/createTempFile 'create-temp-file*
    'Files/createTempDirectory 'create-temp-dir*
    'Files/readAllBytes 'read-file-bytes*
@@ -764,6 +787,7 @@
    '.canWrite 'file-writable?*
    '.canExecute 'file-executable?*
    '.lastModified 'file-modified*
+   '.setLastModified 'file-set-modified*
    '.delete 'file-delete*
    '.deleteOnExit 'file-delete-on-exit*
    '.mkdir 'file-mkdir*
@@ -786,14 +810,17 @@
    '.indexOf 'method-index-of*
    '.lastIndexOf 'method-last-index-of*
    '.contains 'clojure.string/includes?
-   '.startsWith 'clojure.string/starts-with?
-   '.endsWith 'clojure.string/ends-with?
+   '.startsWith 'method-starts-with*
+   '.endsWith 'method-ends-with*
    '.isEmpty 'empty?
    '.equals '=
    '.toString 'method-to-string*
    '.hashCode 'java-hash*
    '.getMessage 'ex-message
    '.getCause 'ex-cause
+   '.getStackTrace 'stack-trace*
+   '.relativize 'file-relativize*
+   '.readPassword 'console-read-password*
    '.getData 'ex-data
    '.split 'method-split*
    '.matcher 're-matcher
@@ -842,6 +869,8 @@
    '.notify 'monitor-notify*
    '.notifyAll 'monitor-notify-all*
    '.setLength 'method-set-length*
+   '.deleteCharAt 'sb-delete-char-at*
+   '.println 'writer-println*
    '.get 'get
    '.count 'count
    '.nth 'nth

@@ -1,0 +1,13 @@
+true false true
+#{:user/rect} (:user/rect :user/shape) (:user/circle :user/rect :user/square)
+4 3 [:unknown :user/blob]
+Multiple methods in multimethod 'which' match dispatch value: :user/tagged -> :user/b and :user/a, and neither is preferred
+:b #{:user/a}
+Preference conflict in multimethod 'which': :user/b is already preferred to :user/a
+:own (:user/a :user/b :user/tagged)
+:b :b nil
+true (:cat :dog :puppy) #{:dog :animal}
+false true nil
+(woof ... woof)
+Cyclic derivation: :puppy has :dog as ancestor
+false 3

@@ -1,0 +1,11 @@
+foo_bar_QMARK_ a__GT_b_BANG_ foo-bar? a>b
+(true true true false true)
+1 true
+true (:clj 1 :cljs 2) false #?(:clj 1 :cljs 2) true
+#?@(:clj [1]) #foo [1 2]
+[3 2 true]
+{:offset 5}
+false true
+10
+41 true false
+{:a 1, :b 2} {:a 1, :b 2} {:c 3} {:c 3}

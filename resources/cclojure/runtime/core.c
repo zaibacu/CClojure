@@ -1568,7 +1568,7 @@ static size_t meta_offset(V x) {        /* the object's size without it; 0: it c
   case T_QUEUE: return sizeof(Queue);
   case T_SYMBOL: return sizeof(Named);
   case T_FN: return sizeof(Fn) + sizeof(V) * (size_t)((Fn *)x)->nfree;
-  case T_INSTANCE: return rt_is_record(x) ? sizeof(Instance) : 0;
+  case T_INSTANCE: return rt_is_record(x) || rt_is_reify(x) ? sizeof(Instance) : 0;
   }
   return 0;
 }
@@ -1630,6 +1630,17 @@ V rt_nano_time(void) {
   return rt_from_i64((int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec);
 }
 V rt_system_exit(V code) { rt_exit((int)rt_to_i64(code)); }
+extern char **environ;
+/* (System/getenv): the environment as a map */
+V rt_getenv_all(void) {
+  V m = rt_hash_map_n(0, NULL);
+  for (char **e = environ; *e; e++) {
+    const char *eq = strchr(*e, '=');
+    if (!eq) continue;
+    m = rt_assoc(m, rt_str_from(*e, eq - *e), rt_str_cstr(eq + 1));
+  }
+  return m;
+}
 V rt_getenv(V name) {
   const char *v = getenv(rt_cstr(name));
   return v ? rt_str_cstr(v) : NIL;
@@ -1683,6 +1694,44 @@ V rt_resolve_var(V sym) {
   return cell ? *cell : NIL;
 }
 
+/* (resolve sym) of a symbol known only at run time: the var of a public
+   global of the program's namespaces, or nil */
+V rt_find_var(V sym) {
+  if (rt_type(sym) != T_SYMBOL || ((Named *)sym)->ns == NIL) return NIL;
+  const char *ns = rt_cstr(((Named *)sym)->ns), *name = rt_cstr(((Named *)sym)->name);
+  V *cell = NULL;
+  pthread_mutex_lock(&var_mu);
+  for (size_t i = 0; i < var_n && !cell; i++)
+    if (!strcmp(var_table[i].ns, ns) && !strcmp(var_table[i].name, name)) cell = var_table[i].cell;
+  pthread_mutex_unlock(&var_mu);
+  return cell ? rt_var_new(cell, sym, 0) : NIL;
+}
+
+/* (ns-publics ns): {name var} of the public globals of program namespace ns */
+V rt_ns_publics(V ns) {
+  const char *n = rt_cstr(((Named *)ns)->name);
+  V m = rt_hash_map_n(0, NULL);
+  pthread_mutex_lock(&var_mu);
+  size_t count = var_n;
+  VarEntry *copy = malloc((count ? count : 1) * sizeof *copy);
+  if (!copy) abort();
+  memcpy(copy, var_table, count * sizeof *copy);
+  pthread_mutex_unlock(&var_mu);
+  for (size_t i = 0; i < count; i++)
+    if (!strcmp(copy[i].ns, n))
+      m = rt_assoc(m, rt_symbol(NULL, copy[i].name), rt_var_new(copy[i].cell, rt_symbol(copy[i].ns, copy[i].name), 0));
+  free(copy);
+  return m;
+}
+/* (all-ns): the program's namespaces that have public globals, as symbols */
+V rt_all_ns(void) {
+  V s = rt_hash_set_n(0, NULL);
+  pthread_mutex_lock(&var_mu);
+  for (size_t i = 0; i < var_n; i++) s = rt_conj(s, rt_symbol(NULL, var_table[i].ns));
+  pthread_mutex_unlock(&var_mu);
+  return s;
+}
+
 /* ---- vars: #'x is the cell of global x ---------------------------------- */
 V rt_var_new(V *cell, V sym, int dynamic) {
   Var *v = NEW(Var, T_VAR);
@@ -1694,6 +1743,28 @@ V rt_var_get(V v) {
   return x->h.aux ? rt_dyn_get(x->sym, *x->cell) : *x->cell;
 }
 V rt_var_p(V v) { return BOOL(rt_type(v) == T_VAR); }
+
+/* (with-local-vars ...) and anonymous vars: a cell of their own, in a box */
+V rt_local_var(V val) {
+  V box = rt_volatile(val);
+  return rt_var_new(&((Atom *)box)->val, rt_symbol(NULL, "--unnamed--"), 0);
+}
+/* the root of var v becomes val (alter-var-root of a var that is a value, var-set) */
+V rt_var_set_root(V v, V val) {
+  if (rt_type(v) != T_VAR) rt_error("java.lang.ClassCastException", "%s cannot be cast to class clojure.lang.Var", rt_type_name(v));
+  __atomic_store_n(((Var *)v)->cell, val, __ATOMIC_RELEASE);
+  return val;
+}
+/* (.sym v): the qualified symbol a Var was made with */
+V rt_var_sym(V v) {
+  if (rt_type(v) != T_VAR) rt_error("java.lang.ClassCastException", "not a Var");
+  return ((Var *)v)->sym;
+}
+V rt_var_thread_bound_p(V v) {
+  if (rt_type(v) != T_VAR || !((Var *)v)->h.aux) return FALSE_V;
+  static int unbound;
+  return BOOL(rt_dyn_get_slow(((Var *)v)->sym, (V)&unbound) != (V)&unbound);
+}
 
 /* what a host keeps on an exception of its own: java.sql.SQLException's
    SQLState and error code, say */

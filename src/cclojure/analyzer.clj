@@ -106,7 +106,7 @@
 (defn enter-ns!
   "Starts analyzing program namespace `ns` (no aliases or refers yet)."
   [ns]
-  (swap! *state* #(-> % (assoc :ns (symbol (str ns)) :mode :user :aliases {} :refers {} :refer-all #{})
+  (swap! *state* #(-> % (assoc :ns (symbol (str ns)) :mode :user :aliases {} :refers {} :refer-all #{} :imports {})
                       (update :user-nss conj (str ns)))))
 
 (defn- define-global! [sym private? dynamic?]
@@ -133,8 +133,15 @@
 (defn- global-info [node]
   (get-in @*state* (if (:user-ns node) [:ns-globals (:user-ns node) (:sym node)] [:core-globals (:sym node)])))
 
+(def ^:private runtime-lookups
+  "Core functions that look up the program's globals at run time: a program
+  using them has its public globals in the runtime's table"
+  '#{resolve find-var ns-resolve ns-publics ns-interns ns-map find-ns all-ns resolve-at-runtime*})
+
 (defn- global-node [info]
   (when *refs* (swap! *refs* conj (:id info)))
+  (when (and (nil? (:user-ns info)) (runtime-lookups (:sym info)) (= :user (:mode @*state*)))
+    (swap! *state* assoc :dynamic-resolve true))
   {:op :global :id (:id info) :cname (:cname info) :lib-ns (:lib-ns info)
    :user-ns (:user-ns info) :sym (:sym info)
    :dynamic (:dynamic info) :name (:name info)})
@@ -234,10 +241,14 @@
                          (-> s (update :order conj (:cname info)) (update :set conj (:cname info))))))))
     {:op :local :cname (:cname info) :sym sym}))
 
+(declare analyze)
+
 (defn resolve-symbol* [sym env]
   (or (when-not (namespace sym)
         (when-let [info (get-in env [:locals sym])]
-          (local-node sym info env)))
+          (if-let [[t i] (:field info)]
+            (analyze (list 'clojure.core/field-at* t i) env)
+            (local-node sym info env))))
       (if (namespace sym)
         (or (java-static sym) (resolve-qualified sym))
         (or (when (user-mode?)
@@ -620,7 +631,15 @@
                         :when (and (seq? c) (#{:require :use} (first c)))
                         spec (rest c)
                         r (lib-specs spec (= :use (first c)))]
-                    r))})
+                    r))
+   ;; {simple-name full-name} of (:import [pkg A B] pkg.C)
+   :imports (into {} (for [c clauses
+                           :when (and (seq? c) (= :import (first c)))
+                           spec (rest c)
+                           full (cond (symbol? spec) [spec]
+                                      (and (sequential? spec) (symbol? (first spec)))
+                                      (map #(symbol (str (first spec) "." %)) (rest spec)))]
+                       [(symbol (last (str/split (str full) #"\."))) full]))})
 
 (defn toplevel-requires
   "Specs of a (require 'spec ...) or (use 'spec ...) call, as parse-ns-form's
@@ -644,8 +663,9 @@
   (const nil))
 
 (defn- handle-ns! [form]
-  (let [{:keys [name requires]} (parse-ns-form form)]
+  (let [{:keys [name requires imports]} (parse-ns-form form)]
     (enter-ns! name)
+    (swap! *state* assoc :imports imports)
     (add-requires! requires)))
 
 (defn user-macro
@@ -661,10 +681,15 @@
               (at (namespace full) (symbol (name full))))
             (some #(at % sym) (:refer-all @*state*)))))))
 
+(def ^:private macro-and-fn
+  "Core macros the prelude also has as functions, for their use as values:
+  a call is the macro's"
+  '#{make-array alter-var-root})
+
 (defn- shadowed-by-global? [sym]
   (and (nil? (namespace sym))
        (or (and (user-mode?) (get-in @*state* [:ns-globals (cur-ns) sym]))
-           (get-in @*state* [:core-globals sym]))))
+           (and (get-in @*state* [:core-globals sym]) (not (macro-and-fn sym))))))
 
 (defn macro-fn
   "Returns an expander (fn [form] ...) if `sym` names a macro, else nil."
@@ -673,7 +698,12 @@
     (if-let [[ns f] (user-macro sym)]
       (fn [form]
         (when-not (contains? (:bundled @*state*) ns) (mirror-flush! ns))
-        (apply f form nil (rest form)))
+        ;; as on the JVM, the macro sees what is defined before it in the
+        ;; namespace compiled (SCI's copy-ns reads its publics)
+        (when (and (user-mode?) (not= ns (cur-ns))) (mirror-flush! (cur-ns)))
+        ;; as on the JVM, *ns* is the namespace being compiled (its twin)
+        (binding [*ns* (or (when (user-mode?) (find-ns (symbol (cur-ns)))) *ns*)]
+          (apply f form nil (rest form))))
       (if-let [f (m/own-macro sym)]
         f
         (when-let [f (m/host-macro sym)]
@@ -900,14 +930,15 @@
 (def special-forms
   '#{. def if do let* loop* recur fn* letfn* quote throw try var new set! ns in-ns
      require use import refer-clojure defmacro exception-instance? monitor-enter monitor-exit
-     requiring-resolve clojure.core/requiring-resolve
+     requiring-resolve clojure.core/requiring-resolve resolve clojure.core/resolve
      clojure.core/set-root!* clojure.core/var-key* clojure.core/var-root* clojure.core/exception-instance?
      Class/forName java.lang.Class/forName
-     java-class* clojure.core/java-class* clojure.core/qualified-sym* clojure.core/instance-check* clojure.core/class-key*})
+     java-class* clojure.core/java-class* clojure.core/qualified-sym* clojure.core/mutable-fields*
+     clojure.core/protocol-methods* clojure.core/protocol-iface* clojure.core/type-fields* clojure.core/reflect* clojure.core/ns-publics-info* clojure.core/instance-check* clojure.core/class-key*})
 
 ;; these a local can shadow, as they are functions or macros on the JVM
 (def ^:private shadowable-forms
-  '#{ns in-ns require use import refer-clojure defmacro exception-instance? requiring-resolve})
+  '#{ns in-ns require use import refer-clojure defmacro exception-instance? requiring-resolve resolve})
 
 (defn- declare-java-class!
   "(java-class* java.time.LocalDate
@@ -964,13 +995,35 @@
   is one the compiler knows or the program has by here, else a
   ClassNotFoundException."
   [[_ nm :as form]]
-  (when (not= 2 (count form)) (error "Class/forName takes one argument, the name"))
+  ;; (Class/forName name initialize? loader): the loader means nothing here
+  (when-not (#{2 4} (count form)) (error "Class/forName takes the name (and, optionally, initialize? and a loader)"))
   (let [known (into (sorted-set) (concat (m/known-classes) (keys (:java @*state*))))]
     (if (string? nm)
       (if-let [t (and (re-find #"\." nm) (type-node (symbol nm) {}))]
         (if (:user-ns t) (symbol (:user-ns t) (str (:sym t))) (symbol nm))
         (if (known nm) (symbol nm) (list 'clojure.core/class-for-name* nm #{})))
       (list 'clojure.core/class-for-name* nm (list 'quote (set known))))))
+
+(defn- protocol-name
+  "The interface name (ns.P) of the protocol `sym` names, or nil."
+  [sym env]
+  (when (symbol? sym)
+    (let [node (type-node sym env)]
+      (when (= :global (:op node))
+        (get-in @*state* [:protocols (symbol (or (:user-ns node) "clojure.core") (name (:sym node)))])))))
+
+(defn- protocol-method-form
+  "(.m x args) where m is a method of the program's protocols: the protocol's
+  function when x has it, else `(other x args)`."
+  [m cands target args other]
+  (let [t (gensym "target__")
+        as (mapv (fn [_] (gensym "arg__")) args)]
+    (list 'let* (into [t target] (interleave as args))
+          (reduce (fn [else [p f]]
+                    (list 'if (list 'clojure.core/satisfies? (with-meta p {::any true}) t)
+                          (list* (with-meta f {::any true}) t as) else))
+                  (other t as)
+                  (reverse cands)))))
 
 (defn- analyze-interop [[op & args :as form] env]
   (let [nm (name op)]
@@ -979,6 +1032,25 @@
       (and (str/starts-with? nm ".-") (> (count nm) 2))
       (do (when-not (= 1 (count args)) (error (str "Field access " nm " takes one argument")))
           (analyze (with-meta (list 'clojure.core/field* (first args) (keyword (subs nm 2))) (meta form)) env))
+      ;; (.method obj args) of a method of the program's protocols
+      (and (str/starts-with? nm ".") (> (count nm) 1) (not= nm "..") (seq args)
+           (not (::no-protocol (meta op)))
+           (get-in @*state* [:proto-methods (symbol (subs nm 1))]))
+      (analyze (with-meta
+                 (protocol-method-form (symbol (subs nm 1)) (get-in @*state* [:proto-methods (symbol (subs nm 1))])
+                                       (first args) (rest args)
+                                       (fn [t as]
+                                         (let [op' (vary-meta op assoc ::no-protocol true)
+                                               m (symbol (subs nm 1))]
+                                           (if (or (get-in @*state* [:java-methods m]) (get p/methods (symbol nm))
+                                                   (contains? m/interface-methods m)
+                                                   (and (empty? as) (contains? (:type-fields @*state*) m)))
+                                             (list* op' t as)
+                                             ;; no other class has it: an error when it runs
+                                             (list 'clojure.core/imethod-call* t (list 'quote (symbol (subs nm 1)))
+                                                   (list* 'clojure.core/list as))))))
+                 (meta form))
+               env)
       ;; (.method obj args)
       (and (str/starts-with? nm ".") (> (count nm) 1) (not= nm ".."))
       (if-let [target (and (not (::plain (meta op))) (get-in @*state* [:java-methods (symbol (subs nm 1))]))]
@@ -1000,7 +1072,9 @@
         (analyze (with-meta (list* (if (namespace target) target (symbol "clojure.core" (name target))) args)
                    (meta form))
                  env)
-        (if (contains? m/interface-methods (symbol (subs nm 1)))
+        (if (or (contains? m/interface-methods (symbol (subs nm 1)))
+                ;; (.f x): field f of a type, as (.-f x)
+                (and (= 1 (count args)) (contains? (:type-fields @*state*) (symbol (subs nm 1)))))
           ;; a method of an interface a deftype / reify implements
           (do (when (empty? args) (error (str "Method call " nm " needs an object")))
               (analyze (with-meta (list 'clojure.core/imethod-call* (first args) (list 'quote (symbol (subs nm 1)))
@@ -1046,6 +1120,7 @@
      "MapEntry" (fn [k v] (list (cc 'map-entry) k v))
      "BufferedReader" (fn ([r] r) ([r _] r))
      "BufferedWriter" (fn ([w] w) ([w _] w))
+     "PrintWriter" (fn ([w] (list 'clojure.java.io/writer w)) ([w _] (list 'clojure.java.io/writer w)))
      "InputStreamReader" (fn ([in] (list (cc 'reader*) in nil)) ([in cs] (list (cc 'reader*) in cs)))
      "OutputStreamWriter" (fn ([out] (list (cc 'writer*) out nil)) ([out cs] (list (cc 'writer*) out cs)))
      "FileReader" (fn [f] (list 'clojure.java.io/reader f))
@@ -1061,6 +1136,8 @@
 
 (defn- analyze-new [[_ cls & raw-args :as form] env]
   (if-let [ctor (and (contains? #{"java.io" "java.lang" "java.math" "clojure.lang" nil} (some->> (str cls) (re-find #"^(.*)\.[^.]+$") second))
+                     ;; a type of the program's own goes first: (StringReader. s n 0)
+                     (not (and (not (re-find #"\." (str cls))) (:user-ns (type-node cls env))))
                      (io-constructors (last (str/split (str cls) #"\."))))]
     (analyze (with-meta (apply ctor raw-args) (meta form)) env)
     (if-let [ctor (and (not (:user-ns (type-node cls env))) (:new (java-class (str cls))))]
@@ -1111,6 +1188,9 @@
           s (str sym)
           dot (.lastIndexOf s ".")]
       (or (when-not (and (nil? (namespace sym)) (pos? dot)) (try-sym sym))
+          ;; (:import [ns P]) of a program protocol or type, ns.P
+          (when-let [full (and (nil? (namespace sym)) (neg? dot) (get (:imports @*state*) sym))]
+            (type-node full env))
           (when (and (nil? (namespace sym)) (pos? dot))
             ;; the JVM class of a record: namespace (with _ for -) and name
             (let [ns (subs s 0 dot) nm (subs s (inc dot))]
@@ -1146,6 +1226,19 @@
         (prim-call 'requiring-resolve* {:arities {1 "rt_resolve_var"}}
                    [(analyze (second form) (non-tail env))]))))
 
+(defn- analyze-resolve
+  "(resolve 'sym): the var of a global the compiler knows, else nil. Of a
+  symbol known only when it runs: a public global of the program's
+  namespaces, or nil."
+  [form env]
+  (let [args (rest form)
+        a (last args)]
+    (if (and (<= 1 (count args) 2) (seq? a) (= 'quote (first a)) (symbol? (second a)))
+      (let [node (try (resolve-symbol (second a) env) (catch clojure.lang.ExceptionInfo _ nil))]
+        (if (= :global (:op node)) (assoc node :op :var) (const nil)))
+      (do (swap! *state* assoc :dynamic-resolve true)
+          (analyze (list* 'clojure.core/resolve-at-runtime* args) env)))))
+
 (defn- var-key
   "The symbol naming dynamic var `sym`: the key of its thread bindings."
   [node]
@@ -1164,11 +1257,22 @@
                (try (resolve-symbol target {}) (catch clojure.lang.ExceptionInfo _ nil)))]
     (cond
       (#{"*in*" "*out*" "*err*"} (name target)) (const (symbol "clojure.core" (name target)))
+      ;; *ns* reads as the namespace compiled, whatever is bound: binding it
+      ;; changes nothing (code that loads code at run time has no use here)
+      (= "*ns*" (name target)) (const 'clojure.core/*ns*)
       (not= :global (:op node)) (error (str "Unable to resolve var: " target " in this context"))
       (not (:dynamic node)) (error (str "Can't dynamically bind non-dynamic var: " (:name node)))
       :else (const (var-key node)))))
 
 (defn- analyze-set! [[_ target value] env]
+  (cond
+    (and (symbol? target) (get-in env [:locals target :field]))
+    (let [[t i] (get-in env [:locals target :field])]
+      (analyze (list 'clojure.core/set-field-at* t i value) env))
+    ;; (set! (.-f x) v): a mutable field
+    (and (seq? target) (symbol? (first target)) (str/starts-with? (name (first target)) ".-") (= 2 (count target)))
+    (analyze (list 'clojure.core/set-field* (second target) (keyword (subs (name (first target)) 2)) value) env)
+    :else
   (let [node (when (symbol? target)
                (try (resolve-symbol target env) (catch clojure.lang.ExceptionInfo _ nil)))]
     (cond
@@ -1181,7 +1285,7 @@
       ;; host settings such as *warn-on-reflection*
       (and (symbol? target) (str/starts-with? (name target) "*"))
       (const nil)
-      :else (error (str "Can't set! " target)))))
+      :else (error (str "Can't set! " target))))))
 
 (defn analyze-seq [form env]
   (let [op (first form)]
@@ -1199,7 +1303,12 @@
         let* (analyze-let form env)
         loop* (analyze-loop form env)
         recur (analyze-recur form env)
-        fn* (analyze-fn form env nil)
+        fn* (if-let [fields (seq (for [[f {[t i] :field}] (:locals env)
+                                       :when (and t (some #{f} (tree-seq coll? seq (rest form))))]
+                                   [f (list 'clojure.core/field-at* t i)]))]
+              ;; as on the JVM, a closure has the value of a mutable field when it is made
+              (analyze (list 'let* (vec (apply concat fields)) form) env)
+              (analyze-fn form env nil))
         letfn* (analyze-letfn form env)
         def (analyze-def form env)
         throw {:op :throw :expr (analyze (second form) (non-tail env))}
@@ -1210,6 +1319,52 @@
         new (analyze-new form env)
         . (analyze-dot form env)
         set! (analyze-set! form env)
+        ;; (protocol-methods* P [m ...]) after a defprotocol: (.m x) calls P's m
+        ;; when x has it, and P is an interface named ns.P (instance?)
+        clojure.core/protocol-methods*
+        (let [[_ p ms] form
+              ns (if (user-mode?) (cur-ns) "clojure.core")
+              q (symbol ns (name p))]
+          (swap! *state* #(-> %
+                              (assoc-in [:protocols q] (str (str/replace ns "-" "_") "." (name p)))
+                              (update :proto-methods
+                                      (fn [t] (reduce (fn [t m] (update t m (fnil (comp vec distinct conj) [])
+                                                                        [q (symbol ns (name m))]))
+                                                      t ms)))))
+          (const nil))
+        ;; (reflect* :invoke-method): a function of namespace cclojure.reflect,
+        ;; which the compiler generates after the program (see cclojure.reflect)
+        clojure.core/reflect*
+        (let [sym (symbol (name (second form)))]
+          (swap! *state* #(-> % (assoc :reflect true)
+                              (update :late-refs (fnil conj #{}) ["cclojure.reflect" sym])))
+          {:op :late-global :ns "cclojure.reflect" :sym sym})
+        ;; (ns-publics-info* ns): {'name {:var #'ns/name :meta {...}}} of the public
+        ;; globals of program namespace ns analyzed so far, for code that copies
+        ;; a namespace (SCI's copy-ns); its macros are the compiler's, not here
+        clojure.core/ns-publics-info*
+        (let [ns (str (second form))
+              globals (get-in @*state* [:ns-globals ns])]
+          (when-not globals (error (str "No namespace: " ns " (or it is not compiled before this)")))
+          (analyze (into {} (for [[sym info] globals
+                                  :when (and (not (:private info)) (not (str/includes? (str sym) "__")))]
+                              [(list 'quote sym)
+                               {:var (list 'var (symbol ns (str sym)))
+                                :meta (list 'quote (cond-> {:name sym}
+                                                     (:dynamic info) (assoc :dynamic true)))}]))
+                   env))
+        ;; (protocol-iface* P): the interface the protocol P is, ns.P
+        clojure.core/protocol-iface*
+        (const (some-> (protocol-name (second form) env) symbol))
+        ;; (type-fields* [f ...]) before a deftype: (.f x) is a field of the program's types
+        clojure.core/type-fields*
+        (do (swap! *state* update :type-fields (fnil into #{}) (map #(symbol (name %)) (second form)))
+            (const nil))
+        ;; (mutable-fields* [f this i ...] body): f is field i of this (deftype)
+        clojure.core/mutable-fields*
+        (analyze (nth form 2)
+                 (reduce (fn [env [f t i]] (assoc-in env [:locals f] {:field [t i]}))
+                         env (partition 3 (second form))))
         ns (handle-ns! form)
         (require use) (add-requires! (toplevel-requires form))
         (in-ns import refer-clojure) (const nil)
@@ -1233,6 +1388,10 @@
               local? (or (not (symbol? cls)) (get-in env [:locals cls]))
               node (when-not local? (type-node cls env))]
           (cond
+            ;; a protocol, as the interface it is: implemented inline
+            (and (not local?) (symbol? cls) (nil? (namespace cls)) (str/includes? (name cls) ".")
+                 (protocol-name cls env))
+            (analyze (list 'clojure.core/class-instance?* (list 'quote (symbol (protocol-name cls env))) x) env)
             ;; a class that is a value: (fn [c] (instance? c x))
             (or local? (and node (not (:type? (global-info node)))))
             (analyze (list 'clojure.core/instance-of-value* cls x) env)
@@ -1252,6 +1411,7 @@
                                  (if (= :global (:op node)) (assoc node :dynamic false) node))
         defmacro (define-macro! form)
         (requiring-resolve clojure.core/requiring-resolve) (analyze-requiring-resolve form env)
+        (resolve clojure.core/resolve) (analyze-resolve form env)
         (exception-instance? clojure.core/exception-instance?)
         {:op :prim-call :c (str "BOOL(rt_exc_is(%1, \"" (nth form 2) "\"))")
          :args [(analyze (second form) (non-tail env))]})
@@ -1336,6 +1496,15 @@
          (= "EMPTY" (name form)))
     {:op :prim-call :c "rt_queue_empty()" :args []}
 
+    ;; a protocol as the JVM's interface of it, ns.P: a class, so its name
+    (and (symbol? form) (nil? (namespace form)) (str/includes? (name form) ".")
+         (not (get-in env [:locals form])) (protocol-name form env))
+    (const (symbol (protocol-name form env)))
+
+    ;; the JVM's standard streams: this program's (not rebound by binding)
+    (and (symbol? form) (#{"System" "java.lang.System"} (namespace form)) (#{"out" "err" "in"} (name form)))
+    {:op :prim-call :c (str "rt_std_" (name form) "()") :args []}
+
     (symbol? form)
     (case (symbol (name form))
       *command-line-args* {:op :prim-call :c "rt_command_line()" :args []}
@@ -1343,6 +1512,12 @@
       *out* {:op :prim-call :c "rt_cur_out()" :args []}
       *err* {:op :prim-call :c "rt_cur_err()" :args []}
       *ns* (const (symbol (if (user-mode?) (cur-ns) "clojure.core")))
+      ;; as values: loading code at run time, which a compiled program cannot
+      (require use refer-clojure) (if (or (get-in env [:locals form])
+                                          (not (contains? #{nil "clojure.core"} (namespace form)))
+                                          (and (nil? (namespace form)) (shadowed-by-global? form)))
+                                    (resolve-symbol form env)
+                                    (resolve-symbol 'clojure.core/load-at-runtime* env))
       instance? (if (get-in env [:locals form])
                   (resolve-symbol form env)
                   (resolve-symbol 'clojure.core/instance-of-value* env))
@@ -1353,7 +1528,11 @@
             (type-node form env)
             (java-class-node cls)
             (const (symbol cls)))
-        (resolve-symbol form env)))
+        (if (and (nil? (namespace form)) (not (get-in env [:locals form]))
+                 (or (str/includes? (name form) ".") (get (:imports @*state*) form)))
+          ;; sci.lang.Type: a type of the program, by its JVM class name
+          (or (type-node form env) (resolve-symbol form env))
+          (resolve-symbol form env))))
 
     (seq? form)
     (if (empty? form) (const ()) (analyze-seq form env))
@@ -1379,6 +1558,18 @@
     (or (nil? form) (boolean? form) (number? form) (string? form) (keyword? form)
         (char? form) (instance? java.util.regex.Pattern form) (uuid? form) (instance? java.util.Date form))
     (const form)
+
+    ;; a JVM twin's Var in a macro's expansion (SCI's copy-ns): the program's
+    ;; var of that name; a macro's has no run-time value, so a var whose value
+    ;; says so when called
+    (var? form)
+    (let [sym (symbol form)]
+      (if (:macro (meta form))
+        (analyze `(clojure.core/local-var*
+                   (fn [& _#] (throw (UnsupportedOperationException.
+                                      ~(str "macro " sym " is not available at run time")))))
+                 env)
+        (analyze (list 'var sym) env)))
 
     :else (error (str "Unsupported literal: " (pr-str form) " (" (type form) ")"))))
 
@@ -1413,7 +1604,8 @@
                (note-assert-method!)
                (binding [*form* form] (expand-head form)))]
     (if (and (seq? form) (= 'do (first form)))
-      (doall (mapcat analyze-toplevel (rest form)))
+      ;; each form of a top-level do is a top-level form, for the JVM twin too
+      (doall (mapcat (fn [f] (mirror-note! f) (analyze-toplevel f)) (rest form)))
       (binding [*refs* (atom #{})
                 *form* form]
         (let [node (analyze form empty-env)]

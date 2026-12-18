@@ -1,0 +1,5 @@
+HELLO el 2 1
+3 42 3.141592653589793 9223372036854775807
+abcd boom
+#{1 2} #{2}
+No matching method noSuchThing found taking 0 args for class java.lang.String

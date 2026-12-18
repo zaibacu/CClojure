@@ -1066,7 +1066,12 @@ V rt_sb_new(V init) {
   return (V)sb;
 }
 
+V rt_io_write_str(V w, V x);
 V rt_sb_append(V v, V x) {
+  if (rt_type(v) == T_STREAM) {       /* (.append writer x): Writer's, returns it */
+    rt_io_write_str(v, x == NIL ? rt_str_cstr("null") : x);
+    return v;
+  }
   SBuf *sb = as_sb(v);
   switch (rt_type(x)) {
   case T_NIL: sb_put(sb, "null", 4); break;
@@ -1239,12 +1244,20 @@ V rt_str_blank_p(V sv) {
   for (int64_t i = 0; i < s->len; i++) if (!ws(s->data[i])) return FALSE_V;
   return TRUE_V;
 }
+/* the s of clojure.string's includes?, starts-with?, ends-with?: (.toString s),
+   so any object but nil */
+static Str *as_text(V v, const char *fn) {
+  if (rt_type(v) == T_STRING) return (Str *)v;
+  if (v == NIL) rt_error("java.lang.NullPointerException", "Cannot invoke \"Object.toString()\" because \"s\" is null");
+  (void)fn;
+  return (Str *)rt_str_n(1, &v);
+}
 V rt_str_starts_with(V sv, V pv) {
-  Str *s = as_str(sv, "starts-with?"), *p = as_str(pv, "starts-with?");
+  Str *s = as_text(sv, "starts-with?"), *p = as_str(pv, "starts-with?");
   return BOOL(p->len <= s->len && !memcmp(s->data, p->data, (size_t)p->len));
 }
 V rt_str_ends_with(V sv, V pv) {
-  Str *s = as_str(sv, "ends-with?"), *p = as_str(pv, "ends-with?");
+  Str *s = as_text(sv, "ends-with?"), *p = as_str(pv, "ends-with?");
   return BOOL(p->len <= s->len && !memcmp(s->data + s->len - p->len, p->data, (size_t)p->len));
 }
 static int64_t find_bytes(Str *s, Str *p, int64_t from) {
@@ -1255,7 +1268,7 @@ static int64_t find_bytes(Str *s, Str *p, int64_t from) {
 }
 V rt_str_includes(V sv, V pv) {
   Str *p = rt_type(pv) == T_CHAR ? (Str *)rt_str_n(1, &pv) : as_str(pv, "includes?");
-  return BOOL(find_bytes(as_str(sv, "includes?"), p, 0) >= 0);
+  return BOOL(find_bytes(as_text(sv, "includes?"), p, 0) >= 0);
 }
 V rt_str_index_of3(V sv, V pv, V from) {
   Str *s = as_str(sv, "index-of");
