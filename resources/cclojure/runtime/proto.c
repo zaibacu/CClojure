@@ -501,8 +501,7 @@ static V find_impl(V impls, V x) {
 }
 
 /* (instance? k x) for the class or interface the symbol k names */
-V rt_class_instance_p(V k, V x) {
-  if (x == NIL) return FALSE_V;
+static V class_instance_slow(V k, V x) {
   if (!strcmp(rt_cstr(((Named *)k)->name), "java.lang.Object")) return TRUE_V;
   const char *name = rt_cstr(((Named *)k)->name);
   if (rt_type(x) == T_EXC) return BOOL(rt_exc_matches(x, name));
@@ -558,6 +557,30 @@ static V class_method(V methods, V x, bool objects) {
   if ((f = find_specific(methods, x)) || !objects) return f;
   f = rt_get3(methods, class_key("java.lang.Object"), NIL);
   return f ? f : rt_get3(methods, rt_keyword(NULL, "default"), NIL);
+}
+
+/* (instance? k x) by its class (`class-instance?*`, which `.method` calls of
+   classes written in Clojure test once per class having the method): the
+   answer depends on x's class only, so it is cached by (class key, k) and
+   names are compared once per pair, not on every call */
+#define INSTANCE_CACHE 512
+static V instance_cache[INSTANCE_CACHE];
+static pthread_once_t instance_cache_once = PTHREAD_ONCE_INIT;
+static void instance_cache_init(void) { rt_gc_add_root(instance_cache, sizeof instance_cache); }
+
+V rt_class_instance_p(V k, V x) {
+  if (x == NIL) return FALSE_V;
+  V key = cache_key(x);
+  if (key == NIL) return class_instance_slow(k, x);
+  pthread_once(&instance_cache_once, instance_cache_init);
+  unsigned i = (cache_hash(key) ^ (cache_hash(k) * 31u)) & (INSTANCE_CACHE - 1);
+  CacheEntry *e = (CacheEntry *)__atomic_load_n(&instance_cache[i], __ATOMIC_ACQUIRE);
+  if (e && e->key == key && e->impls == k) return e->impl;
+  V r = class_instance_slow(k, x);
+  CacheEntry *ne = NEW(CacheEntry, T_VBUF);
+  ne->key = key; ne->impls = k; ne->impl = r;
+  __atomic_store_n(&instance_cache[i], (V)ne, __ATOMIC_RELEASE);
+  return r;
 }
 
 /* the class part of rt_class_method, by (table, class key); without it

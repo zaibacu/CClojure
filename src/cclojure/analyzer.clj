@@ -945,16 +945,19 @@
 
 (defn- java-method-form
   "The call (.m target args) of a method some java-class* has: its function
-  when target is of the class, else `(other target args)`."
+  when target is of the class, else `(other target args)`. The classes that
+  are a type are tried first (one comparison each), then the others, each
+  in the order they were declared."
   [m target args other]
   (let [t (gensym "target__")
-        as (mapv (fn [_] (gensym "arg__")) args)]
+        as (mapv (fn [_] (gensym "arg__")) args)
+        classes (map java-class (get-in @*state* [:java-methods m]))
+        classes (concat (filter :type classes) (remove :type classes))]
     (list 'let* (into [t target] (interleave as args))
-          (reduce (fn [else nm]
-                    (let [c (java-class nm)]
-                      (list 'if (java-instance-form c t) (list* (get (:methods c) m) t as) else)))
+          (reduce (fn [else c]
+                    (list 'if (java-instance-form c t) (list* (get (:methods c) m) t as) else))
                   (other t as)
-                  (reverse (get-in @*state* [:java-methods m]))))))
+                  (reverse classes)))))
 
 (defn- class-for-name-form
   "(Class/forName name): the class, as its name in the program gives it, if it
