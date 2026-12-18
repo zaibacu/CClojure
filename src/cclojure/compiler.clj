@@ -264,8 +264,9 @@
   would require a library, unless that one requires it in turn. Then the
   load order again puts what is required first."
   [units order]
-  (let [declared (into {} (for [n @order
-                                f (:forms (get @units n))
+  (let [flat (fn flat [f] (if (and (seq? f) (= 'do (first f))) (mapcat flat (rest f)) [f]))
+        declared (into {} (for [n @order
+                                f (mapcat flat (:forms (get @units n)))
                                 :when (and (seq? f) ('#{java-class* clojure.core/java-class*} (first f)) (symbol? (second f)))]
                             [(str (second f)) n]))]
     (when (seq declared)

@@ -1,2 +1,3 @@
 ;; a program that names the class gets the namespace
-{org.example.Counter strutil.counter}
+{org.example.Counter strutil.counter
+ org.example.Doubler strutil.doubler}

@@ -752,8 +752,41 @@ V rt_str_get_bytes(V s, V cs) {
 }
 
 /* new String(bytes, charset): malformed input as U+FFFD */
+/* Whether p[0..n) is UTF-8 as Java's decoder takes it whole: no byte it
+ * would read as U+FFFD (an encoded surrogate among them). */
+static bool strict_utf8(const unsigned char *p, int64_t n) {
+  int64_t i = 0;
+  while (i < n) {
+    unsigned char c = p[i];
+    if (c < 0x80) { i++; continue; }
+    int k;
+    unsigned char lo = 0x80, hi = 0xBF;
+    if (c >= 0xC2 && c <= 0xDF) k = 1;
+    else if (c >= 0xE0 && c <= 0xEF) { k = 2; if (c == 0xE0) lo = 0xA0; if (c == 0xED) hi = 0x9F; }
+    else if (c >= 0xF0 && c <= 0xF4) { k = 3; if (c == 0xF0) lo = 0x90; if (c == 0xF4) hi = 0x8F; }
+    else return false;
+    if (n - i <= k) return false;
+    for (int j = 1; j <= k; j++) {
+      if (p[i + j] < lo || p[i + j] > hi) return false;
+      lo = 0x80; hi = 0xBF;
+    }
+    i += k + 1;
+  }
+  return true;
+}
+
+/* new String(bytes, charset): text that decodes as it is (UTF-8, or ASCII
+ * in any of the byte charsets) is copied; the rest goes through a reader */
 V rt_bytes_to_str(V arr, V cs) {
-  V in = rt_io_bytes_in(arr, FIX(0), FIX(((PArr *)arr)->n));
+  int c = charset_of(cs);
+  const unsigned char *p = bytes_of(arr);
+  int64_t n = ((PArr *)arr)->n;
+  if (c == CS_UTF8 || c == CS_LATIN1 || c == CS_ASCII) {
+    int64_t i = 0;
+    while (i < n && p[i] < 0x80) i++;
+    if (i == n || (c == CS_UTF8 && strict_utf8(p + i, n - i))) return rt_str_from((const char *)p, n);
+  }
+  V in = rt_io_bytes_in(arr, FIX(0), FIX(n));
   Stream *r = (Stream *)rt_io_reader(in, cs);
   return rt_io_slurp((V)r);
 }

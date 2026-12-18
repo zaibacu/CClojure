@@ -3,7 +3,7 @@
   (:require [checksum.core :as ck]
             [clojure.tools.greet :refer [greet]]
             [strutil.core :as su])
-  (:import [org.example Counter]))
+  (:import [org.example Counter Doubler]))
 
 (println (greet "deps"))
 (println (su/slug "Hello, Native World!"))
@@ -13,3 +13,4 @@
 (println "adler32:" (ck/adler32 "Wikipedia"))
 (println "tagged:" (ck/tagged "Some Title") (ck/tagged ""))
 (let [c (Counter.)] (println "class from the index:" (.add c 2) (.add c 3)))
+(println "in a do:" (.twice (Doubler.) 21))
