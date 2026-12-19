@@ -209,12 +209,66 @@ static void install_lib_fault_handler(void) {
 }
 #endif
 
+/* ------------------------------------------------------- exit signals */
+
+/* SIGINT (Ctrl+C), SIGTERM and SIGHUP end an executable as they end a JVM:
+   the shutdown hooks run (Runtime.addShutdownHook), then the process exits
+   with 128 + the signal. They are blocked in every thread (the mask is set
+   before the program's thread starts, and threads inherit it; a child process
+   clears it before exec) and taken by one thread waiting for them. A second
+   signal while the hooks run ends the process at once. A signal the process
+   started out ignoring (nohup, a background job) stays ignored. */
+static volatile sig_atomic_t rt_started;      /* the runtime is up: hooks can run */
+static int exit_signal;
+
+static void *exit_runner(void *unused) {
+  (void)unused;
+  rt_foreign_enter(__builtin_frame_address(0));  /* a Clojure thread, to run the hooks */
+  rt_exit(128 + exit_signal);
+  return NULL;
+}
+
+static void *exit_signal_thread(void *arg) {
+  sigset_t set = *(sigset_t *)arg;
+  bool exiting = false;
+  for (;;) {
+    int sig;
+    if (sigwait(&set, &sig)) continue;
+    if (exiting) { write_err("cclj: exiting now, not waiting for the shutdown hooks\n"); _exit(128 + sig); }
+    if (!rt_started) _exit(128 + sig);
+    exiting = true;
+    exit_signal = sig;
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setstacksize(&a, 8 << 20);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_t t;
+    if (pthread_create(&t, &a, exit_runner, NULL)) _exit(128 + sig);
+  }
+  return NULL;
+}
+
+static void install_exit_signals(void) {
+  static sigset_t set;
+  static const int sigs[] = {SIGINT, SIGTERM, SIGHUP};
+  sigemptyset(&set);
+  for (int i = 0; i < 3; i++) {
+    struct sigaction old;
+    if (!sigaction(sigs[i], NULL, &old) && old.sa_handler != SIG_IGN) sigaddset(&set, sigs[i]);
+  }
+  pthread_sigmask(SIG_BLOCK, &set, NULL);
+  pthread_t t;
+  if (pthread_create(&t, NULL, exit_signal_thread, &set) == 0) pthread_detach(t);
+  else pthread_sigmask(SIG_UNBLOCK, &set, NULL);        /* no one to take them: as before */
+}
+
 static void *program_thread(void *unused) {
   (void)unused;
   rt_thread *t = rt_thread_attach(__builtin_frame_address(0));
   t->stack_size = (size_t)(start.stack_hi - start.stack_lo);
   install_fault_handler();
   rt_init(start.argc, start.argv, __builtin_frame_address(0));
+  rt_started = 1;
   start.program();
   rt_wait_for_threads();
   rt_exit(0);
@@ -258,6 +312,7 @@ int rt_main(int argc, char **argv, void (*program)(void)) {
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setstack(&attr, stack, size);
+  install_exit_signals();
   pthread_t t;
   if (pthread_create(&t, &attr, program_thread, NULL)) { perror("cclj: thread"); return 70; }
   pthread_join(t, NULL);
