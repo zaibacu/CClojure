@@ -895,7 +895,7 @@ int64_t rt_to_i64(V v) {
   }
   not_number(v);
 }
-double rt_to_double(V v) {
+double rt_to_double_slow(V v) {
   if (IS_FIX(v)) return (double)FIXVAL(v);
   switch (rt_type(v)) {
   case T_LONG: return (double)((Long *)v)->v;
@@ -939,8 +939,17 @@ static V add_sub(V a, V b, int bsign) {
   return rt_from_double(rt_to_double(a) + bsign * rt_to_double(b));
 }
 V rt_add_slow(V a, V b) { return add_sub(a, b, 1); }
+/* As the JVM's generic minus (Numbers.minus(Object, Object)): x + (- y),
+   with y negated as what it is. That is x - y but where (- y) is no
+   number of y's kind: Long/MIN_VALUE, whose negation overflows (whatever x
+   is), and a long 0, whose negation is 0, so x + 0, not x - 0, for a
+   double x (-0.0 - 0 is 0.0). Typed longs and doubles subtract (the JVM's
+   primitive minus). */
 V rt_sub_slow(V a, V b) {
-  if (ncat2(a, b) == C_DOUBLE) return rt_from_double(rt_to_double(a) - rt_to_double(b));
+  if (rt_type(b) == T_LONG && rt_to_i64(b) == INT64_MIN) rt_neg(b);       /* throws */
+  if (ncat2(a, b) == C_DOUBLE)
+    return rt_from_double(rt_type(b) == T_LONG && rt_to_i64(b) == 0 ? rt_to_double(a) + 0.0
+                                                                     : rt_to_double(a) - rt_to_double(b));
   return add_sub(a, b, -1);
 }
 V rt_neg(V a) {
@@ -952,7 +961,7 @@ V rt_neg(V a) {
   }
   return rt_from_double(-rt_to_double(a));
 }
-V rt_mul(V a, V b) {
+V rt_mul_slow(V a, V b) {
   switch (ncat2(a, b)) {
   case C_LONG: { int64_t r; CHK(__builtin_mul_overflow(rt_to_i64(a), rt_to_i64(b), &r)); return rt_from_i64(r); }
   case C_BIG: return as_int(z_mul(z_norm(a), z_norm(b)));

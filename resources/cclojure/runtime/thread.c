@@ -4,6 +4,7 @@
  *
  * Every wait happens inside a blocking region, so a thread waiting for a
  * future never holds up a collection. */
+#define RT_SELF_FRESH          /* attaches or detaches threads: rt_self read anew each time */
 #include "cclj.h"
 #include <errno.h>
 #include <pthread.h>

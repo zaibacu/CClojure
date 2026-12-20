@@ -1,4 +1,5 @@
 /* core.c - startup, exceptions, function calls, numbers, equality, hashing. */
+#define RT_SELF_FRESH          /* attaches or detaches threads: rt_self read anew each time */
 #include "cclj.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -281,7 +282,7 @@ static void *program_thread(void *unused) {
    attached until it exits; between calls it is idle. */
 static pthread_key_t foreign_key;
 static pthread_once_t foreign_once = PTHREAD_ONCE_INIT;
-static void foreign_exit(void *t) { rt_self = t; rt_thread_detach(); }
+static void foreign_exit(void *t) { rt_self_set(t); rt_thread_detach(); }
 static void foreign_key_init(void) { pthread_key_create(&foreign_key, foreign_exit); }
 
 void rt_foreign_enter(void *stack_bottom) {
@@ -978,11 +979,7 @@ V rt_from_i64(int64_t n) {
   l->v = n;
   return (V)l;
 }
-V rt_from_double(double d) {
-  Double *x = NEW_LEAF(Double, T_DOUBLE);
-  x->d = d;
-  return (V)x;
-}
+
 
 V rt_rand0(void) { return rt_from_double(erand48(rt_self->rand_state)); }
 V rt_rand1(V n) { return rt_from_double(erand48(rt_self->rand_state) * rt_to_double(n)); }

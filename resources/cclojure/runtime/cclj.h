@@ -299,8 +299,10 @@ void  rt_gc_init(void *stack_bottom);
 void *rt_gc_set_stack_bottom(void *stack_bottom);   /* returns the previous one */
 void  rt_gc_collect(void);
 size_t rt_gc_heap_bytes(void);
-#define NEW(T, tagv) ({ T *_o = (T *)rt_alloc(sizeof(T)); _o->h.tag = (tagv); _o; })
-#define NEW_LEAF(T, tagv) ({ T *_o = (T *)rt_alloc_leaf(sizeof(T)); _o->h.tag = (tagv); _o; })
+/* An object of a size known when compiling: from the thread's run of free
+   slots of its size class (rt_alloc_small, below), zeroed */
+#define NEW(T, tagv) ({ T *_o = (T *)RT_ALLOC_FIXED(sizeof(T), 0); _o->h.tag = (tagv); _o; })
+#define NEW_LEAF(T, tagv) ({ T *_o = (T *)RT_ALLOC_FIXED(sizeof(T), 1); _o->h.tag = (tagv); _o; })
 
 /* ------------------------------------------------------------------ */
 /* Startup / exceptions                                                */
@@ -403,8 +405,11 @@ typedef struct rt_thread {
   int nrealizing, realizing_cap;
   unsigned short rand_state[3];
   /* collector */
-  void *cur_page[RT_NCLASSES];
-  uint32_t cur_idx[RT_NCLASSES];
+  /* by [leaf][size class]: the page allocated from and the slot after the
+     last run, and the run's free slots, from bump to bump_end (rt_alloc_small) */
+  void *cur_page[2][RT_NCLASSES];
+  uint32_t cur_idx[2][RT_NCLASSES];
+  char *bump[2][RT_NCLASSES], *bump_end[2][RT_NCLASSES];
   long allocs_until_gc;
   char *stack_bottom, *stack_top;
   size_t stack_size;      /* if known: for reporting stack overflows */
@@ -423,7 +428,64 @@ typedef struct rt_thread {
    collection runs */
 enum { RT_RUNNING, RT_BLOCKED, RT_IDLE, RT_PARKED, RT_BLOCKED_GC, RT_IDLE_GC };
 
+/* rt_self: the calling thread's rt_thread, NULL if it is not attached.
+   On Apple arm64 a __thread variable is read by a call (_tlv_get_addr);
+   there it is the thread's slot of a pthread key instead, read inline as
+   pthread_getspecific does (from the thread-specific data that
+   tpidrro_el0 points to; checked at startup, see gc.c), by one asm with no
+   inputs: so C reads it once in a function, as a constant. That holds
+   while the thread runs: only attaching and detaching change it, and the
+   files that do (gc.c, core.c, thread.c) define RT_SELF_FRESH, to read it
+   anew each time. CCLJ_NO_TSD: a __thread variable instead. */
+#if defined(__APPLE__) && defined(__aarch64__) && !defined(CCLJ_NO_TSD)
+extern unsigned long rt_self_key __attribute__((visibility("hidden")));
+#define RT_SELF_ASM \
+  "adrp %0, _rt_self_key@PAGE\n\tldr %0, [%0, _rt_self_key@PAGEOFF]\n\t" \
+  "mrs %1, tpidrro_el0\n\tand %1, %1, #0xfffffffffffffff8\n\tldr %0, [%1, %0, lsl #3]"
+static inline rt_thread *rt_self_get(void) {
+  uintptr_t r, t;
+#ifdef RT_SELF_FRESH
+  __asm__ volatile(RT_SELF_ASM : "=&r"(r), "=&r"(t) :: "memory");
+#else
+  __asm__(RT_SELF_ASM : "=&r"(r), "=&r"(t));
+#endif
+  return (rt_thread *)r;
+}
+#define rt_self (rt_self_get())
+void rt_self_set(rt_thread *t);
+#else
 extern __thread rt_thread *rt_self;
+#define rt_self_set(t) ((void)(rt_self = (t)))
+#endif
+
+/* Small objects. The size classes (gc.c); objects of up to RT_MAX_SMALL
+   bytes are in 64 KiB pages of one class. */
+static const uint32_t rt_class_sizes[] = {
+  16, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512,
+  640, 768, 1024, 1280, 1536, 2048, 2560, 3072, 4096, 5120, 6144, 8192
+};
+#define RT_MAX_SMALL 8192
+static inline __attribute__((always_inline)) int rt_size_class(size_t n) {
+  int c = 0;
+  while (rt_class_sizes[c] < n) c++;
+  return c;
+}
+/* the thread's next slot of class cls, zeroed: a bump through its run of
+   free slots (leaf: for objects holding no pointers), else rt_alloc_run
+   claims another run */
+void *rt_alloc_run(int cls, int leaf);
+static inline __attribute__((always_inline)) void *rt_alloc_small(int cls, int leaf) {
+  rt_thread *t = rt_self;
+  char *p = t->bump[leaf][cls];
+  if (__builtin_expect(p != t->bump_end[leaf][cls], 1)) {
+    t->bump[leaf][cls] = p + rt_class_sizes[cls];
+    return p;
+  }
+  return rt_alloc_run(cls, leaf);
+}
+#define RT_ALLOC_FIXED(n, leaf) \
+  ((n) <= RT_MAX_SMALL ? rt_alloc_small(rt_size_class(n), (leaf)) : (leaf) ? rt_alloc_leaf(n) : rt_alloc(n))
+
 #define rt_argbuf (rt_self->argbuf)
 #define rt_handlers (rt_self->handlers)
 #define rt_exc (rt_self->exc)
@@ -522,7 +584,8 @@ V rt_make_fn(FnCode code, const char *name, int nfree);
 #define RT_AMAP_AT_SIZE(n) (sizeof(AMap) + sizeof(V) * (size_t)(n))
 V rt_make_fn_at(void *mem, FnCode code, const char *name, int nfree);
 V rt_vector_at(void *mem, int n, V *a);
-V rt_amap_at(void *mem, int n, V *a);      /* n/2 entries, keys distinct constants */
+V rt_amap_at(void *mem, int n, V *a);
+V rt_amap_distinct(int n, V *kvs);         /* n entries, keys distinct, n <= 8 */      /* n/2 entries, keys distinct constants */
 V rt_call_other(V f, int argc, V *argv);
 static inline V rt_call(V f, int argc, V *argv) {
   if (IS_OBJ(f) && f->tag == T_FN) return ((Fn *)f)->code(f, argc, argv);
@@ -556,24 +619,56 @@ V rt_apply_tail(V f, int argc, V *argv);
 /* Numbers                                                             */
 /* ------------------------------------------------------------------ */
 V rt_from_i64(int64_t n);
-V rt_from_double(double d);
+static inline V rt_from_double(double d) {
+  Double *x = NEW_LEAF(Double, T_DOUBLE);
+  x->d = d;
+  return (V)x;
+}
 int64_t rt_to_i64(V v);
-double rt_to_double(V v);
+double rt_to_double_slow(V v);
+static inline double rt_to_double(V v) {
+  if (IS_FIX(v)) return (double)FIXVAL(v);
+  if (IS_OBJ(v) && v->tag == T_DOUBLE) return ((Double *)v)->d;
+  return rt_to_double_slow(v);
+}
+/* a and b as doubles, if one is a double and the other a double or a
+   fixnum: then the operation is on doubles, as the generic one does */
+static inline bool rt_dbl_pair(V a, V b, double *x, double *y) {
+  bool da = IS_OBJ(a) && a->tag == T_DOUBLE, db = IS_OBJ(b) && b->tag == T_DOUBLE;
+  if (!(da || db)) return false;
+  if (da) *x = ((Double *)a)->d; else if (IS_FIX(a)) *x = (double)FIXVAL(a); else return false;
+  if (db) *y = ((Double *)b)->d; else if (IS_FIX(b)) *y = (double)FIXVAL(b); else return false;
+  return true;
+}
 V rt_add_slow(V a, V b);
 V rt_sub_slow(V a, V b);
-V rt_mul(V a, V b);
+V rt_mul_slow(V a, V b);
 V rt_div(V a, V b);
 int rt_numcmp_slow(V a, V b);
 
 static inline V rt_add(V a, V b) {
   intptr_t r;
+  double x, y;
   if (IS_FIX(a) && IS_FIX(b) && !__builtin_add_overflow((intptr_t)a, (intptr_t)b - 1, &r)) return (V)r;
+  if (rt_dbl_pair(a, b, &x, &y)) return rt_from_double(x + y);
   return rt_add_slow(a, b);
 }
 static inline V rt_sub(V a, V b) {
   intptr_t r;
+  double x, y;
   if (IS_FIX(a) && IS_FIX(b) && !__builtin_sub_overflow((intptr_t)a, (intptr_t)b - 1, &r)) return (V)r;
+  /* as the JVM's generic minus, x + (- y): the same as x - y, but for a
+     long 0, whose negation is 0, not -0.0 (rt_sub_slow) */
+  if (rt_dbl_pair(a, b, &x, &y)) return rt_from_double(b == FIX(0) ? x + 0.0 : x - y);
   return rt_sub_slow(a, b);
+}
+static inline V rt_mul(V a, V b) {
+  intptr_t r;
+  double x, y;
+  if (IS_FIX(a) && IS_FIX(b) && !__builtin_mul_overflow(FIXVAL(a), FIXVAL(b), &r) && r >= FIX_MIN && r <= FIX_MAX)
+    return FIX(r);
+  if (rt_dbl_pair(a, b, &x, &y)) return rt_from_double(x * y);
+  return rt_mul_slow(a, b);
 }
 static inline V rt_inc(V a) { return rt_add(a, FIX(1)); }
 static inline V rt_dec(V a) { return rt_sub(a, FIX(1)); }

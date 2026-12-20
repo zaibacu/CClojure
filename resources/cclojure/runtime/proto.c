@@ -309,6 +309,11 @@ V rt_new_n(int n, V *a) {
   if (n - 1 != nf)
     rt_error("java.lang.IllegalArgumentException", "No matching ctor found for class %s (%d args, wants %lld)",
              t->cname, n - 1, (long long)nf);
+  if (t->kind == TYPE_RECORD && nf <= 8) {      /* the fields' keys are distinct: one array map */
+    V kvs[16];
+    for (int i = 0; i < nf; i++) { kvs[2 * i] = rt_vec_nth(t->basis, i); kvs[2 * i + 1] = a[i + 1]; }
+    return make_instance(a[0], rt_amap_distinct((int)nf, kvs), NIL);
+  }
   if (t->kind == TYPE_RECORD) {
     V m = rt_hash_map_n(0, NULL);
     for (int i = 0; i < nf; i++) m = rt_assoc(m, rt_nth2(t->basis, FIX(i)), a[i + 1]);

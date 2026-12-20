@@ -14,6 +14,7 @@
  * the generated program, runtime statics). Every word of a reachable object
  * is treated as a potential pointer, and interior pointers keep an object
  * alive. */
+#define RT_SELF_FRESH          /* attaches or detaches threads: rt_self read anew each time */
 #include "cclj.h"
 #include <pthread.h>
 #include <sched.h>
@@ -31,12 +32,11 @@
 #define MAX_OBJS 4096
 #define BITWORDS (MAX_OBJS / 64)
 
-static const uint32_t size_classes[] = {
-  16, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512,
-  640, 768, 1024, 1280, 1536, 2048, 2560, 3072, 4096, 5120, 6144, 8192
-};
+#define size_classes rt_class_sizes          /* cclj.h */
 #define NCLASSES ((int)(sizeof(size_classes) / sizeof(size_classes[0])))
-#define MAX_SMALL 8192
+#define MAX_SMALL RT_MAX_SMALL
+/* a run: up to this many bytes of free slots, zeroed when claimed */
+#define RUN_BYTES 2048
 
 typedef struct Page {
   char *objs;            /* first object */
@@ -77,7 +77,28 @@ static size_t total_heap;
 static int gc_disabled = 1;
 
 /* threads */
+#if defined(__APPLE__) && defined(__aarch64__) && !defined(CCLJ_NO_TSD)
+unsigned long rt_self_key;
+void rt_self_set(rt_thread *t) { pthread_setspecific((pthread_key_t)rt_self_key, t); }
+/* made before anything runs: no thread is attached until it is set. The
+   inline read must see what pthread_setspecific stores. */
+__attribute__((constructor)) static void rt_self_init(void) {
+  pthread_key_t k;
+  if (pthread_key_create(&k, NULL)) { fprintf(stderr, "cclojure: no pthread key\n"); abort(); }
+  rt_self_key = (unsigned long)k;
+  static char probe;
+  pthread_setspecific(k, &probe);
+  bool same = (void *)rt_self_get() == (void *)&probe;
+  pthread_setspecific(k, NULL);
+  if (!same || rt_self_get() != NULL) {
+    fprintf(stderr, "cclojure: this system's thread-specific data is not as expected; "
+                    "build with -DCCLJ_NO_TSD\n");
+    abort();
+  }
+}
+#else
 __thread rt_thread *rt_self;
+#endif
 volatile int rt_gc_requested;
 static pthread_mutex_t world = PTHREAD_MUTEX_INITIALIZER;     /* thread list, collections */
 static pthread_cond_t world_cv = PTHREAD_COND_INITIALIZER;
@@ -202,7 +223,7 @@ rt_thread *rt_thread_attach(void *stack_bottom) {
   while (rt_gc_requested) pthread_cond_wait(&world_cv, &world);   /* not mid-collection */
   link_thread(t);
   pthread_mutex_unlock(&world);
-  rt_self = t;
+  rt_self_set(t);
   return t;
 }
 
@@ -240,7 +261,7 @@ void rt_thread_resume(void *stack_bottom) {
 }
 
 void rt_thread_begin(rt_thread *t, void *stack_bottom) {
-  rt_self = t;
+  rt_self_set(t);
   rt_thread_resume(stack_bottom);
 }
 
@@ -271,7 +292,7 @@ void rt_thread_detach(void) {
   free(t->realizing);
   free(t->altstack);
   free(t);
-  rt_self = NULL;
+  rt_self_set(NULL);
 }
 
 void __attribute__((noinline)) rt_blocking_enter(void) {
@@ -365,31 +386,53 @@ static void *alloc_obj(size_t n, bool leaf);
 void *rt_alloc(size_t n) { return alloc_obj(n, false); }
 void *rt_alloc_leaf(size_t n) { return alloc_obj(n, true); }
 
-static void *alloc_obj(size_t n, bool leaf) {
+/* The slow path of rt_alloc_small: a collection if one is due, then the
+   thread's next run of free slots of class cls: those from the next free
+   one on to the next allocated one, within one bitmap word and RUN_BYTES.
+   They are marked allocated (and leaf or not) and zeroed now; the ones not
+   used by the next collection are free again (unmarked). The first is
+   returned. A thread polls for collections here, at least every RUN_BYTES
+   it allocates. With CCLJ_GC_STRESS, runs are of one slot, so every
+   allocation comes here. */
+void *rt_alloc_run(int cls, int leaf) {
   rt_thread *t = rt_self;
-  if (n == 0) n = 16;
   RT_POLL();
   if (gc_stress && --t->allocs_until_gc <= 0 && !gc_disabled) { t->allocs_until_gc = gc_stress; rt_gc_collect(); }
   else if (bytes_since_gc > gc_threshold && !gc_disabled) rt_gc_collect();
-  if (n <= MAX_SMALL) {
-    int cls = class_of_16[(n + 15) >> 4];
-    Page *p = t->cur_page[cls];
-    uint32_t i = t->cur_idx[cls];
-    for (;;) {
-      if (!p) { p = claim_page(cls); i = 0; }
-      i = find_free(p, i);
-      if (i < p->nobjs) break;
-      p = NULL;                                 /* full: stays owned until the next collection */
-    }
-    uint64_t bit = (uint64_t)1 << (i & 63);
-    p->bits[i >> 6].alloc |= bit;
-    if (leaf) p->bits[i >> 6].leaf |= bit; else p->bits[i >> 6].leaf &= ~bit;
-    t->cur_page[cls] = p;
-    t->cur_idx[cls] = i + 1;
-    void *o = p->objs + (size_t)i * p->objsize;
-    memset(o, 0, p->objsize);
-    return o;
+  Page *p = t->cur_page[leaf][cls];
+  uint32_t i = t->cur_idx[leaf][cls];
+  for (;;) {
+    if (!p) { p = claim_page(cls); i = 0; }
+    i = find_free(p, i);
+    if (i < p->nobjs) break;
+    p = NULL;                                   /* full: stays owned until the next collection */
   }
+  uint32_t b = i & 63;
+  uint64_t after = p->bits[i >> 6].alloc >> b;  /* bit 0: slot i, free */
+  uint32_t len = after ? (uint32_t)__builtin_ctzll(after) : 64 - b;
+  if (len > p->nobjs - i) len = p->nobjs - i;
+  uint32_t cap = gc_stress ? 1 : RUN_BYTES / p->objsize;
+  if (cap < 1) cap = 1;
+  if (len > cap) len = cap;
+  uint64_t mask = (len == 64 ? ~(uint64_t)0 : (((uint64_t)1 << len) - 1)) << b;
+  p->bits[i >> 6].alloc |= mask;
+  if (leaf) p->bits[i >> 6].leaf |= mask; else p->bits[i >> 6].leaf &= ~mask;
+  char *o = p->objs + (size_t)i * p->objsize;
+  memset(o, 0, (size_t)len * p->objsize);
+  t->cur_page[leaf][cls] = p;
+  t->cur_idx[leaf][cls] = i + len;
+  t->bump[leaf][cls] = o + p->objsize;
+  t->bump_end[leaf][cls] = o + (size_t)len * p->objsize;
+  return o;
+}
+
+static void *alloc_obj(size_t n, bool leaf) {
+  if (n == 0) n = 16;
+  if (n <= MAX_SMALL) return rt_alloc_small(class_of_16[(n + 15) >> 4], leaf);
+  rt_thread *t = rt_self;
+  RT_POLL();
+  if (gc_stress && --t->allocs_until_gc <= 0 && !gc_disabled) { t->allocs_until_gc = gc_stress; rt_gc_collect(); }
+  else if (bytes_since_gc > gc_threshold && !gc_disabled) rt_gc_collect();
   pthread_mutex_lock(&heap_lock);
   size_t total = HDR_SIZE + ((n + 15) & ~(size_t)15);
   char *base;
@@ -654,8 +697,12 @@ static void sweep(void) {
     scan_cur[c] = small_pages[c];
     for (Page *p = small_pages[c]; p; p = p->next) p->owner = NULL;
   }
-  for (rt_thread *t = threads; t; t = t->next)
-    for (int c = 0; c < NCLASSES; c++) { t->cur_page[c] = NULL; t->cur_idx[c] = 0; }
+  for (rt_thread *t = threads; t; t = t->next)       /* their runs' unused slots are free now */
+    for (int l = 0; l < 2; l++)
+      for (int c = 0; c < NCLASSES; c++) {
+        t->cur_page[l][c] = NULL; t->cur_idx[l][c] = 0;
+        t->bump[l][c] = t->bump_end[l][c] = NULL;
+      }
   Page **pp = &large_list;
   while (*pp) {
     Page *p = *pp;

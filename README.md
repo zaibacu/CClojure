@@ -953,7 +953,11 @@ Key design points:
   (`core.c`).
 - **Garbage collection** is mark & sweep, conservative and non-moving. Small
   objects live in size-classed 64 KiB pages with mark and allocation bitmaps,
-  so a sweep just copies bitmaps. Marking runs on several threads (by
+  so a sweep just copies bitmaps. A thread claims a run of free slots (up to
+  2 KiB, marked allocated and zeroed at once), and an allocation of a size
+  known when compiling is an inline pointer bump through it; the runtime's
+  thread pointer is read inline too (on Apple arm64 from the thread's
+  pthread data, once per function). Marking runs on several threads (by
   default one per core, up to 8; on macOS the performance cores), which
   share work through a pool, and it prefetches each object before scanning
   it. Objects that hold no pointers (strings, primitive arrays, boxed
@@ -965,6 +969,12 @@ Key design points:
   (a form of locals clearing), and tail calls drop the caller's frame. A
   pipeline like `(reduce + (map f (filter p (range N))))` runs in constant
   memory.
+- **Generic arithmetic** (`+`, `-`, `*` on values of unknown type) has
+  inline paths for two fixnums and for doubles mixed with fixnums, and
+  boxing a double is an inline allocation. Generic `-` is the JVM's generic
+  minus, `x + (- y)`: `(- x Long/MIN_VALUE)` overflows and `(- -0.0 0)` is
+  `0.0`, while typed longs and doubles subtract, as the JVM's primitive
+  minus does.
 - **Numbers and booleans in C types.** A type inference
   (`src/cclojure/types.clj`) finds the values of a function known to be
   longs, doubles or booleans: literals, `^long` / `^double` parameters,

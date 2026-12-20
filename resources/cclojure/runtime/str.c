@@ -467,13 +467,23 @@ V rt_print_method(V x, V w) {
   return NIL;
 }
 
+/* v in decimal, ending at end (with room for 20 characters before it):
+   its first character */
+static char *long_digits(char *end, int64_t v) {
+  uint64_t u = v < 0 ? -(uint64_t)v : (uint64_t)v;
+  char *p = end;
+  do { *--p = (char)('0' + u % 10); u /= 10; } while (u);
+  if (v < 0) *--p = '-';
+  return p;
+}
+
 void rt_print_plain(Buf *b, V v, bool r) {
   char tmp[64];
   switch (rt_type(v)) {
   case T_NIL: buf_puts(b, "nil"); return;
   case T_TRUE: buf_puts(b, "true"); return;
   case T_FALSE: buf_puts(b, "false"); return;
-  case T_LONG: snprintf(tmp, sizeof tmp, "%lld", (long long)rt_to_i64(v)); buf_puts(b, tmp); return;
+  case T_LONG: { char *p = long_digits(tmp + sizeof tmp, rt_to_i64(v)); buf_put(b, p, (size_t)(tmp + sizeof tmp - p)); return; }
   case T_DOUBLE: print_double(b, ((Double *)v)->d); return;
   case T_RATIO:
     rt_big_text(b, ((Ratio *)v)->num);
@@ -1076,6 +1086,18 @@ V rt_sb_append(V v, V x) {
   switch (rt_type(x)) {
   case T_NIL: sb_put(sb, "null", 4); break;
   case T_STRING: sb_put(sb, ((Str *)x)->data, ((Str *)x)->len); break;
+  case T_LONG: {                                /* no buffer to make */
+    char t[24], *p = long_digits(t + sizeof t, rt_to_i64(x));
+    sb_put(sb, p, t + sizeof t - p);
+    break;
+  }
+  case T_CHAR: {
+    char t[8];
+    Buf cb = {t, 0, sizeof t};                  /* fits: put_utf8 writes at most 4 */
+    put_utf8(&cb, ((Char *)x)->cp);
+    sb_put(sb, t, (int64_t)cb.len);
+    break;
+  }
   default: {
     Buf b = {0};
     to_string(&b, x);

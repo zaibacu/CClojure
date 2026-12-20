@@ -804,6 +804,12 @@ static V set_conj(V s, V x) {
   return set_make(map_assoc(m, x, x));
 }
 
+/* an array map of n entries from kvs, keys known to be distinct, n <= 8 */
+V rt_amap_distinct(int n, V *kvs) {
+  AMap *m = amap_new(n);
+  memcpy(m->kvs, kvs, sizeof(V) * 2 * (size_t)n);
+  return (V)m;
+}
 V rt_amap_at(void *mem, int n, V *a) {
   memset(mem, 0, RT_AMAP_AT_SIZE(n));
   AMap *m = mem;
