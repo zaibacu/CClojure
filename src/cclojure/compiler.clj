@@ -582,7 +582,8 @@
       (let [[analyzed units] (with-reflect (analyze-units units) units)
             exports (:exports @a/*state*)
             sigs (mapv #(e/export-signature prefix (assoc % :file (file-of (:ns %)))) exports)
-            reserved (set (map #(str prefix %) ["_init" "_last_error" "_free"]))]
+            reserved (set (map #(str prefix %) (cond-> ["_init" "_last_error" "_free"]
+                                                  (e/uses-handles? sigs) (conj "_release_handle"))))]
         (share-late-refs!)
         (doseq [s sigs]
           (when (:private s)

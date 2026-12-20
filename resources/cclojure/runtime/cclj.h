@@ -344,6 +344,16 @@ typedef struct CallbackTable {
 V rt_c_callback(CallbackTable *t, V f);
 V rt_c_release(V p);
 void rt_c_invoke(CallbackTable *t, int slot, void (*call)(V f, void *frame), void *frame);
+/* Handles: a Clojure value given to C as an opaque, never NULL pointer
+   (nil is NULL). The value stays alive until the handle is released, so C
+   may keep it; rt_handle_get throws on a released handle. rt_handle_release
+   returns false if h is not live, and may be called from any thread. */
+void *rt_handle_new(V v);
+V rt_handle_get(void *h);
+bool rt_handle_release(void *h);
+V rt_c_handle(V v);
+V rt_c_handle_value(V p);
+V rt_c_handle_p(V p);
 /* An exception thrown by a callback is kept in rt_c_pending until the C
    function that called back returns to Clojure code, which rethrows it. */
 void rt_c_rethrow(void) __attribute__((noreturn));

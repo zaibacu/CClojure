@@ -318,6 +318,8 @@ includes C headers, declares C functions and calls them:
     `#object[cclojure.c.Pointer 0x...]`. `NULL` is nil.
   - `value`: a raw runtime value, for C code written against `cclj.h`, which
     is on the include path. Such code must not keep values after the call.
+  - `handle`: any Clojure value as an opaque `void *`, which C may keep (see
+    [Handles](#handles)).
   - `void`: no result, returns nil.
 - **Memory**: `(c/malloc n)` gives zeroed C memory, released with
   `(c/free p)`. It is not garbage collected. `(c/peek :double p offset)` and
@@ -406,6 +408,39 @@ calls a C function pointer of that type:
   library can hand Clojure functions to its host as plain C function
   pointers and call the host's own (`test/libs/events`).
 
+### Handles
+
+A handle gives C a Clojure value as an opaque pointer that C may keep, as C
+libraries keep user data: the value stays alive until the handle is
+released.
+
+```clojure
+(c/defcallback ^void listener [^handle state ^long event])
+(c/defn ^void add-listener "add_listener" [^pointer f ^pointer data])
+
+(def on-event (c/callback listener (fn [state event] (swap! state conj event))))
+(def h (c/handle (atom [])))       ; a cclojure.c.Pointer
+(add-listener on-event h)          ; C calls back with the handle: state is the atom
+(c/handle-value h)                 ; the atom
+(c/release h)                      ; C must no longer use it
+```
+
+- **Functions**: `(c/handle x)` makes a new handle of x each time (x is not
+  nil), `(c/handle-value h)` is its value, `(c/handle? h)` says whether h is
+  a live handle, and `(c/release h)` releases it, as it does a callback.
+  Using a released handle throws, and so does releasing it twice: a handle
+  is never NULL or an aligned address, and a released one is told from the
+  handles made later.
+- **The `^handle` type** converts by itself, in `c/defn`, `c/defcallback`
+  and library exports. A handle C receives (a `c/defn` argument, a
+  callback's or an export's result) is new, and C owns it. A handle C
+  passes in (a `c/defn` result, a callback's or an export's argument)
+  stands for its value, and stays C's. nil is `NULL` both ways. C code
+  written against `cclj.h` has `rt_handle_new`, `rt_handle_get` and
+  `rt_handle_release`; the last needs no Clojure thread.
+- **Cost**: a handle is a slot of a table the collector scans, taken and
+  read under a lock. Handles nobody releases keep their values forever.
+
 ### C libraries
 
 `cclj lib` builds a static (`.a`) or shared (`.so`, `.dylib`) library that C
@@ -446,12 +481,19 @@ char *mathlib_version(void);
   `mathlib`), or from `--prefix`. `^{:export "c_name"}` sets the C name
   directly.
 - **Types**: `long` (`int64_t`), `int` (`int32_t`, range checked), `double`,
-  `boolean` (`bool`), `pointer` (`void *`, e.g. a callback) and `String`. A `String` argument is a `const char *`
+  `boolean` (`bool`), `pointer` (`void *`, e.g. a callback), `handle` and `String`. A `String` argument is a `const char *`
   that is copied, with `NULL` meaning nil. A `String` result is a malloc'd
   `char *` (any other value is converted with `str`) that the caller frees
   with `<prefix>_free`. `void` is allowed as a result. Exported functions
   must have one arity, no `&` rest arguments and no destructuring, and every
   parameter and the result need a hint. Anything else is a compile error.
+- **Handles**: a `^handle` result gives the host any Clojure value as an
+  opaque `<prefix>_handle`, which keeps it alive until the host calls
+  `<prefix>_release_handle` (from any thread; releasing a released handle
+  or `NULL` does nothing). The host passes it back as a `^handle`
+  argument, which the function gets as the value; a released one makes the
+  call fail. `NULL` is nil. The header declares both only if an export uses
+  handles (`test/libs/handles`).
 - **Initialization**: the first call runs the top-level forms of the
   library's namespaces, dependencies first. `<prefix>_init()` does it
   explicitly and returns -1 if they throw.
@@ -462,8 +504,8 @@ char *mathlib_version(void);
   thread.
 - **Threads**: any thread may call the library, and calls run in parallel.
   A host thread joins the runtime on its first call and leaves when it
-  exits. Clojure values never leave the library, so the host holds no
-  references the garbage collector would need to know about. The first call
+  exits. Clojure values leave the library only as handles, which the
+  collector knows about. The first call
   initializes the library; calls made meanwhile from other threads wait
   for it.
 - **Stack**: calls run on the calling thread's stack. A program gets a 512 MB

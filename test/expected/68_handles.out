@@ -1,0 +1,14 @@
+listener 0: [:a 1 2]
+listener 1: [:b 1 2]
+same value: true
+handle? true false false
+pointer? true null? false
+value: [1 2 3] true
+after release, handle? false
+IllegalStateException: Not a live handle (released, or not made by cclojure.c/handle)
+IllegalStateException: Handle released twice (or not made by cclojure.c/handle)
+NullPointerException: Cannot make a handle of nil
+1000 handles reused: true
+kept: {:name kept, :xs [0 1 2 3 4]}
+dropped: 1 then: nil
+nil passes as NULL: nil 1

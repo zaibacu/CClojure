@@ -1,0 +1,12 @@
+a = 10, z = -1
+{"a" 10, "b" 2}
+{"a" 1, "b" 2}
+thread 0: 100890000
+thread 1: 100890000
+thread 2: 100890000
+thread 3: 100890000
+total = 499500
+nil is NULL: 1, nil-handle?: 1
+:something
+after release: 0, error: java.lang.IllegalStateException: Not a live handle (released, or not made by cclojure.c/handle)
+a = 10, error: (none)

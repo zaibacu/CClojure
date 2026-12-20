@@ -1159,6 +1159,9 @@
      'boolean bool 'Boolean bool 'java.lang.Boolean bool
      'String string 'java.lang.String string
      'pointer {:c "void *" :in #(str "rt_c_from_pointer(" % ")") :out #(str "rt_c_pointer(" % ")") :fail "NULL"}
+     ;; :c is <prefix>_handle (see export-signature); a result is a new handle
+     ;; the host owns, an argument a live handle the host lends
+     'handle {:handle true :in #(str "rt_handle_get(" % ")") :fail "NULL"}
      'void {:ret "void" :out #(str "(void)" %)}}))
 
 (def ^:private c-keywords
@@ -1186,13 +1189,22 @@
   (or (get c-types tag)
       (export-error ex (if tag
                          (str "unsupported type hint ^" tag " on " what
-                              " (use long, int, double, boolean, String or pointer" (when (= what "the result") ", or void") ")")
+                              " (use long, int, double, boolean, String, pointer or handle" (when (= what "the result") ", or void") ")")
                          (str "the type of " what " needs a hint such as ^long, ^double, ^boolean or ^String")))))
+
+(defn- prefixed-type
+  "A type of the library with this prefix: handle's C type is <prefix>_handle."
+  [prefix t]
+  (if (:handle t)
+    (let [c (str prefix "_handle")]
+      (assoc t :c c :out #(str "(" c ")rt_handle_new(" % ")")))
+    t))
 
 (defn export-signature
   "C signature of an ^:export def: {:name :ret :params [{:name :type}] ...}."
   [prefix ex]
-  (let [arglists (let [a (:arglists ex)] (if (and (seq? a) (= 'quote (first a))) (second a) a))
+  (let [c-type (fn [ex tag what] (prefixed-type prefix (c-type ex tag what)))
+        arglists (let [a (:arglists ex)] (if (and (seq? a) (= 'quote (first a))) (second a) a))
         _ (when-not (= 1 (count arglists))
             (export-error ex (if (seq arglists)
                                "only functions with a single arity can be exported"
@@ -1232,6 +1244,11 @@
     (str/join ", " (for [{:keys [name type]} params]
                      (let [t (:c type)] (str t (if (str/ends-with? t "*") "" " ") name))))))
 
+(defn uses-handles?
+  "Whether the signatures of a library's exports take or return handles."
+  [sigs]
+  (boolean (some :handle (mapcat #(cons (:ret %) (map :type (:params %))) sigs))))
+
 (defn emit-lib-api
   "The C API of a library: {:h public header, :c wrappers}.
   sigs: export-signature results; init-nss: namespaces to initialize, in order."
@@ -1265,6 +1282,13 @@
       (line "int " prefix "_init(void);")
       (line "const char *" prefix "_last_error(void);")
       (line "void " prefix "_free(void *p);")
+      (when (uses-handles? sigs)
+        (line "")
+        (line "/* A Clojure value, which stays alive until the handle is released.")
+        (line "   Every handle a function returns is the caller's: release it once with")
+        (line "   " prefix "_release_handle (any thread may). NULL stands for nil. */")
+        (line "typedef struct " prefix "_handle_s *" prefix "_handle;")
+        (line "void " prefix "_release_handle(" prefix "_handle h);"))
       (doseq [s sigs]
         (line "")
         (line "/* " (:ns s) "/" (:sym s)
@@ -1292,6 +1316,8 @@
       (line "int " prefix "_init(void) { return rt_lib_call(NULL, NULL, lib_init) ? 0 : -1; }")
       (line "const char *" prefix "_last_error(void) { return rt_lib_error(); }")
       (line "void " prefix "_free(void *p) { free(p); }")
+      (when (uses-handles? sigs)
+        (line "void " prefix "_release_handle(" prefix "_handle h) { rt_handle_release(h); }"))
       (doseq [{:keys [c-name ret params cname] :as s} sigs]
         (let [frame (str c-name "__frame")
               void? (= "void" (:ret ret))

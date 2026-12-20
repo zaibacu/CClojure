@@ -612,6 +612,9 @@
    'cclojure.c/poke! {:arities {3 "rt_c_poke(%1, %2, FIX(0), %3)" 4 "rt_c_poke"}}
    'cclojure.c/errno {:arities {0 "rt_c_errno()"}}
    'cclojure.c/release {:arities {1 "rt_c_release"}}
+   'cclojure.c/handle {:arities {1 "rt_c_handle"}}
+   'cclojure.c/handle-value {:arities {1 "rt_c_handle_value"}}
+   'cclojure.c/handle? {:arities {1 "rt_c_handle_p"}}
    'clojure.string/lower-case {:arities {1 "rt_str_lower"}}
    'clojure.string/capitalize {:arities {1 "rt_str_capitalize"}}
    'clojure.string/trim {:arities {1 "rt_str_trim"}}

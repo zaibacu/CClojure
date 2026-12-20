@@ -750,6 +750,8 @@
      'String string 'cstring string
      'pointer {:c "void *" :to "rt_c_pointer(%)" :from "rt_c_from_pointer((void *)(%))"}
      'value {:c "V" :to "%" :from "%"}
+     ;; to C: a new handle, which C owns; from C: the value of a live handle
+     'handle {:c "void *" :to "rt_handle_new(%)" :from "rt_handle_get(%)"}
      'void {:c "void" :from nil}}))
 
 (def ^:private c-form-names

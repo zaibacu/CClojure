@@ -172,8 +172,12 @@ V rt_c_callback(CallbackTable *t, V f) {
            "or declare the type with ^{:slots n}", t->nslots, t->name);
 }
 
+bool rt_handle_release(void *h);
+
+/* Releases a callback, or a handle (cclojure.c/handle). */
 V rt_c_release(V p) {
   void *q = rt_c_pointer(p);
+  if (((uintptr_t)q & 7) == 4 && rt_handle_release(q)) return NIL;
   pthread_mutex_lock(&cb_lock);
   for (CallbackTable *t = tables; t; t = t->next)
     for (int i = 0; i < t->nslots; i++)
@@ -185,7 +189,10 @@ V rt_c_release(V p) {
         return NIL;
       }
   pthread_mutex_unlock(&cb_lock);
-  rt_error("java.lang.IllegalArgumentException", "Not a callback (cclojure.c/callback did not make it)");
+  if (((uintptr_t)q & 7) == 4)
+    rt_error("java.lang.IllegalStateException", "Handle released twice (or not made by cclojure.c/handle)");
+  rt_error("java.lang.IllegalArgumentException",
+           "Not a callback or a handle (cclojure.c/callback or cclojure.c/handle did not make it)");
 }
 
 void rt_c_rethrow(void) {
@@ -236,4 +243,102 @@ void rt_c_invoke(CallbackTable *t, int slot, void (*call)(V f, void *frame), voi
     fprintf(stderr, "Exception in %s callback: %s\n", t->name, rt_lib_error());
     fflush(stderr);
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* Handles: Clojure values given to C as opaque pointers               */
+/* ------------------------------------------------------------------ */
+/* A handle is a slot of a table that the collector scans, so the value
+   stays alive until the handle is released, wherever C keeps it. The table
+   grows by chunks that never move or go away; a slot's generation changes
+   when it is released, so a stale handle is detected and not taken for the
+   value that reuses the slot. A handle is (generation << 32) | (slot << 3)
+   | 4: never NULL, nor an aligned address. */
+#define HCHUNK 256
+#define HMAX_CHUNKS 65536
+typedef struct {
+  V vals[HCHUNK];              /* the collector's root; NIL when free */
+  uint32_t gen[HCHUNK];
+  uint32_t next[HCHUNK];       /* free list */
+} HandleChunk;
+static HandleChunk *hchunks[HMAX_CHUNKS];
+static uint32_t hslots, hfree = UINT32_MAX;
+static pthread_mutex_t hlock = PTHREAD_MUTEX_INITIALIZER;
+
+void *rt_handle_new(V v) {
+  if (v == NIL) return NULL;
+  pthread_mutex_lock(&hlock);
+  uint32_t i = hfree;
+  if (i != UINT32_MAX) {
+    hfree = hchunks[i / HCHUNK]->next[i % HCHUNK];
+  } else {
+    if (hslots == (uint32_t)HMAX_CHUNKS * HCHUNK) {
+      pthread_mutex_unlock(&hlock);
+      rt_error("java.lang.IllegalStateException", "Too many handles: release them with cclojure.c/release");
+    }
+    i = hslots++;
+    if (i % HCHUNK == 0) {
+      HandleChunk *c = calloc(1, sizeof *c);
+      if (!c) { pthread_mutex_unlock(&hlock); rt_error("java.lang.OutOfMemoryError", "handle table"); }
+      for (int k = 0; k < HCHUNK; k++) c->gen[k] = 1;
+      rt_gc_add_root(c->vals, sizeof c->vals);
+      hchunks[i / HCHUNK] = c;
+    }
+  }
+  HandleChunk *c = hchunks[i / HCHUNK];
+  c->vals[i % HCHUNK] = v;
+  uintptr_t h = ((uintptr_t)c->gen[i % HCHUNK] << 32) | ((uintptr_t)i << 3) | 4;
+  pthread_mutex_unlock(&hlock);
+  return (void *)h;
+}
+
+/* The slot of live handle h, or -1. Called with hlock held. */
+static int64_t handle_slot(void *h) {
+  uintptr_t x = (uintptr_t)h;
+  if ((x & 7) != 4) return -1;
+  uint32_t i = (uint32_t)(x & 0xffffffffu) >> 3;
+  if (i >= hslots) return -1;
+  HandleChunk *c = hchunks[i / HCHUNK];
+  if (c->gen[i % HCHUNK] != (uint32_t)(x >> 32) || c->vals[i % HCHUNK] == NIL) return -1;
+  return i;
+}
+
+V rt_handle_get(void *h) {
+  if (!h) return NIL;
+  pthread_mutex_lock(&hlock);
+  int64_t i = handle_slot(h);
+  V v = i < 0 ? NIL : hchunks[i / HCHUNK]->vals[i % HCHUNK];
+  pthread_mutex_unlock(&hlock);
+  if (i < 0) rt_error("java.lang.IllegalStateException", "Not a live handle (released, or not made by cclojure.c/handle)");
+  return v;
+}
+
+/* Releases h; false if it is not a live handle. Needs no attached thread:
+   a host may call it from anywhere. */
+bool rt_handle_release(void *h) {
+  if (!h) return true;
+  pthread_mutex_lock(&hlock);
+  int64_t i = handle_slot(h);
+  if (i >= 0) {
+    HandleChunk *c = hchunks[i / HCHUNK];
+    c->vals[i % HCHUNK] = NIL;
+    c->gen[i % HCHUNK] = c->gen[i % HCHUNK] == UINT32_MAX ? 1 : c->gen[i % HCHUNK] + 1;
+    c->next[i % HCHUNK] = hfree;
+    hfree = (uint32_t)i;
+  }
+  pthread_mutex_unlock(&hlock);
+  return i >= 0;
+}
+
+V rt_c_handle(V v) {
+  if (v == NIL) rt_error("java.lang.NullPointerException", "Cannot make a handle of nil");
+  return rt_c_from_pointer(rt_handle_new(v));
+}
+V rt_c_handle_value(V p) { return rt_handle_get(rt_c_pointer(p)); }
+V rt_c_handle_p(V p) {
+  if (rt_type(p) != T_POINTER) return BOOL(false);
+  pthread_mutex_lock(&hlock);
+  bool live = handle_slot(((Pointer *)p)->p) >= 0;
+  pthread_mutex_unlock(&hlock);
+  return BOOL(live);
 }

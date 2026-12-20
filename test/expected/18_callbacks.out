@@ -14,4 +14,4 @@ c/call NULL java.lang.NullPointerException: Cannot call a NULL function pointer
 slots full java.lang.IllegalStateException: All 2 app.main/long-fn callbacks are in use: release them with cclojure.c/release, or declare the type with ^{:slots n}
 slot reused 7 6
 release twice java.lang.IllegalStateException: app.main/long-fn callback released twice
-release non-callback java.lang.IllegalArgumentException: Not a callback (cclojure.c/callback did not make it)
+release non-callback java.lang.IllegalArgumentException: Not a callback or a handle (cclojure.c/callback or cclojure.c/handle did not make it)
