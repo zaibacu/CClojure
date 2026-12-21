@@ -537,6 +537,12 @@ void rt_thread_detach(void);
 rt_thread *rt_thread_prepare(V start);             /* for a thread about to be created */
 void rt_thread_discard(rt_thread *t);              /* ... whose creation failed */
 void rt_install_altstack(rt_thread *t);
+/* a --sanitize build: AddressSanitizer is in the program */
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define RT_ASAN 1
+#endif
+#endif
 void rt_thread_begin(rt_thread *t, void *stack_bottom);
 void rt_thread_idle(void);                         /* attached, but outside Clojure code */
 void rt_thread_resume(void *stack_bottom);

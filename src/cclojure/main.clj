@@ -36,7 +36,11 @@
 
   --release, with build, run or test, optimizes across files: clang's ThinLTO
   (-flto=thin), about 7% faster programs for a slower link and a larger
-  binary. It needs clang as the C compiler, and on Linux lld and llvm-ar."
+  binary. It needs clang as the C compiler, and on Linux lld and llvm-ar.
+
+  --sanitize, with build, run or test, builds with AddressSanitizer and
+  UndefinedBehaviorSanitizer: the program stops at the first memory error or
+  undefined behaviour in C, saying where. Slower; for finding bugs."
   (:require [cclojure.compiler :as c]
             [cclojure.deps :as deps]
             [cclojure.progress :as p]
@@ -54,6 +58,7 @@
   (println "any command: --debug, a build for finding what crashed: Clojure stack traces, debug symbols")
   (println "             -q, --quiet: no word on stderr of what the build is doing")
   (println "build, run, test: --release, optimized across files (ThinLTO; clang, and on Linux lld and llvm-ar)")
+  (println "build, run, test: --sanitize, checked by AddressSanitizer and UndefinedBehaviorSanitizer")
   (println "source options: --src DIR (also -I DIR), --deps deps.edn, -A:alias..., --no-deps"))
 
 (defn- parse-opts [args]
@@ -65,6 +70,7 @@
         "--cc" (recur (rest more) (assoc opts :cc (first more)))
         "--debug" (recur more (assoc opts :debug true))
         "--release" (recur more (assoc opts :release true))
+        "--sanitize" (recur more (assoc opts :sanitize true))
         "--keep-c" (recur more (assoc opts :keep-c true))
         "--resources" (recur more (assoc opts :resources true))
         ("-q" "--quiet") (recur more (assoc opts :quiet true))
@@ -156,20 +162,24 @@
 
 (defn -main [& argv]
   (let [[cmd & args] argv
-        {:keys [positional out cc keep-c prefix debug release resources quiet] :as opts} (parse-opts args)
+        {:keys [positional out cc keep-c prefix debug release sanitize resources quiet] :as opts} (parse-opts args)
         tty (= "1" (System/getenv "CCLJ_TTY"))
         file (first positional)
         ;; the C, if it stays, is what a debugger shows
         debug (when debug (if (or keep-c (= cmd "compile")) :c :clj))
         copts (cond-> (select-keys opts [:source-paths :deps-file :aliases :no-deps]) debug (assoc :debug debug))
         build-opts (fn [program] (cond-> (select-keys program [:native :libs]) cc (assoc :cc cc) debug (assoc :debug debug)
-                                   release (assoc :release true)))
+                                   release (assoc :release true) sanitize (assoc :sanitize true)))
         status
         (binding [p/*mode* (cond quiet nil tty :tty (= cmd "run") nil :else :lines)]
         (p/start!)
         (try
           (when (and release debug)
             (throw (ex-info "--release and --debug do not go together" {:cclojure/error true})))
+          (when (and sanitize (or debug release))
+            (throw (ex-info "--sanitize goes with neither --debug nor --release" {:cclojure/error true})))
+          (when (and sanitize (= cmd "lib"))
+            (throw (ex-info "--sanitize is for programs (build, run, test), not lib: the host would need the sanitizers' runtime too" {:cclojure/error true})))
           (when (and release (= cmd "lib"))
             (throw (ex-info "--release is for programs (build, run, test), not lib: a library's objects would be LLVM bitcode" {:cclojure/error true})))
           (case cmd

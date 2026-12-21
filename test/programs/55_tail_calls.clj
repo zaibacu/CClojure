@@ -1,10 +1,12 @@
 ;; test: native only
 ;; test: not with --debug
+;; test: not with --sanitize
 (ns tail-calls
   "Calls in tail position are jumps: recursion through them, 10 million
   deep, runs in constant stack. On the JVM it overflows: the JVM's output
   matches at TAIL_DEPTH=1000000 with -Xss1g, and the expected output follows
-  from it. A debug build keeps every frame, for its stack traces.")
+  from it. A debug build keeps every frame, for its stack traces, and an
+  AddressSanitizer build has frames that cannot be jumped over.")
 
 (def deep (if-let [d (System/getenv "TAIL_DEPTH")] (Long/parseLong d) 10000000))
 

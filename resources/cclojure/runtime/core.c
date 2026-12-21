@@ -173,8 +173,25 @@ static void on_fault(int sig, siginfo_t *si, void *ctx) {
   _exit(1);
 }
 
-/* Each thread handles a stack overflow on its own alternate signal stack. */
+/* A --sanitize build. Leaks are not errors: the collector frees what it
+   allocates. ASAN_OPTIONS and UBSAN_OPTIONS add to these. */
+#ifdef RT_ASAN
+__attribute__((used, visibility("default"))) const char *__asan_default_options(void) {
+  return "detect_leaks=0";
+}
+__attribute__((used, visibility("default"))) const char *__ubsan_default_options(void) {
+  return "print_stacktrace=1";
+}
+#endif
+
+/* Each thread handles a stack overflow on its own alternate signal stack.
+   With AddressSanitizer, the one it gives each thread: it unmaps the signal
+   stack a thread has when the thread ends, whatever installed it. */
 void rt_install_altstack(rt_thread *t) {
+#ifdef RT_ASAN
+  (void)t;
+  return;
+#endif
   size_t size = 64 * 1024;
   t->altstack = malloc(size);
   stack_t ss = {0};

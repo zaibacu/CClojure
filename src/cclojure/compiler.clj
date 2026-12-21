@@ -746,9 +746,20 @@
   into machine code when linking."
   ["-flto=thin"])
 
-(defn- cflags-of [{:keys [cflags debug release]}]
+(def sanitize-cflags
+  "--sanitize: the program checked by AddressSanitizer (out-of-bounds and
+  use-after-free in malloc'd memory, and on the stack) and
+  UndefinedBehaviorSanitizer (signed overflow, bad shifts, misaligned or null
+  access...). Undefined behaviour lets clang change what the C does, more so
+  the more it optimizes, so the build stays -O2 to see what an ordinary build
+  would do. The first error stops the program."
+  ["-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
+   "-fno-omit-frame-pointer" "-g"])
+
+(defn- cflags-of [{:keys [cflags debug release sanitize]}]
   (or cflags (cond debug debug-cflags
                    release (into default-cflags release-cflags)
+                   sanitize (into default-cflags sanitize-cflags)
                    :else default-cflags)))
 
 (defn- file-base [path] (str/replace (.getName (io/file path)) #"\.[^.]*$" ""))

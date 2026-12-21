@@ -104,6 +104,15 @@ It needs clang as `cc`, and on Linux lld and llvm-ar. Each module's machine
 code is cached in `~/.cache/cclojure/lto`, so a rebuild makes only what
 changed. Not with `--debug`, nor for `lib`.
 
+`build`, `run` and `test` also take `--sanitize`: the program is built
+with clang's AddressSanitizer and UndefinedBehaviorSanitizer, and stops at
+the first memory error (out of bounds, use after free) or undefined
+behaviour in C (signed overflow, a bad shift, a misaligned or null access),
+saying where. Undefined behaviour is what lets an optimizer change what the
+C does, so the build stays `-O2`. It runs slower, and calls in tail
+position are no longer jumps (deep recursion through them can overflow).
+Not with `--debug` or `--release`, nor for `lib`.
+
 ### Finding what crashed: `--debug`
 
 With `--debug`, any of the commands makes a debug build. In it every function
@@ -1092,6 +1101,8 @@ static V fn_fib_1246(V self, int argc, V *argv) {
 clojure -M:test                 # build and run every program in test/programs
 clojure -M:test 03 strings      # only tests whose name contains an argument
 clojure -M:test --debug         # the same programs as --debug builds
+clojure -M:test --release       # ... as --release builds
+clojure -M:test --sanitize      # ... as --sanitize builds (not test/libs, debug/crash)
 clojure -M:test --regen         # regenerate expected output with JVM Clojure
 CCLJ_GC_THRESHOLD_MB=1 clojure -M:test   # same, with very frequent collections
 ```
@@ -1104,7 +1115,8 @@ checks the compiled program against real Clojure. Programs using C interop
 (`17_c_interop`) can't run on the JVM, nor can those with the line
 `;; test: native only` (`55_tail_calls`, which recurses deeper than a JVM
 stack allows): their expected output is written by hand, and `--regen`
-skips them. One with `;; test: not with --debug` is skipped by `--debug`. A directory with a `deps.edn` is a project
+skips them. One with `;; test: not with --debug` is skipped by `--debug`,
+and one with `;; test: not with --sanitize` by `--sanitize`. A directory with a `deps.edn` is a project
 (`21_deps`): its entry is `src/**/main.clj`, and its libraries come from
 that `deps.edn`. Other tests ignore the repository's own `deps.edn`.
 
@@ -1114,6 +1126,28 @@ the host's output must match `expected.out`. The host is linked with the
 flags of the library's `.pc` file. `test/libs/counter` covers
 every C type, errors, state across calls, and 4 host threads allocating
 heavily through the library, in parallel.
+
+### Fuzzing against the JVM
+
+```
+clojure -M:fuzz                    # 100 random programs of up to 40 expressions
+clojure -M:fuzz -n 500 --forms 60  # more, longer
+clojure -M:fuzz --seed 42          # the same programs as an earlier run
+clojure -M:fuzz --sanitize         # built with --sanitize (or --release)
+```
+
+`test/cclojure/fuzz.clj` generates random programs with test.check:
+typed expressions over arithmetic (overflow, division by zero, bit
+operations, BigInt, ratios, doubles), strings, collections, transients,
+lazy seqs, `let`, `fn`, `loop` and hashing. Each expression prints one
+line, its value or the class of the exception it threw. The fuzzer
+evaluates them on the JVM and compiles them with cclojure, and the two
+outputs must be equal. It stops at the first program where they differ,
+shrinks it to a small one, prints it, and writes it with both outputs to
+`fuzz-failures/seed-<seed>.clj` (`.expected`, `.actual`). Expressions the
+JVM cannot compile are the generator's mistakes and are skipped. Doubles
+print as the JVM running the fuzzer prints them: JDK 19 changed
+`Double.toString` to the shortest form, which cclojure follows.
 
 ## Benchmarks
 

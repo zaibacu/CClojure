@@ -18,6 +18,7 @@
 #include "cclj.h"
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -292,7 +293,12 @@ void rt_thread_detach(void) {
   pthread_mutex_unlock(&world);
   for (int i = 0; i < RT_MAX_OUT; i++) free(t->out_stack[i].data);
   free(t->realizing);
-  free(t->altstack);
+  if (t->altstack) {                          /* off it before it is freed */
+    stack_t ss = {0};
+    ss.ss_flags = SS_DISABLE;
+    sigaltstack(&ss, NULL);
+    free(t->altstack);
+  }
   free(t);
   rt_self_set(NULL);
 }
@@ -507,7 +513,9 @@ static inline void mark_candidate(MStack *s, uintptr_t w) {
   if (!(p->bits[idx >> 6].leaf & bit)) push(s, p->objs + idx * p->objsize);
 }
 
-static void scan_range(MStack *s, void *lo, void *hi) {
+/* no_sanitize: a conservative scan reads every word of a stack, the
+   AddressSanitizer's redzones between locals among them */
+static void __attribute__((no_sanitize("address"))) scan_range(MStack *s, void *lo, void *hi) {
   uintptr_t a = ((uintptr_t)lo + 7) & ~(uintptr_t)7;
   for (; a + sizeof(void *) <= (uintptr_t)hi; a += sizeof(void *)) mark_candidate(s, *(uintptr_t *)a);
 }

@@ -15,12 +15,15 @@
 
   A program with the line `;; test: native only` has expected output
   written by hand (--regen leaves it); `;; test: not with --debug` is
-  skipped in a --debug run.
+  skipped in a --debug run, `;; test: not with --sanitize` in a --sanitize
+  run.
 
     clojure -M:test            run all tests
     clojure -M:test 03 seqs    run tests whose name contains any argument
     clojure -M:test --debug    the same, all of it built with --debug
     clojure -M:test --release  the programs built with --release (ThinLTO)
+    clojure -M:test --sanitize the programs built with --sanitize (ASan, UBSan);
+                               libraries and debug/crash are left out
     clojure -M:test --regen    regenerate expected output with JVM Clojure"
   (:require [cclojure.compiler :as c]
             [clojure.edn :as edn]
@@ -30,6 +33,7 @@
 
 (def ^:private ^:dynamic *debug* nil)     ; as compile-program's :debug
 (def ^:private ^:dynamic *release* nil)   ; as build-c's :release
+(def ^:private ^:dynamic *sanitize* nil)  ; as build-c's :sanitize
 
 (defn- programs [filters]
   (->> (.listFiles (io/file "test/programs"))
@@ -76,14 +80,16 @@
         expected (slurp (io/file "test/expected" (str name ".out")))
         exe (str tmp "/" name)
         t0 (System/nanoTime)]
-    (if (and *debug* (marked? f ";; test: not with --debug"))
+    (if (or (and *debug* (marked? f ";; test: not with --debug"))
+            (and *sanitize* (marked? f ";; test: not with --sanitize")))
       {:name name :ok true :skip true}
     (try
       (let [program (c/compile-program (str (entry f))
                                        (assoc (if-let [d (deps-file f)] {:deps-file d} {:no-deps true}) :debug *debug*))]
         (c/build-c (c/write-program program (str tmp "/" name "_c/" name ".c"))
                    exe (cond-> (assoc (select-keys program [:native :libs]) :debug *debug*)
-                         *release* (assoc :release true))))
+                         *release* (assoc :release true)
+                         *sanitize* (assoc :sanitize true))))
       (let [{:keys [exit out err]} (sh/sh exe)
             ms (quot (- (System/nanoTime) t0) 1000000)]
         (cond
@@ -186,18 +192,21 @@
   (let [regen? (some #{"--regen"} args)
         debug (when (some #{"--debug"} args) :clj)
         release (some #{"--release"} args)
-        args (remove #{"--debug" "--release"} args)
+        sanitize (some #{"--sanitize"} args)
+        args (remove #{"--debug" "--release" "--sanitize"} args)
         files (programs (remove #{"--regen"} args))]
     (if regen?
       (regen files)
       (let [tmp (str (java.nio.file.Files/createTempDirectory "cclj-test" (make-array java.nio.file.attribute.FileAttribute 0)))
             filters (remove #{"--regen"} args)
             jobs (concat (for [f files] #(run-test f tmp))
-                         (for [d (libs filters) kind [:static :shared]] #(run-lib-test d kind tmp))
-                         (when (or (empty? filters) (some #(str/includes? "debug/crash" %) filters))
+                         (when-not sanitize
+                           (for [d (libs filters) kind [:static :shared]] #(run-lib-test d kind tmp)))
+                         (when (and (not sanitize)
+                                    (or (empty? filters) (some #(str/includes? "debug/crash" %) filters)))
                            [#(run-crash-tests tmp)]))
             results (doall (for [job jobs]
-                             (let [r (binding [*debug* debug *release* release] (job))]
+                             (let [r (binding [*debug* debug *release* release *sanitize* sanitize] (job))]
                                (println (cond (:skip r) "SKIP" (:ok r) "PASS" :else "FAIL") (:name r)
                                         (if (and (:ok r) (not (:skip r))) (str "(" (:ms r) " ms)") ""))
                                (when-not (:ok r) (println (:msg r)))
