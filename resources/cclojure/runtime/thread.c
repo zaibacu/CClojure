@@ -200,7 +200,9 @@ static void *future_main(void *arg) {
     if (f->kind == F_THREAD) print_uncaught(f, val);
   }
   sync_lock();
-  if (f->state == F_PENDING) { f->val = val; f->state = state; }
+  /* state last, with release: rt_future_realized reads it without the lock,
+     and must then see val (else a deref could return nil) */
+  if (f->state == F_PENDING) { f->val = val; __atomic_store_n(&f->state, state, __ATOMIC_RELEASE); }
   f->alive = 0;
   if (f->kind != F_THREAD && f->runner) ((Future *)f->runner)->alive = 0;
   if (f->kind == F_THREAD && !f->daemon) live_threads--;
@@ -225,7 +227,7 @@ V rt_deliver(V p, V v) {
   Future *f = as_future(p, "deliver");
   sync_lock();
   bool first = f->state == F_PENDING;
-  if (first) { f->val = v; f->state = F_DONE; sync_signal(); }
+  if (first) { f->val = v; __atomic_store_n(&f->state, F_DONE, __ATOMIC_RELEASE); sync_signal(); }
   sync_unlock();
   return first ? p : NIL;
 }
@@ -290,7 +292,7 @@ V rt_future_cancel(V v) {
   Future *f = as_future(v, "future-cancel");
   sync_lock();
   bool ok = f->kind == F_FUTURE && f->state == F_PENDING;
-  if (ok) { f->state = F_CANCELLED; sync_signal(); }
+  if (ok) { __atomic_store_n(&f->state, F_CANCELLED, __ATOMIC_RELEASE); sync_signal(); }
   V runner = f->runner;
   sync_unlock();
   if (ok && runner) rt_thread_interrupt(runner);

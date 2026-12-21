@@ -20,6 +20,7 @@
     clojure -M:test            run all tests
     clojure -M:test 03 seqs    run tests whose name contains any argument
     clojure -M:test --debug    the same, all of it built with --debug
+    clojure -M:test --release  the programs built with --release (ThinLTO)
     clojure -M:test --regen    regenerate expected output with JVM Clojure"
   (:require [cclojure.compiler :as c]
             [clojure.edn :as edn]
@@ -28,6 +29,7 @@
             [clojure.string :as str]))
 
 (def ^:private ^:dynamic *debug* nil)     ; as compile-program's :debug
+(def ^:private ^:dynamic *release* nil)   ; as build-c's :release
 
 (defn- programs [filters]
   (->> (.listFiles (io/file "test/programs"))
@@ -80,7 +82,8 @@
       (let [program (c/compile-program (str (entry f))
                                        (assoc (if-let [d (deps-file f)] {:deps-file d} {:no-deps true}) :debug *debug*))]
         (c/build-c (c/write-program program (str tmp "/" name "_c/" name ".c"))
-                   exe (assoc (select-keys program [:native :libs]) :debug *debug*)))
+                   exe (cond-> (assoc (select-keys program [:native :libs]) :debug *debug*)
+                         *release* (assoc :release true))))
       (let [{:keys [exit out err]} (sh/sh exe)
             ms (quot (- (System/nanoTime) t0) 1000000)]
         (cond
@@ -182,7 +185,8 @@
 (defn -main [& args]
   (let [regen? (some #{"--regen"} args)
         debug (when (some #{"--debug"} args) :clj)
-        args (remove #{"--debug"} args)
+        release (some #{"--release"} args)
+        args (remove #{"--debug" "--release"} args)
         files (programs (remove #{"--regen"} args))]
     (if regen?
       (regen files)
@@ -193,7 +197,7 @@
                          (when (or (empty? filters) (some #(str/includes? "debug/crash" %) filters))
                            [#(run-crash-tests tmp)]))
             results (doall (for [job jobs]
-                             (let [r (binding [*debug* debug] (job))]
+                             (let [r (binding [*debug* debug *release* release] (job))]
                                (println (cond (:skip r) "SKIP" (:ok r) "PASS" :else "FAIL") (:name r)
                                         (if (and (:ok r) (not (:skip r))) (str "(" (:ms r) " ms)") ""))
                                (when-not (:ok r) (println (:msg r)))

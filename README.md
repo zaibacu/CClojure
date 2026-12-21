@@ -96,6 +96,14 @@ every one except `runtime` also takes `--deps FILE`, `-A:alias...` and
 `--no-deps`, which choose the `deps.edn` libraries come from (see
 [Libraries from deps.edn](#libraries-from-depsedn)).
 
+`build`, `run` and `test` also take `--release`: clang's ThinLTO
+(`-flto=thin`), which optimizes the program and the runtime as one, across
+files. Programs run about 7–10% faster; the link takes longer and the
+binary is larger (ulthar: 8.8 → 12 MB, a 19 → 31 s build, 24 s when rebuilt).
+It needs clang as `cc`, and on Linux lld and llvm-ar. Each module's machine
+code is cached in `~/.cache/cclojure/lto`, so a rebuild makes only what
+changed. Not with `--debug`, nor for `lib`.
+
 ### Finding what crashed: `--debug`
 
 With `--debug`, any of the commands makes a debug build. In it every function

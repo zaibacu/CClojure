@@ -690,10 +690,26 @@
   "How many C compilers run at once."
   (.availableProcessors (Runtime/getRuntime)))
 
+(defn- archiver
+  "What makes the runtime's .a: on Linux the archive of bitcode objects needs
+  LLVM's own ar for its symbol index (a Mac's ar reads bitcode itself)."
+  [{:keys [release]}]
+  (if (and release (not mac?)) "llvm-ar" "ar"))
+
+(defn- release-ldflags
+  "Linking with ThinLTO: on Linux by lld; on both, the machine code of each
+  module kept between builds, so a rebuild makes only what changed."
+  [{:keys [release]}]
+  (when release
+    (let [dir (str (io/file (deps/cache-root) "lto"))]
+      (if mac?
+        [(str "-Wl,-cache_path_lto," dir)]
+        ["-fuse-ld=lld" (str "-Wl,--thinlto-cache-dir=" dir)]))))
+
 (defn runtime-lib
   "Returns the directory holding the runtime headers and a compiled
   libcclj.a, building and caching it on first use."
-  [{:keys [cc cflags debug]}]
+  [{:keys [cc cflags debug] :as opts}]
   (let [key (sha1 (str cc " " (str/join " " cflags) (when debug (str " debug " debug)) (when-not e/*stack-alloc* " no-stack") (when-not e/*typed* " no-types") "\n"
                        (str/join (map #(slurp (io/resource (str "cclojure/runtime/" %))) runtime-files))
                        (str/join (map #(slurp (io/resource %)) compiler-sources))))
@@ -711,7 +727,7 @@
                                     (let [o (str (subs f 0 (- (count f) 2)) ".o")]
                                       (apply sh! (concat [cc "-c"] cflags section-flags map-dir [f "-o" o] [:dir tmp]))
                                       o)))]
-        (apply sh! (concat ["ar" "rcs" "libcclj.a"] objs [:dir tmp]))
+        (apply sh! (concat [(archiver opts) "rcs" "libcclj.a"] objs [:dir tmp]))
         (when-not (.renameTo tmp dir)
           (when-not (.exists lib)
             (throw (ex-info (str "Could not create runtime cache in " dir) {:cclojure/error true}))))))
@@ -724,8 +740,16 @@
   heads of long lazy seqs among them, from the collector."
   ["-Og" "-g" "-std=gnu11" "-w" "-fno-strict-aliasing" "-fno-omit-frame-pointer" "-fno-inline" "-fno-optimize-sibling-calls"])
 
-(defn- cflags-of [{:keys [cflags debug]}]
-  (or cflags (if debug debug-cflags default-cflags)))
+(def release-cflags
+  "--release: ThinLTO, so that clang inlines and optimizes across files, the
+  program's into the runtime's among them. The objects are LLVM bitcode, made
+  into machine code when linking."
+  ["-flto=thin"])
+
+(defn- cflags-of [{:keys [cflags debug release]}]
+  (or cflags (cond debug debug-cflags
+                   release (into default-cflags release-cflags)
+                   :else default-cflags)))
 
 (defn- file-base [path] (str/replace (.getName (io/file path)) #"\.[^.]*$" ""))
 
@@ -801,7 +825,7 @@
           ;; link flags of libraries' namespaces are in :ldflags too
           (apply sh! (concat [cc] cflags own objects
                              [(str rt "/libcclj.a")] (:ldflags native) ["-lm" "-lpthread"]
-                             dead-strip-flags
+                             dead-strip-flags (release-ldflags opts)
                              (when (and debug (not mac?)) ["-rdynamic"])     ; names for backtrace()
                              ["-o" exe-path]))
           ;; on a Mac the debug symbols stay in the objects: gather them first
