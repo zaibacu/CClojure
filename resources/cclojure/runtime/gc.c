@@ -78,7 +78,9 @@ static int gc_disabled = 1;
 
 /* threads */
 #if defined(__APPLE__) && defined(__aarch64__) && !defined(CCLJ_NO_TSD)
-unsigned long rt_self_key;
+/* used: read only from inline assembly (cclj.h), which LTO does not see, so
+   it would otherwise drop it or make it local to this file */
+__attribute__((used)) unsigned long rt_self_key;
 void rt_self_set(rt_thread *t) { pthread_setspecific((pthread_key_t)rt_self_key, t); }
 /* made before anything runs: no thread is attached until it is set. The
    inline read must see what pthread_setspecific stores. */
