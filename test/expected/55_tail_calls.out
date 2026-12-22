@@ -12,3 +12,5 @@ closure 20000000
 var :done
 ping-pong :ping :pong
 lazy seq 49999995000000
+unboxed true 0 1 1 [true false 2]
+pinned 1 10000001 :one

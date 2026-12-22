@@ -731,9 +731,17 @@ static V lookup(Protocol *p, V x) {
   V impls = __atomic_load_n(&p->impls, __ATOMIC_ACQUIRE);
   V key = cache_key(x);
   if (key == NIL) return find_impl(impls, x);
-  unsigned i = cache_slot(key);
-  CacheEntry *e = (CacheEntry *)__atomic_load_n(&p->cache[i], __ATOMIC_ACQUIRE);
-  if (e && e->key == key && e->impls == impls) return e->impl;
+  /* The type's slot, or one of the next three: which slot a type has comes
+     from its address, and two types called in turn that shared the only one
+     would throw each other out at every call. */
+  unsigned slot = cache_slot(key), i = slot, free = RT_PROTO_CACHE;
+  for (int way = 0; way < 4; way++) {
+    i = (slot + way) & (RT_PROTO_CACHE - 1);
+    CacheEntry *e = (CacheEntry *)__atomic_load_n(&p->cache[i], __ATOMIC_ACQUIRE);
+    if (e && e->key == key && e->impls == impls) return e->impl;
+    if (free == RT_PROTO_CACHE && (!e || e->impls != impls)) free = i;
+  }
+  i = free == RT_PROTO_CACHE ? slot : free;
   V found = find_impl(impls, x);
   CacheEntry *ne = NEW(CacheEntry, T_VBUF);   /* internal: never seen by Clojure code */
   ne->key = key; ne->impls = impls; ne->impl = found;

@@ -10,6 +10,7 @@
   (:require [cclojure.analyzer :as a]
             [cclojure.escape :as escape]
             [cclojure.types :as types]
+            [cclojure.versions :as versions]
             [clojure.java.io :as io]
             [clojure.string :as str]))
 
@@ -194,7 +195,7 @@
             fname (str "pw_" n)
             oname (str "pv_" n)
             sb (StringBuilder.)]
-        (binding [*sb* sb *indent* ""]
+        (binding [*sb* sb *indent* "" *at* (volatile! nil)]     ; not the lines of the fn being emitted
           (line "static V " fname "(V self, int argc, V *argv) {")
           (indented
            (line "(void)argv;")
@@ -274,7 +275,7 @@
                     :else (str "(" d ")")))
     :bool (if v "true" "false")))
 
-(declare emit-typed)
+(declare emit-typed spec-call node-spec)
 
 (defn- typed-arg
   "An argument of a typed primitive: [type C expr], the expr in its own type
@@ -351,6 +352,7 @@
                    (at-line! node)
                    (line (ctype nt) " " v " = " e ";")
                    (conv nt t v))
+      :invoke (conv nt t (spec-call node (node-spec node)))
       (let [v (tmp "n")]
         (line (ctype t) " " v ";")
         (emit-to node [:assign v t])
@@ -407,59 +409,64 @@
 
 ;; ------------------------------------------- versions compiled for types
 
-;; the functions of the unit being emitted a call can specialize: global
-;; cname -> fn node
-(def ^:dynamic *unit-fns* {})
-
-(declare emit-spec-body)
+(declare emit-spec-body spec-call)
 
 (defn- ensure-spec
-  "The C name of a version of the global fn-node `gnode` names compiled for
-  its arguments being of `types` (nil: generic), or nil if there is none:
-  no fixed arity of that many, a hint the types do not match, or a recur
-  that would change a parameter's type."
-  [gnode types]
-  (when-let [fnode (get *unit-fns* (:cname gnode))]
-    (let [n (count types)
-          ai (first (keep-indexed (fn [i a] (when (and (not (:rest a)) (= n (count (:params a)))) i)) (:arities fnode)))
-          key [(:id fnode) ai types]]
-      (when ai
-        (if (contains? (:specs @*ctx*) key)
-          (get-in @*ctx* [:specs key :name])
-          (let [arity (nth (:arities fnode) ai)
-                hints (mapv #(types/hint-types %) (:ptags arity))
-                ok-hints? (every? true? (map (fn [h t] (or (nil? h) (= h t))) hints types))
-                ptypes (into {} (keep-indexed (fn [i t] (when t [i t])) types))
-                name (str (:id fnode) "__s" (count (:specs @*ctx*)))
-                spec (when ok-hints?
-                       (let [{en :node sites :sites} (if *stack-alloc*
-                                                       (escape/analyze-fn (assoc fnode :arities [arity]))
-                                                       {:node (assoc fnode :arities [arity]) :sites {}})
-                             typed (types/infer-arity (first (:arities en)) ptypes true)]
-                         (when typed {:name name :fnode fnode :arity typed :sites sites :types types})))]
-            (swap! *ctx* assoc-in [:specs key] spec)
-            (when spec
-              (swap! *ctx* update :pending-specs (fnil conj []) spec))
-            (:name spec)))))))
+  "{:name :ret}: the C name of a version of `fnode` compiled for its
+  arguments being of `types` (nil: generic), and the type of its result
+  (nil: generic); or nil if there is no such version (see cclojure.versions)."
+  [fnode types]
+  (when fnode
+    (let [key [(:id fnode) types]]
+      (if (contains? (:specs @*ctx*) key)
+        (get-in @*ctx* [:specs key])
+        (let [spec (when-let [v (versions/version fnode types)]
+                     (assoc v :name (str (:id fnode) "__s" (count (:specs @*ctx*))) :fnode fnode))]
+          (swap! *ctx* assoc-in [:specs key] spec)
+          (when spec
+            (swap! *ctx* update :pending-specs (fnil conj []) spec))
+          spec)))))
+
+(defn- node-spec
+  "The version a call node can call directly, or nil."
+  [node]
+  (when-let [types (:spec-types node)]
+    (ensure-spec (versions/callee (:fn node)) types)))
+
+(defn- unbox [t e]
+  (case t :long (str "rt_to_i64(" e ")") :double (str "rt_to_double(" e ")") :bool (str "TRUTHY(" e ")") e))
 
 (defn- spec-call
-  "A call of a global whose value is, unless redefined, the fn a version for
-  the argument types was compiled from: that version, else the call as
-  usual."
-  [node spec]
-  (let [fnode (get *unit-fns* (get-in node [:fn :cname]))
-        f (let [v (tmp "f")] (line "V " v " = " (emit-expr (:fn node)) ";") v)
+  "A call of a version; returns a C variable of the type of its result.
+  Where the call can only reach that function (a local; the function being
+  emitted, calling itself), a plain C call. A global that is never redefined
+  is checked for being defined yet, any other for still holding the fn the
+  version was compiled from: if not, the call is made as usual."
+  [node {:keys [name ret fnode]}]
+  (let [global? (= :global (:op (:fn node)))
+        stable? (versions/stable? fnode)
+        own? (and global? stable? (= (:id fnode) (:fn-id *frame*)))
+        f (cond own? "self"
+                global? (let [v (tmp "f")] (line "V " v " = " (emit-expr (:fn node)) ";") v)
+                :else (emit-expr (:fn node)))
         targs (mapv (fn [a t] (if t [t (emit-typed a t)] [nil (emit-expr a)])) (:args node) (:spec-types node))
-        r (tmp "v")]
+        r (tmp "v")
+        call (str name "(" f (apply str (map #(str ", " (second %)) targs)) ")")
+        rtype (if ret (ctype ret) "V")]
     (at-line! node)
-    (line "V " r ";")
-    (line "if (IS_OBJ(" f ") && " f "->tag == T_FN && ((Fn *)" f ")->code == " (:id fnode) ") {")
-    (line "  " r " = " spec "(" f (apply str (map #(str ", " (second %)) targs)) ");")
-    (line "} else {")
-    (doseq [[i [t e]] (map-indexed vector targs)]
-      (line "  rt_argbuf[" i "] = " (if t (box t e) e) ";"))
-    (line "  " r " = rt_call(" f ", " (count targs) ", " (if (seq targs) "rt_argbuf" "NULL") ");")
-    (line "}")
+    (if (or own? (not global?))
+      (line rtype " " r " = " call ";")
+      (do
+        (line rtype " " r ";")
+        (line "if (" (if stable?
+                       (str "__builtin_expect(" f " != NIL, 1)")
+                       (str "IS_OBJ(" f ") && " f "->tag == T_FN && ((Fn *)" f ")->code == " (:id fnode))) ") {")
+        (line "  " r " = " call ";")
+        (line "} else {")
+        (doseq [[i [t e]] (map-indexed vector targs)]
+          (line "  rt_argbuf[" i "] = " (if t (box t e) e) ";"))
+        (line "  " r " = " (unbox ret (str "rt_call(" f ", " (count targs) ", " (if (seq targs) "rt_argbuf" "NULL") ")")) ";")
+        (line "}")))
     r))
 
 (defn- musttail?
@@ -483,7 +490,7 @@
                     (if (seq args) "rt_argbuf" "NULL"))]
       (cond
         (and (= :invoke (:op node)) (<= (count (:args node)) 64)
-             (not (and (:spec-types node) (empty? (:sites *frame*)) (ensure-spec (:fn node) (:spec-types node)))))
+             (not (and (some #{:long :double} (:spec-types node)) (empty? (:sites *frame*)) (node-spec node))))
         (let [f (emit-expr (:fn node))
               args (mapv emit-expr (:args node))]
           (at-line! node)
@@ -522,8 +529,8 @@
         (str "rt_nth_l(" (first args) ", " (:cname (second (:args node))) ")")
         :else (apply-template (:c node) args)))
     :invoke
-    (if-let [spec (and (:spec-types node) (ensure-spec (:fn node) (:spec-types node)))]
-      (spec-call node spec)
+    (if-let [spec (node-spec node)]
+      (let [r (spec-call node spec)] (if (:ret spec) (box (:ret spec) r) r))
     (let [f (emit-expr (:fn node))
           args (mapv emit-expr (:args node))]
       (at-line! node)
@@ -574,7 +581,7 @@
       (line "if (rt_c_pending) rt_c_rethrow();")
       (or t "NIL"))
     (:prim-call :invoke)
-    (if-let [ty (and (= :prim-call (:op node)) (#{:long :double :bool} (:t node)))]
+    (if-let [ty (#{:long :double :bool} (:t node))]
       (box ty (emit-typed node ty))
       (let [e (call-expr node) t (tmp "v")]
         (line "V " t " = " e ";")
@@ -733,7 +740,7 @@
   (let [{node :node sites :sites} (if *stack-alloc* (escape/analyze-fn node) {:node node :sites {}})
         sb (StringBuilder.)
         free (:order @(:free node))]
-    (binding [*sb* sb *indent* "" *at* (volatile! nil) *frame* {:id (:id node) :sites sites :generic true}
+    (binding [*sb* sb *indent* "" *at* (volatile! nil) *frame* {:id (:id node) :fn-id (:id node) :sites sites :generic true}
               *ltypes* (atom {})]
       (when (and (:file node) (:line node)) (vreset! *at* [(:file node) (:line node)]))
       (line "static V " (:id node) "(V self, int argc, V *argv) {")
@@ -782,15 +789,15 @@
 
 (defn- emit-spec-body
   "A version of one arity of a fn compiled for typed parameters:
-  V name(V self, <param types>), self giving the closure's values."
-  [{:keys [name fnode arity sites]}]
+  <ret> name(V self, <param types>), self giving the closure's values."
+  [{:keys [name fnode arity sites ret]}]
   (let [sb (StringBuilder.)
         free (:order @(:free fnode))
         {:keys [params label body ptypes]} arity
         cparams (str/join ", " (cons "V self" (for [p params] (str (if-let [t (get ptypes p)] (ctype t) "V") " " p))))]
-    (binding [*sb* sb *indent* "" *at* (volatile! nil) *frame* {:id name :sites sites} *ltypes* (atom {})]
+    (binding [*sb* sb *indent* "" *at* (volatile! nil) *frame* {:id name :fn-id (:id fnode) :sites sites} *ltypes* (atom {})]
       (when (and (:file fnode) (:line fnode)) (vreset! *at* [(:file fnode) (:line fnode)]))
-      (line "static V " name "(" cparams ") {")
+      (line "static " (if ret (ctype ret) "V") " " name "(" cparams ") {")
       (indented
        (line "(void)self;")
        (doseq [[site info] (sort sites)] (line (site-decl name site info)))
@@ -802,11 +809,11 @@
        (when (:self fnode)
          (line "V " (:self fnode) " = self;"))
        (line label ": ;")
-       (emit-to body [:return]))
+       (emit-to body (if ret [:return nil ret] [:return])))
       (line "}")
       (end-lines!))
     (swap! *ctx* #(-> %
-                      (update :fn-decls conj (str "static V " name "(" cparams ");"))
+                      (update :fn-decls conj (str "static " (if ret (ctype ret) "V") " " name "(" cparams ");"))
                       (update :fn-defs conj (str sb))))))
 
 (defn- flush-pending-fns []
@@ -851,11 +858,11 @@
         (fn [i node]
           (let [sb (StringBuilder.)
                 name (str "top_" i)]
-            (binding [*sb* sb *indent* "" *at* (volatile! nil)]
+            (binding [*sb* sb *indent* "" *at* (volatile! nil) *ltypes* (atom {})]
               (line "static void " name "(void) {")
               (indented
                (frame! (str (:unit-ns @*ctx*) " (top level)") (:top-file node) (:top-line node))
-               (emit-to node [:discard]))
+               (emit-to (if *typed* (types/infer node {}) node) [:discard]))
               (line "}")
               (end-lines!))
             (flush-pending-fns)
@@ -972,13 +979,13 @@
             (str/join ", " (map #(str "(void *)" base "__t" %) (range slots))) "};")
        (str "CallbackTable " base "__cb = {" (c-string name) ", " slots ", " base "__fns, " base "__trampolines};")]))))
 
-(defn- unit-fns
-  "The globals of a unit defined once, as a fn: cname -> the fn node."
-  [items]
-  (let [defs (filter #(= :def (:op %)) items)
-        twice (set (for [[c n] (frequencies (map :cname defs)) :when (> n 1)] c))]
-    (into {} (for [d defs :when (and (= :fn (:op (:init d))) (not (twice (:cname d))))]
-               [(:cname d) (:init d)]))))
+(defmacro ^:private with-versions
+  "Runs body with the functions of the unit `items` known to calls."
+  [items stable & body]
+  `(binding [versions/*unit* (when *typed* (versions/unit ~items ~stable *stack-alloc*))
+             types/*callee* versions/callee
+             types/*call-type* versions/call-type]
+     ~@body))
 
 (defn emit-ns-unit
   "C module of program namespace `ns`. Returns {:c text :h text-or-nil}.
@@ -987,11 +994,12 @@
   globals:  analyzer infos of the namespace's globals
   requires: program namespaces it requires (initialized first, in order)
   entry?:   the entry namespace gets main() instead of a header;
-            main is the C name of its -main, if any"
-  [{:keys [ns items globals requires entry? entry-shared? main c-includes c-defs c-cb-defs]}]
-  (binding [*ctx* (new-ctx)
-            *unit-fns* (unit-fns items)
-            types/*unit-fns* (if *typed* (set (keys (unit-fns items))) #{})]
+            main is the C name of its -main, if any
+  stable:   cnames of the globals the program never redefines
+            (see cclojure.versions)"
+  [{:keys [ns items globals requires entry? entry-shared? main c-includes c-defs c-cb-defs stable]}]
+  (with-versions items stable
+   (binding [*ctx* (new-ctx)]
     (swap! *ctx* assoc :unit-ns ns)
     (let [tops (emit-tops items)
           {:keys [lib-refs user-refs late-refs]} @*ctx*
@@ -1073,7 +1081,7 @@
                 (line "void " (init-name ns) "(void);")
                 (line "")
                 (line "#endif"))
-              (str h)))})))
+              (str h)))}))))
 
 (defn- static-fn-def?
   "A def whose value is a closed fn can be a statically initialized object,
@@ -1088,9 +1096,8 @@
   "C source and header of library namespace `ns`, given its analyzed top-level
   items. Returns {:c text :h text}."
   [ns items]
-  (binding [*ctx* (new-ctx)
-            *unit-fns* (unit-fns items)
-            types/*unit-fns* (if *typed* (set (keys (unit-fns items))) #{})]
+  (with-versions items #{}                     ; a program may redefine any
+   (binding [*ctx* (new-ctx)]
     (swap! *ctx* assoc :unit-ns ns)
     (let [defs (filter #(= :def (:op %)) items)
           defined-twice (set (for [[c n] (frequencies (map :cname defs)) :when (> n 1)] c))
@@ -1140,7 +1147,7 @@
           (line "void " (init-name ns) "(void);")
           (line "")
           (line "#endif"))
-        {:c (str out) :h (str h)}))))
+        {:c (str out) :h (str h)})))))
 
 ;; ------------------------------------------------------------ library C API
 

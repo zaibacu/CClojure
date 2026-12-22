@@ -1,7 +1,7 @@
 {"exception" ["Exception in thread \"main\" java.lang.NullPointerException"
               "\tat my-app.crash/price (test/debug/crash.clj:13)"
               "\tat clojure.core/map/fn (cclojure/prelude.clj:"
-              "\tat my-app.crash/total (test/debug/crash.clj:15)"
+              "\tat my-app.crash/total (test/debug/crash.clj:16)"
               "\tat my-app.crash/-main (test/debug/crash.clj:24)"]
  ;; the frames of what was caught are gone: -main comes right after
  "caught" ["java.lang.NullPointerException" "\tat my-app.crash/-main (test/debug/crash.clj:26)"]

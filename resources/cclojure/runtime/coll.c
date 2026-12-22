@@ -1258,6 +1258,18 @@ V rt_get3(V m, V k, V nf) {
   return nf;
 }
 V rt_get2(V m, V k) { return rt_get3(m, k, NIL); }
+/* Keywords are interned: in a small map, or a record's, one is found by its
+   address or is not there. */
+V rt_kw_get3(V m, V k, V nf) {
+  V a = rt_is_record(m) ? rt_record_map(m) : m;
+  if (IS_OBJ(a) && a->tag == T_AMAP) {
+    AMap *am = (AMap *)a;
+    for (int64_t i = 0; i < am->count; i++) if (am->kvs[2 * i] == k) return am->kvs[2 * i + 1];
+    return nf;
+  }
+  return rt_get3(m, k, nf);
+}
+V rt_kw_get2(V m, V k) { return rt_kw_get3(m, k, NIL); }
 
 static V assoc_plain(V m, V k, V v) {
   switch (rt_type(m)) {

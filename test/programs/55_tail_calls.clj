@@ -34,6 +34,20 @@
 (defn through-var [n] (if (zero? n) :done (#'through-var (dec n))))
 (defn ping [n] (if (zero? n) :ping (pong (dec n))))
 (defn pong [n] (if (zero? n) :pong (ping (dec n))))
+;; versions called directly, their results unboxed: entered from generic code,
+;; with longs, by local functions, and one with a value in its frame
+(defn all-pos? [xs] (if (seq xs) (if (pos? (first xs)) (all-pos? (rest xs)) false) true))
+(defn steps [n] (let [v [n 1]] (if (zero? n) 0 (steps (- (long n) (long (nth v 1)))))))
+(declare tock)
+(defn tick [n] (if (zero? n) 1 (tock (dec n))))
+(defn tock [n] (if (zero? n) 2 (let [v [n]] (tick (- (long n) (count v))))))
+;; a vector made on the heap from an array in the frame; a try before the call
+(defn conjs [n acc] (if (zero? n) (count acc) (conjs (dec n) (assoc acc 0 [n 1]))))
+(defn tries [n acc] (let [x (try (inc acc) (catch Exception _ 0))] (if (zero? n) x (tries (dec n) x))))
+(defn local-bools [n]
+  (letfn [(ev [n] (if (zero? n) true (od (dec n))))
+          (od [n] (if (zero? n) false (ev (dec n))))]
+    [(ev n) (ev (count (range 11))) (if (od (long n)) 1 2)]))
 ;; the result as without tail calls: a lazy seq's head is not held either
 (defn sum-seq [s acc] (if (seq s) (sum-seq (rest s) (+ acc (first s))) acc))
 
@@ -51,4 +65,6 @@
   (println "closure" (closure deep))
   (println "var" (through-var deep))
   (println "ping-pong" (ping deep) (ping (inc deep)))
-  (println "lazy seq" (sum-seq (range deep) 0)))
+  (println "lazy seq" (sum-seq (range deep) 0))
+  (println "unboxed" (all-pos? (range 1 deep)) (steps deep) (tick deep) (tick (long deep)) (local-bools deep))
+  (println "pinned" (conjs deep [0]) (tries deep 0) (if (= 1 (conjs (count [1 2]) [0])) :one :other)))

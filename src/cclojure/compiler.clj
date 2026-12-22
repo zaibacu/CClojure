@@ -10,6 +10,7 @@
             [cclojure.progress :as p]
             [cclojure.reflect :as reflect]
             [cclojure.test-macros :as tm]
+            [cclojure.versions :as versions]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.java.shell :as sh]
@@ -492,17 +493,23 @@
   (let [globals (:ns-globals @a/*state*)
         c-info (:c-info @a/*state*)
         c-defs (:c-defs @a/*state*)
-        c-cb-defs (:c-cb-defs @a/*state*)]
+        c-cb-defs (:c-cb-defs @a/*state*)
+        uses (versions/global-uses (mapcat :items analyzed))]
     (p/stage "generating C")
     (into {}
           (p/each-cat (map vector analyzed units) (comp :ns first)
-                  (fn [[{:keys [ns items]} {:keys [requires]}]]
+                  (fn [[{:keys [ns items]} {:keys [requires lib]}]]
                     (let [entry? (= ns entry-ns)
                           {:keys [c h]} (e/emit-ns-unit
                                          {:ns ns :items items :entry? entry?
                                           :entry-shared? (and entry? (boolean (some #(some #{ns} (:requires %)) units)))
                                           :globals (vals (get globals ns))
                                           :requires requires
+                                          ;; a library is compiled once, whatever program uses it
+                                          :stable (if lib
+                                                    #{}
+                                                    (versions/stable-fns (versions/unit-fns items) (vals (get globals ns)) uses
+                                                                         (:dynamic-resolve @a/*state*)))
                                           :c-includes (get-in c-info [ns :includes])
                                           :c-defs (get c-defs ns)
                                           :c-cb-defs (get c-cb-defs ns)
@@ -646,7 +653,7 @@
 (def ^:private compiler-sources
   ["cclojure/prelude.clj" "cclojure/analyzer.clj" "cclojure/emit.clj" "cclojure/compiler.clj"
    "cclojure/macros.clj" "cclojure/prims.clj" "cclojure/test_macros.clj" "cclojure/escape.clj"
-   "cclojure/types.clj"])
+   "cclojure/types.clj" "cclojure/versions.clj"])
 
 (defn- runtime-sources
   "Every C file of the runtime: the hand-written runtime plus the compiled

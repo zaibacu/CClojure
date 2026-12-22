@@ -1089,6 +1089,9 @@ V rt_set_lit_n(int n, V *a);
 V rt_set(V c);
 V rt_get2(V m, V k);
 V rt_get3(V m, V k, V nf);
+/* the same of a keyword the compiler knows: (:k m), (get m :k) */
+V rt_kw_get2(V m, V k);
+V rt_kw_get3(V m, V k, V nf);
 V rt_assoc(V m, V k, V v);
 V rt_assoc_n(int n, V *a);
 V rt_dissoc(V m, V k);

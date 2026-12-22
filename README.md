@@ -981,6 +981,7 @@ source ──read──▶ forms ──macroexpand──▶ ──analyze──�
 | `src/cclojure/deps.clj` | resolves `deps.edn` through the Clojure CLI into source roots and library cache keys; extracts jars |
 | `src/cclojure/macros.clj` | destructuring, `fn`/`let`/`loop`, `doseq`/`for`, `case`, `binding`, ...; a whitelist of simple `clojure.core` macros is expanded by the host |
 | `src/cclojure/analyzer.clj` | forms → AST; unique C names for locals, closure conversion, recur targets |
+| `src/cclojure/types.clj`, `versions.clj`, `escape.clj` | what is known of values when compiling: their types, the functions calls reach and what they return, and which values stay in their frame |
 | `src/cclojure/emit.clj` | AST → C, one module (and header) per namespace |
 | `src/cclojure/prims.clj` | the core functions implemented in C, with their arities |
 | `resources/cclojure/prelude.clj` | the rest of `clojure.core` (and `clojure.set`, `clojure.walk`, ...), written in Clojure; compiled into `clojure_core.c`/`.h` etc. |
@@ -1005,8 +1006,9 @@ Key design points:
   Calls in tail position therefore don't point into the caller's frame, and
   are compiled as jumps (`rt_tailcall`, `musttail`), as is `apply` in tail
   position (`rt_apply_tail`). A frame value (see below) that the call does not
-  read is cleared first; a call that reads one stays a call. A typed version
-  of a function (whose C signature differs) leaves the jump to the C compiler.
+  read is cleared first; a call that reads one stays a call. A version of a
+  function for direct calls (whose C signature differs) leaves the jump to the
+  C compiler.
 - **Exceptions** use `setjmp`/`longjmp` with a handler stack; catch clauses
   match by class name along a table of the JVM exception hierarchy
   (`core.c`).
@@ -1049,13 +1051,36 @@ Key design points:
   generic operation would throw or do something special (overflow,
   division by zero, a value out of range) it is called instead, so the
   result or exception is the same.
-  A call, in the same namespace, of a function defined with `defn` gets a
-  version of that function compiled for its arguments' types, e.g.
+  Setting `CCLJ_NO_TYPES=1` while compiling turns this off, and what
+  follows.
+- **Direct calls.** A call whose function is known when compiling calls a
+  version of it (`src/cclojure/versions.clj`): a C function with one C
+  parameter per argument, compiled for the types the call has, e.g.
   `(dist 0.5 1.5 x 2.0)` with `x` a double calls a `dist` taking four
-  `double`s. The call checks that the var still holds that function, and
-  otherwise calls whatever it holds, so redefining it or `with-redefs`
-  works as before. Its result is boxed for the same reason.
-  Setting `CCLJ_NO_TYPES=1` while compiling turns this off.
+  `double`s. Known are the functions a `defn` of the same namespace
+  defines, a `let` or `letfn` binds, and a function's own name in it. C can
+  then inline the call. One whose arguments have no known type gets a version
+  if it is small, or its result is typed.
+  - **Results.** A version returns a C `int64_t`, `double` or `bool` when all
+    its branches give that type, recursion included: `(fib (- n 1))` of a
+    long is a long, as the type of its other branch and of `+` say. The
+    result is then not boxed, and what is computed from it is typed too.
+  - **Redefinition.** A var can be given another function, which returns
+    anything. The whole program is analyzed before C is written, so the
+    compiler knows the vars it may happen to: those it takes as a value
+    (`#'f`, so `with-redefs` and `alter-var-root` too), sets, or defines
+    twice, and every public one if it looks vars up at run time (`resolve`,
+    `ns-publics`, ...). A call of one checks that it still holds that
+    function, otherwise calls what it holds, and its result is a generic
+    value. So does every call of a `defn` in a library from `deps.edn`,
+    which is compiled once for all programs, and in `clojure.core`.
+  - **Tail calls** stay jumps: C makes them so in a version whose frame
+    nothing points into. A function that makes a call in tail position and
+    has an array, a frame value or a `try` gets no version for arguments of
+    no known type.
+- **Keyword lookups.** `(:k m)`, `(get m :k)` and so `{:keys [k]}` are not
+  calls but a lookup, which compares addresses in a small map or a record:
+  keywords are interned.
 - **Values that never leave their function live in its frame.** An escape
   analysis (`src/cclojure/escape.clj`) looks at each closure, vector
   literal and map literal with constant keys that a function binds with
@@ -1077,22 +1102,26 @@ Key design points:
 - **Programs run on a thread with a large stack** (512 MB reserved). Stack
   overflow is reported as `StackOverflowError`.
 
-Example output for `(defn fib [n] (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))`:
+Example output for `(defn fib [n] (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))`,
+the version that `(fib 30)` calls:
 
 ```c
-static V fn_fib_1246(V self, int argc, V *argv) {
-  if (argc == 1) {
-    V n_1247 = argv[0];
-    for (int i_ = 0; i_ < argc; i_++) argv[i_] = NIL;
-    arity_1248: ;
-    V v_t77 = rt_lt(n_1247, FIX(INT64_C(2)));
-    if (TRUTHY(v_t77)) {
-      return n_1247;
-    } else {
-      V v_t78 = rt_sub(n_1247, FIX(INT64_C(1)));
-      rt_argbuf[0] = v_t78;
-      V v_t79 = rt_call(G[113], 1, rt_argbuf);
-      ...
+static int64_t fn_fib_4778__s1(V self, int64_t n_4779) {
+  (void)self;
+  RT_POLL();
+  arity_4780: ;
+  bool n_t19 = (n_4779 < INT64_C(2));
+  if (n_t19) {
+    return n_4779;
+  } else {
+    int64_t n_t20 = rt_l_sub(n_4779, INT64_C(1));
+    int64_t v_t21 = fn_fib_4778__s1(self, n_t20);
+    int64_t n_t22 = rt_l_sub(n_4779, INT64_C(2));
+    int64_t v_t23 = fn_fib_4778__s1(self, n_t22);
+    int64_t n_t24 = rt_l_add(v_t21, v_t23);
+    return n_t24;
+  }
+}
 ```
 
 ## Tests

@@ -401,10 +401,15 @@
                     catches)
      :finally (when fin (analyze-body (rest fin) env))}))
 
+(defn- keyword-node? [node] (and (= :const (:op node)) (keyword? (:val node))))
+
 (defn- prim-call [sym spec args]
   (let [n (count args)
         {:keys [arities varargs fold]} spec]
     (cond
+      ;; (get m :k), as destructuring makes: as (:k m)
+      (and (#{"rt_get2" "rt_get3"} (get arities n)) (keyword-node? (second args)))
+      {:op :prim-call :c (if (= n 2) "rt_kw_get2" "rt_kw_get3") :args args}
       (contains? arities n) {:op :prim-call :c (get arities n) :args args :c-ns (:c-ns spec)}
       (and fold (> n 2)) {:op :prim-call :fold fold :args args}
       varargs {:op :prim-call :varargs varargs :args args}
@@ -1449,9 +1454,13 @@
       :else
       (let [fnode (analyze op (non-tail env))
             args (mapv #(analyze % (non-tail env)) (rest form))]
-        (if (= :prim-val (:op fnode))
-          (prim-call (:sym fnode) (:spec fnode) args)
-          {:op :invoke :fn fnode :args args})))))
+        (cond
+          (= :prim-val (:op fnode)) (prim-call (:sym fnode) (:spec fnode) args)
+          ;; (:k m), (:k m default): a lookup, no call
+          (and (keyword-node? fnode) (<= 1 (count args) 2))
+          {:op :prim-call :c (if (next args) "rt_kw_get3" "rt_kw_get2")
+           :args (into [(first args) fnode] (rest args))}
+          :else {:op :invoke :fn fnode :args args})))))
 
 (defn- all-const? [nodes] (every? #(= :const (:op %)) nodes))
 

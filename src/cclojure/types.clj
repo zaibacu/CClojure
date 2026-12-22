@@ -15,8 +15,9 @@
 
   Each node gets :t; a let or loop gets :ltypes {cname type} for its
   typed locals, a recur :ttypes (its targets' types), an arity :ptypes. A
-  call of a function of this unit with typed arguments gets :spec-types:
-  the emitter may call a version of it compiled for those types.")
+  call of a function known when compiling gets :spec-types, its arguments'
+  types: the emitter may call a version of it compiled for those. Its :t is
+  that of the version's result (see cclojure.versions).")
 
 (def ^:private num-t #{:long :double})
 (def ^:private value-t #{:long :double :bool})
@@ -63,9 +64,15 @@
    (into {} (for [k (keys math1)] [(str "rt_math1(FIX(" k "), %1)") num->double]))))
 
 (def ^:dynamic *recurs* nil)     ; atom: loop label -> [arg types of each recur]
-(def ^:dynamic *unit-fns* #{})   ; globals of this unit that have a fn a call can specialize
+(def ^:dynamic *callee* (constantly nil))      ; call's function node -> the fn node it is, or nil
+(def ^:dynamic *call-type* (constantly nil))   ; fn node, argument types -> type of the result
+(def ^:dynamic *optimistic*
+  "Whether a :bottom value may be one not known yet: then so is what is
+  computed from it. Only while cclojure.versions solves the types of results."
+  false)
 
 (defn- value-t* [t] (if (= t :bottom) :bottom (value-t t)))
+(defn- unknown? [ts] (and *optimistic* (some #{:bottom} ts)))
 
 (declare infer)
 
@@ -73,10 +80,11 @@
   (let [args (mapv #(infer % env) (:args node))
         ts (mapv :t args)
         t (cond
+            (unknown? ts) :bottom
             (:fold node) (when-let [f (prim-types (:fold node))]
                            (reduce (fn [acc t] (when acc (f [acc t]))) (first ts) (rest ts)))
             (:c node) (when-let [f (prim-types (:c node))] (f ts)))]
-    (assoc node :args args :t (value-t t))))
+    (assoc node :args args :t (if (unknown? ts) :bottom (value-t t)))))
 
 (defn- seen-types
   "The types each target gets: `types`, joined with those of every recur to
@@ -126,7 +134,8 @@
     :let
     (let [[bs env lt] (reduce (fn [[bs e lt] [c init]]
                                 (let [i (infer init e) t (value-t (:t i))]
-                                  [(conj bs [c i]) (assoc e c t) (cond-> lt t (assoc c t))]))
+                                  [(conj bs [c i]) (assoc e c (if (unknown? [(:t i)]) :bottom t))
+                                   (cond-> lt t (assoc c t))]))
                               [[] env {}] (:bindings node))
           b (infer (:body node) env)]
       (assoc node :bindings bs :body b :ltypes lt :t (:t b)))
@@ -145,10 +154,10 @@
     :invoke
     (let [f (infer (:fn node) env)
           args (mapv #(infer % env) (:args node))
-          ts (mapv (comp value-t :t) args)]
+          ts (mapv (comp value-t :t) args)
+          fnode (*callee* f)]
       (cond-> (assoc node :fn f :args args :t nil)
-        (and (= :global (:op f)) (*unit-fns* (:cname f)) (some num-t ts))
-        (assoc :spec-types ts)))
+        fnode (assoc :spec-types ts :t (if (unknown? (map :t args)) :bottom (*call-type* fnode ts)))))
 
     :prim-call (infer-prim node env)
 
